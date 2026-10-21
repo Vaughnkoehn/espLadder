@@ -62,7 +62,7 @@ export function createTrendUI(ctx) {
           <div class="btngrid"><button class="primary" id="trArm" ${can ? '' : 'disabled'}>${run ? (running ? 'Running...' : 'Start') : 'Arm'}</button><button id="trStop" ${can ? '' : 'disabled'}>Stop</button><button id="trCsv" ${data ? '' : 'disabled'}>Export CSV</button></div>
           <p class="muted small" id="trStatus">${esc(can ? status : 'Switch to Simulate or Online mode to capture.')}</p>
           <p class="muted small">${run
-            ? `The board records into a small buffer (${c.cap} samples) and this page reads what is new every few hundred milliseconds and keeps it, so the trend scrolls on for as long as you leave it running. Nothing is missed between reads unless the page is away longer than the buffer holds, and it says so if that happens.`
+            ? `The board records into a buffer (${bufferFor(c, c.chs.length)} samples, about ${bufferSecs(c, c.chs.length)} seconds at this rate) and this page reads what is new every few hundred milliseconds and keeps it, so the trend scrolls on for as long as you leave it running. The buffer is sized from the sample rate, so sampling every scan gets the same slack in seconds as sampling every tenth. Nothing is missed between reads unless the page is away longer than that, and it says so if that happens.`
             : 'The board records the tags every scan (or every Nth) into memory, so nothing is missed between WiFi polls. When the trigger fires it keeps the samples after it, then sends the capture here. Samples before + after + 1 times (channels + 1) must stay under 24000.'}</p></div>
         <div class="card"><h3>Tags to record <small class="muted">(${c.chs.length}/16)</small></h3>
           ${c.chs.length ? `<div class="trchips">${chips}</div>` : '<p class="muted small">Nothing chosen yet. Add the tags you want on the chart.</p>'}
@@ -120,13 +120,22 @@ export function createTrendUI(ctx) {
   // ---- running trend: the board holds a small ring, this keeps the long history ----
   // cursor = the next sample number wanted from the board. tLast/tAcc turn the board's microsecond
   // clock (which wraps about every 71 minutes) into milliseconds that only ever go up.
-  let cursor = 0, tLast = null, tAcc = 0, lost = 0;
+  let cursor = 0, tLast = null, tAcc = 0, lost = 0, fails = 0, stopped = '';
   const RUN_SPAN = 10000;   // milliseconds shown by default while a running trend follows the newest samples
+  // How many samples the board should hold between reads. A flat 300 was a minute of slack at every tenth
+  // scan and only six seconds at every scan, which is why the fast setting fell over first. Size it by time
+  // instead, about 30 seconds, kept inside what the firmware will allocate (24000 words, cap at most 20000).
+  function bufferFor(c, nch) {
+    const ms = Math.max(1, (project().scanMs || 10) * Math.max(1, c.every | 0));
+    const room = Math.floor(24000 / (1 + Math.max(1, nch)));
+    return Math.max(300, Math.min(Math.ceil(30000 / ms), room, 20000));
+  }
+  const bufferSecs = (c, nch) => Math.round(bufferFor(c, nch) * Math.max(1, (project().scanMs || 10) * Math.max(1, c.every | 0)) / 1000);
 
   function runReset(names) {
     const kinds = names.map(kindOf);
     data = { names, kinds, every: cfg().every, scanMs: 0, trig: -1, t: [], v: names.map(() => []) };
-    cursor = 0; tLast = null; tAcc = 0; lost = 0;
+    cursor = 0; tLast = null; tAcc = 0; lost = 0; fails = 0; stopped = '';
     view = { t0: 0, t1: RUN_SPAN };   // follow keeps this width, so it starts at a readable 10 seconds
     curA = null; curB = null;
   }
@@ -155,8 +164,13 @@ export function createTrendUI(ctx) {
   function runStatus() {
     const n = data ? data.t.length : 0;
     const secs = n > 1 ? (data.t[n - 1] - data.t[0]) / 1000 : 0;
-    setStatus(`Running: ${n} samples over ${secs < 90 ? secs.toFixed(1) + ' s' : (secs / 60).toFixed(1) + ' min'}`
-      + (lost ? `. Lost ${lost} sample${lost === 1 ? '' : 's'} while this page was busy, raise Sample every or the board buffer.` : '.'));
+    // A stopped run used to read exactly like a healthy one, so it looked as if it had simply finished.
+    const span = secs < 90 ? secs.toFixed(1) + ' s' : (secs / 60).toFixed(1) + ' min';
+    const lead = stopped ? `Stopped, ${stopped}`
+      : fails ? `Running, ${fails} failed read${fails === 1 ? '' : 's'} in a row, still trying`
+      : 'Running';
+    setStatus(`${lead}: ${n} samples over ${span}`
+      + (lost ? `. Lost ${lost} sample${lost === 1 ? '' : 's'} while this page was busy, raise Sample every or record fewer tags.` : '.'));
   }
 
   async function arm() {
@@ -168,7 +182,7 @@ export function createTrendUI(ctx) {
     const live = mode() !== 'sim';
     clearInterval(polling);
     if (c.kind === 'run') {
-      if (c.cap * (1 + slots.length) > 24000) return setStatus('Too many tags for the board buffer. Record fewer tags.');
+      c.cap = bufferFor(c, slots.length);   // sized by sample rate, so fast and slow get the same slack in seconds
       runReset(c.chs.slice());
       running = true; armed = false; follow = true;
       if (!live) { sim.armRun(slots, c.every, c.cap); polling = setInterval(runPollSim, 200); }
@@ -215,9 +229,24 @@ export function createTrendUI(ctx) {
         for (let i = 0; i < r.n; i++) rows.push(Array.from(w.subarray(i * (1 + r.nch), (i + 1) * (1 + r.nch))));
       }
       cursor = (r.from || 0) + r.n;
+      fails = 0;
       runAppend(rows);
+      // The board answering normally is not the same as the board still recording. If it restarts, or
+      // something else stops the capture, every read from here on is simply empty and the page used to sit
+      // at "Running" for ever with nothing arriving, which reads exactly like a finished capture.
+      if (r.state !== undefined && r.state !== TR.RUN) {
+        clearInterval(polling); running = false;
+        stopped = 'the board is no longer recording (it restarted, or the capture was stopped there)';
+      }
       runStatus(); draw();
-    } catch { clearInterval(polling); running = false; setStatus('Lost the connection to the board.'); render(); }
+    } catch {
+      // One dropped read over WiFi is normal on a board that is also doing its real job, so keep trying.
+      // Before this, a single failure ended the recording and the status still read like a finished run.
+      if (++fails < 8) { runStatus(); return; }
+      clearInterval(polling); running = false;
+      stopped = 'the board stopped answering (8 failed reads in a row)';
+      runStatus(); render();
+    }
   }
 
   function finish(names, rows, trig, every, scanMs) {
@@ -252,6 +281,7 @@ export function createTrendUI(ctx) {
     clearInterval(polling);
     if (running) {
       running = false;
+      stopped = 'you pressed Stop';
       if (mode() === 'sim') sim.stop();
       else { try { await dev.trendStop(project().deviceHost); } catch { /* it stops recording here either way */ } }
       runStatus(); render();
