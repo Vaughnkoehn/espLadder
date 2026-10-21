@@ -58,8 +58,25 @@ export async function helperRun(action, env, port, onText) {
 }
 
 const getJson = async (url) => { const r = await fetch(url); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.status); return j; };
-export async function libApply(glue) {
-  const r = await fetch('/api/libs/apply', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ cpp: glue.cpp, header: glue.header, deps: glue.deps }) });
+// Writes the glue, the package list and any library source files the manifests carry. Returns what it did:
+// { wrote, removed, unchanged }. A folder that is already there and was not made by espLadder is refused
+// (the thrown error carries .conflicts); call again with force = true once the user has said to overwrite it.
+export async function libApply(glue, force = false) {
+  const body = { cpp: glue.cpp, header: glue.header, deps: glue.deps, files: glue.files || {} };
+  if (force) body.force = true;
+  const r = await fetch('/api/libs/apply', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 404) throw new Error('the running helper is older than this editor. Close it and start node helper/serve.js again');
+  if (!r.ok) { const e = new Error(j.error || r.status); e.conflicts = j.conflicts || null; throw e; }
+  // An older helper takes the glue and quietly ignores the files, which would only show up as a missing header
+  // at the end of a build. It answers without a count, so say so here instead.
+  if (Object.keys(body.files).length && j.wrote === undefined) throw new Error('the running helper is older than this editor and cannot write library source files. Close it and start node helper/serve.js again');
+  return j;
+}
+
+// Opens the firmware lib folder in Explorer, Finder or the Linux file manager.
+export async function libReveal() {
+  const r = await fetch('/api/libs/reveal', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });
   const j = await r.json().catch(() => ({}));
   if (r.status === 404) throw new Error('the running helper is older than this editor. Close it and start node helper/serve.js again');
   if (!r.ok) throw new Error(j.error || r.status);

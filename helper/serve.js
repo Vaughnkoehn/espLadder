@@ -9,11 +9,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { espotaSend } from './espota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
+import { checkLibFiles, planLibFiles, folderList, topFolder, MARKER } from '../editor/js/libfiles.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EDITOR = path.join(ROOT, 'editor');
 // The installer keeps the firmware project in the user's data folder (it is edited and built in place) and points here with ESPLADDER_FIRMWARE.
 const FIRMWARE = process.env.ESPLADDER_FIRMWARE ? path.resolve(process.env.ESPLADDER_FIRMWARE) : path.join(ROOT, 'firmware');
+const LIBDIR = path.join(FIRMWARE, 'lib');
 const PORT = +process.env.PORT || 9091;
 const HOST = '127.0.0.1';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -86,10 +88,73 @@ const readBody = (req, limit = 2_000_000) => new Promise((resolve, reject) => {
   req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
   req.on('error', reject);
 });
-// Writes the generated glue and the dependency list into the firmware project.
-function applyLibs({ cpp, header, deps }) {
+// ---------- library source files ----------
+// A manifest can carry the library's own C++ (editor/js/libfiles.js). It is written into the firmware project's
+// lib folder, which is where PlatformIO looks with no other setting, and which is in a different place on every
+// machine (an installed espLadder keeps the firmware project in the user's data folder). Everything in a manifest
+// arrived by copy and paste, so the same rules the editor applies are applied again here: the browser is never
+// trusted about what may be written or where.
+function walkFolder(dir, base = dir, out = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) walkFolder(abs, base, out);
+    else out.push(path.relative(base, abs).split(path.sep).join('/'));
+  }
+  return out;
+}
+// What is on disk now for each library folder the manifest wants to write.
+function folderState(folders) {
+  const state = {};
+  for (const f of folders) {
+    const dir = path.join(LIBDIR, f);
+    const st = { exists: fs.existsSync(dir), ours: fs.existsSync(path.join(dir, MARKER)), have: {} };
+    if (st.exists) for (const rel of walkFolder(dir)) {
+      if (rel === MARKER) continue;
+      try { st.have[`${f}/${rel}`] = fs.readFileSync(path.join(dir, rel), 'utf8'); } catch { st.have[`${f}/${rel}`] = null; }
+    }
+    state[f] = st;
+  }
+  return state;
+}
+// Removes a file and then any folder it leaves empty, up to the library folder itself.
+function pruneUp(abs, stop) {
+  fs.unlinkSync(abs);
+  for (let d = path.dirname(abs); d.startsWith(stop + path.sep); d = path.dirname(d)) {
+    try { if (fs.readdirSync(d).length) break; fs.rmdirSync(d); } catch { break; }
+  }
+}
+function writeLibFiles(files, force) {
+  if (!Object.keys(files).length) return { wrote: 0, removed: 0, unchanged: 0 };
+  const bad = checkLibFiles(files);
+  if (bad.length) throw new Error(bad.slice(0, 4).join('; '));
+  fs.mkdirSync(LIBDIR, { recursive: true });
+  const plan = planLibFiles(files, folderState(folderList(files)), force);
+  if (plan.conflicts.length && !force) {
+    const e = new Error(`${plan.conflicts.join(', ')} already exists in the firmware lib folder and espLadder did not put it there`);
+    e.conflicts = plan.conflicts;
+    throw e;
+  }
+  const safe = (rel) => {
+    const abs = path.join(LIBDIR, rel);
+    if (abs !== path.normalize(abs) || !abs.startsWith(LIBDIR + path.sep)) throw new Error(`refusing to write outside the lib folder: ${rel}`);
+    return abs;
+  };
+  for (const [rel, text] of Object.entries(plan.write)) {
+    const abs = safe(rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, text);
+  }
+  for (const rel of plan.remove) { const abs = safe(rel); if (fs.existsSync(abs)) pruneUp(abs, path.join(LIBDIR, topFolder(rel))); }
+  for (const f of plan.mark) fs.writeFileSync(path.join(LIBDIR, f, MARKER), JSON.stringify({ installedBy: 'espLadder', folder: f, when: new Date().toISOString() }, null, 1) + '\n');
+  return { wrote: Object.keys(plan.write).length, removed: plan.remove.length, unchanged: plan.unchanged, folders: plan.mark, forced: force ? plan.conflicts : [] };
+}
+
+// Writes the generated glue, the dependency list and any library source files into the firmware project.
+function applyLibs({ cpp, header, deps, files, force }) {
   if (typeof cpp !== 'string' || typeof header !== 'string' || !Array.isArray(deps)) throw new Error('bad request');
+  if (files !== undefined && (typeof files !== 'object' || files === null || Array.isArray(files))) throw new Error('bad request');
   for (const d of deps) if (!safeLib(d)) throw new Error(`bad library name: ${d}`);
+  const wrote = writeLibFiles(files || {}, force === true);   // first, so a refused file leaves platformio.ini alone
   fs.writeFileSync(path.join(FIRMWARE, 'src', 'lib_glue.cpp'), cpp);
   fs.writeFileSync(path.join(FIRMWARE, 'src', 'lib_glue.h'), header);
   const ini = path.join(FIRMWARE, 'platformio.ini');
@@ -98,6 +163,16 @@ function applyLibs({ cpp, header, deps }) {
   if (!re.test(t)) throw new Error('platformio.ini has no LIBS-BEGIN / LIBS-END markers');
   t = t.replace(re, (_, a, b) => a + deps.map((d) => `    ${d}\n`).join('') + '    ' + b.trim());
   fs.writeFileSync(ini, t);
+  return wrote;
+}
+// Shows the firmware lib folder in Explorer, Finder or the Linux file manager. Takes no parameters: the folder
+// is always this helper's own, so nothing a page sends can point it somewhere else.
+function revealLibDir() {
+  fs.mkdirSync(LIBDIR, { recursive: true });
+  const cmd = process.platform === 'win32' ? 'explorer' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const c = spawn(cmd, [LIBDIR], { detached: true, stdio: 'ignore', windowsHide: true });
+  c.on('error', () => { /* no file manager, the path is on screen anyway */ });
+  c.unref();
 }
 // ---------- exports ----------
 const SAFE_PATH = /^[A-Za-z0-9_.\-]+(\/[A-Za-z0-9_.\-]+)*$/;
@@ -147,7 +222,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
     if (url.pathname === '/api/env') {
       if (!pio) pio = findPio();
-      return json(res, 200, { helper: true, ver: 6, pio: pio ? pio.version : null, firmware: FIRMWARE });
+      return json(res, 200, { helper: true, ver: 7, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR });
     }
     if (url.pathname === '/api/discover') {
       // find espLadder boards: ask every address in this computer's /24 networks for /api/info (plus any ?extra=ip list)
@@ -223,10 +298,13 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ok: true });
         }
         if (url.pathname === '/api/libs/apply' && req.method === 'POST') {
-          applyLibs(JSON.parse(await readBody(req)));
-          return json(res, 200, { ok: true });
+          return json(res, 200, { ok: true, ...applyLibs(JSON.parse(await readBody(req))) });
         }
-      } catch (e) { return json(res, 400, { error: String(e.message || e) }); }
+        if (url.pathname === '/api/libs/reveal' && req.method === 'POST') {
+          revealLibDir();
+          return json(res, 200, { ok: true, libdir: LIBDIR });
+        }
+      } catch (e) { return json(res, e.conflicts ? 409 : 400, { error: String(e.message || e), ...(e.conflicts ? { conflicts: e.conflicts } : {}) }); }
     }
     return json(res, 404, { error: 'not found' });
   }

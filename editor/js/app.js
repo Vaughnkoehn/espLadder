@@ -8,13 +8,14 @@ import * as dev from './device.js';
 import { boardCopy, packProject, unpackProject, storedState, PROJECT_FW } from './projstore.js';
 import { createLibView } from './libview.js';
 import { checkBoard } from './boardcheck.js';
-import { helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
+import { helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, libReveal, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
 import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
 import { PulseSim, ioxScale } from './ioext.js';
 import { SKILLS } from './skilltext.js';
 import { OLED_MANIFEST, MQTT_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
 import { generateGlue } from './libgen.js';
+import { libFilesSummary } from './libfiles.js';
 import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
@@ -1872,11 +1873,12 @@ async function refreshHelper() {
   if (el) {
     if (!helper) el.textContent = 'Local helper not detected. Start it with: node helper/serve.js and open http://localhost:9091. Firmware build and flash need it.';
     else if (!helper.pio) el.textContent = 'Helper is running but PlatformIO was not found. Install the PlatformIO extension in VS Code, or pip install platformio.';
-    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 6 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
+    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 7 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
   }
   usbPorts = helper ? await helperPorts() : [];
   drawPortList();
   fillFwPort();
+  if (tab === 'libs') renderLibs();   // the Libraries page shows the helper's lib folder, which is only known now
   if (helper) discoverDevices();
 }
 
@@ -2664,6 +2666,54 @@ const renameLibInstance = (from, to) => {
   project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
 };
 
+// Where the helper keeps library source files. An installed espLadder holds the firmware project in the user's
+// data folder, so this is a different path on every machine and the app is the only thing that knows it.
+function libDir() {
+  if (!helper) return '';
+  if (helper.libdir) return helper.libdir;
+  if (!helper.firmware) return '';
+  return helper.firmware + (helper.firmware.includes('\\') ? '\\lib' : '/lib');
+}
+
+// A manifest can bring the library's own C++ with it. Write it as soon as the manifest is added, so a bad file
+// is reported while the user is still looking at the manifest instead of at the first build.
+async function installLibFiles(man) {
+  const files = man.files || {};
+  if (!Object.keys(files).length) return;
+  const where = libDir();
+  if (HOSTED || !helper || !where) {
+    cons('warn', `${libFilesSummary(files)}: the files travel in the project and are written into the firmware lib folder the first time you build with the local app.`);
+    return;
+  }
+  if (!(helper.ver >= 7)) {
+    cons('warn', `${libFilesSummary(files)}: the running helper is older than this editor and cannot write library files. Close it and start node helper/serve.js again, then paste the manifest once more.`);
+    toast('Restart the helper to install this library');
+    return;
+  }
+  const list = Object.keys(files).sort().map((f) => '  ' + f).join('\n');
+  if (!confirm(`This manifest brings ${libFilesSummary(files)}.\n\nThey will be written into:\n${where}\n\n${list}\n\nWrite them now?`)) {
+    cons('warn', 'The library source files were not written. They stay in the project and the next firmware build writes them.');
+    return;
+  }
+  let glue;
+  try { glue = generateGlue(project); } catch (e) { return fail('Library files: ' + e.message); }
+  const done = (r) => {
+    const bits = [`${r.wrote} written`];
+    if (r.unchanged) bits.push(`${r.unchanged} already up to date`);
+    if (r.removed) bits.push(`${r.removed} removed`);
+    cons('info', `Library source files in ${where}: ${bits.join(', ')}.`);
+    toast(`${r.wrote} library file${r.wrote === 1 ? '' : 's'} written into the firmware folder`);
+  };
+  try { done(await libApply(glue)); } catch (e) {
+    if (!e.conflicts) return fail('Library files: ' + e.message);
+    if (!confirm(`${e.conflicts.join(', ')} already exists in\n${where}\nand espLadder did not put it there.\n\nOverwrite the files this manifest brings? Nothing else in that folder is touched, and there is no undo.`)) {
+      cons('warn', `Left ${e.conflicts.join(', ')} alone. The library will not build until the folder is removed or the manifest uses another name.`);
+      return;
+    }
+    try { done(await libApply(glue, true)); } catch (e2) { fail('Library files: ' + e2.message); }
+  }
+}
+
 function renderLibs() {
   const inst = project.libs || [];
   const rows = inst.map((l, i) => {
@@ -2676,6 +2726,7 @@ function renderLibs() {
     <div class="card"><h3>Libraries in this project</h3>
       <p class="muted small">Each library gets an instance name. To add a new Arduino or PlatformIO library, ask your AI to write a manifest with the espladder-library-manifest skill, then use Paste a manifest. Its functions appear under Library in the insert bar. Settings are sent with the program, no firmware change needed for those. A new library (or new functions) needs one firmware build: Download notices when the board does not have it yet and offers to build and upload it for you.</p>
       ${inst.length ? `<table class="libtab"><tr><th>Instance</th><th>Library</th><th>Settings</th><th></th><th></th></tr>${rows}</table>` : '<p class="muted">No libraries added yet.</p>'}
+      ${libDir() ? `<p class="muted small">A library that brings its own C++ is written into <code>${esc(libDir())}</code> for you, so there is nothing to copy by hand. <button class="mini" data-lact="libopen">Open folder</button></p>` : ''}
       <div class="row"><button class="primary" data-lact="addlib">+ Add library...</button></div>
       <div id="manbox" class="hidden"><p class="muted small">Paste a manifest your AI wrote. It describes the library's settings and the instructions it adds to the insert bar.</p>
         <textarea id="manText" spellcheck="false" style="width:100%;height:160px;font:12px ui-monospace,Consolas,monospace"></textarea>
@@ -2852,7 +2903,9 @@ async function onLibsClick(e) {
   else if (a === 'paste') { $('#manbox').classList.remove('hidden'); $('#manText').value = ''; }
   else if (a === 'manclose') $('#manbox').classList.add('hidden');
   else if (a === 'manskill') openSkillPopup('espladder-library-manifest');
+  else if (a === 'libopen') { try { await libReveal(); } catch (err) { fail('Could not open the folder: ' + err.message); } }
   else if (a === 'manok') {
+    let added = null;
     try {
       const m = JSON.parse($('#manText').value);
       const bad = checkManifest(m);
@@ -2860,8 +2913,9 @@ async function onLibsClick(e) {
       m.settings = m.settings || []; m.include = m.include || []; m.deps = m.deps || [];
       if (BUILTIN[m.id]) throw new Error('That id is built in');
       addInstance(m);
+      added = m;
     } catch (err) { toast('Manifest: ' + err.message); }
-
+    if (added) await installLibFiles(added);
   }
 }
 
@@ -3685,7 +3739,7 @@ async function init() {
 
   trendUI = createTrendUI({ $, project: () => project, mode: () => mode, dt, toast, fail, persist: () => persist() });
   trendUI.init();
-  libView = createLibView({ $, esc, getProject: () => project, getManifest, onRename: (ix, v) => renameInstance(ix, v), onSetting: (ix, name, v) => { snap(); project.libs[ix].settings[name] = Number.isFinite(v) ? v : 0; changed(); } });
+  libView = createLibView({ $, esc, getProject: () => project, getManifest, getLibDir: libDir, onRename: (ix, v) => renameInstance(ix, v), onSetting: (ix, name, v) => { snap(); project.libs[ix].settings[name] = Number.isFinite(v) ? v : 0; changed(); } });
   $('#propNav').addEventListener('click', (e) => { const b = e.target.closest('button[data-sec]'); if (b) { propSec = b.dataset.sec; propLayout(); } });
   $('#projName').addEventListener('click', renameProject);
   $('#btnFile').addEventListener('click', openFileMenu);

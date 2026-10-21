@@ -21,6 +21,7 @@ No em dashes in prose. Keep notes brief.
   "include": ["DHT.h"],                      // headers
   "deps": ["adafruit/DHT sensor library"],   // PlatformIO lib_deps names, exact registry name
   "preamble": "",                             // optional C++ at file level (helpers, defines)
+  "files": {},                                // optional, a library you wrote yourself, see "When there is no existing library"
   "type": "DHT",                              // C++ class, required when "new" is used
   "settings": [ {"name":"pin","type":"int","label":"Data pin (GPIO)","default":4} ],  // per instance, int or bool, set in the app, no rebuild
   "new": "new DHT(pin, model)",               // settings are in scope by name
@@ -57,6 +58,7 @@ Run through this list. If you can run node, validate by loading the app's `check
 - `{obj}` only used with `new` and `type`, always with `.`, never `->`.
 - Every identifier used in code exists in the library (check the header), and the header file name in `include` is correct.
 - `deps` uses the exact PlatformIO registry name, or a git URL if it is not in the registry.
+- With a `files` block: every path is `Folder/...`, every folder has its `library.json`, the extensions are allowed, nothing is a placeholder, and `deps` is empty.
 - State plainly what you could not verify (not compiled, not tested on hardware). Never claim it was run on a board.
 
 ## When there is no existing library (write it from scratch)
@@ -65,22 +67,34 @@ Use this when the user describes what they want ("a debounced counter", "a movin
 
 Preamble mode: about 40 lines of C++ or fewer, no hardware driver (a filter, a counter, a scaler). The code goes in the manifest `preamble` and nothing else is needed. Leave `include` and `deps` empty unless you need core headers (Arduino.h, Wire.h, math.h).
 
-Library mode: stateful code, anything longer than that, any chip driver, or anything the user may reuse outside espLadder. You write a real Arduino library (files), then a thin manifest that wraps its public methods exactly like the DHT example. Output the files first, each in its own fenced block with the file path on the line above it, then the manifest, then the notes.
+Library mode: stateful code, anything longer than that, any chip driver, or anything the user may reuse outside espLadder. You write a real Arduino library, then a thin manifest that wraps its public methods exactly like the DHT example. The library files go INSIDE the manifest, in a `files` block, so the user still pastes one thing and copies nothing.
 
-### Library layout (library mode)
+### The files block (library mode)
 ```
-firmware/lib/LibName/library.json
-firmware/lib/LibName/src/LibName.h
-firmware/lib/LibName/src/LibName.cpp      (omit for a header only library)
+{ "id": "lvl", "name": "Tank level", "include": ["TankLevel.h"], "deps": [], "type": "TankLevel",
+  "files": {
+    "TankLevel/library.json": "{\n \"name\": \"TankLevel\",\n \"version\": \"0.1.0\",\n \"frameworks\": \"arduino\",\n \"platforms\": \"espressif32\"\n}\n",
+    "TankLevel/src/TankLevel.h": "#pragma once\n#include <Arduino.h>\nclass TankLevel { ... };\n",
+    "TankLevel/src/TankLevel.cpp": "#include \"TankLevel.h\"\n..."
+  },
+  "settings": [ ... ], "new": "new TankLevel(pin)", "init": "{obj}.begin();", "functions": [ ... ] }
 ```
-- Folder and class name: CamelCase, unique, and not the name of a registry library (do not call it DHT or Adafruit_anything).
-- library.json: `{ "name": "LibName", "version": "0.1.0", "frameworks": "arduino", "platforms": "espressif32" }`
-- Manifest: `include` is `["LibName.h"]`, `deps` is `[]` (the library is local), `type` is the class, `new` builds it with the settings, `init` calls `{obj}.begin();`.
+espLadder writes these into the firmware project's `lib` folder. Never tell the user a path: that folder is in a different place on every machine (the installed app keeps the firmware project in the user's data folder on Windows, macOS and Linux), and the app shows the real one on the Libraries page with an Open folder button.
 
-### Where the user puts it
-Give both options in plain words and let the user pick.
-1. Local folder (no git needed). Copy the `LibName` folder into the `lib` folder inside the `firmware` folder of the espLadder folder (for example `esp32-ladder/firmware/lib/LibName`). Create `lib` if it is missing. The espLadder helper builds from that folder, so PlatformIO finds it with no other setting. Build and upload from the editor as usual.
-2. Git (for people who already use it). Push the folder to a GitHub repo (the folder contents at the repo root, so library.json is at the top) and put the repo URL in the manifest `deps` instead of leaving it empty. Nothing is copied by hand.
+Rules the app enforces, so get them right or the paste is refused:
+- Every path starts with the library folder name, then the file: `LibName/library.json`, `LibName/src/LibName.h`. Forward slashes only, at most 4 levels deep, 120 characters per path.
+- Folder name: starts with a letter, then letters, digits and underscores (32 characters at most). CamelCase, unique, and not the name of a registry library (do not call it DHT or Adafruit_anything) or of one the user may already have (RatgdoGdo, DoorEncoder). Not `src`, `include` or `lib`.
+- Every folder needs its own `LibName/library.json`: `{ "name": "LibName", "version": "0.1.0", "frameworks": "arduino", "platforms": "espressif32" }`
+- Only `.h .hpp .hh .c .cc .cpp .json .md .txt`. At most 24 files, 4 folders, 128 KB per file and 512 KB in all.
+- The contents are JSON strings, so newlines are `\n` and quotes are escaped. Write real, complete code, never a placeholder or an ellipsis: whatever you put there is what gets compiled.
+- Manifest: `include` is `["LibName.h"]`, `deps` is `[]` (the library is local, it is not a registry package), `type` is the class, `new` builds it with the settings, `init` calls `{obj}.begin();`.
+
+Also give the files as ordinary fenced code blocks after the manifest, one per file with its path on the line above, so the user can read them without digging through JSON. Say that the manifest is the copy that counts.
+
+### What the user sees
+Paste the manifest, and the app lists the files, says which folder it is writing them into and asks once. After that they are on disk and every build uses them. If a folder of that name is already there and espLadder did not create it, the app refuses and asks before overwriting, so pick a name that is unlikely to clash. Changing the library later means pasting the updated manifest: files that are no longer in it are removed, and a hand edit made in the folder is overwritten.
+
+Git is still an option for someone who prefers it: push the folder to a GitHub repo (contents at the repo root, so library.json is at the top), put the repo URL in `deps` and leave `files` out. Offer it only if the user asks, the files block is simpler.
 
 ### Rules for code you write (both modes)
 - The constructor only stores values. All hardware work (pinMode, Wire.begin, sensor setup) goes in a `begin()` method that `init` calls, because the object is created before the board is set up.
@@ -90,10 +104,10 @@ Give both options in plain words and let the user pick.
 - For hardware drivers (I2C, SPI, custom protocols) never work from memory. Ask for the datasheet, register map or a working Arduino sketch, and say which values came from it. With none, say the driver is unverified.
 
 ### Say plainly
-The C++ is not compiled until the user builds the firmware (Write glue, then build and upload), so a typo shows up as a build error there. Offer to fix it if they paste the error. Never claim it was compiled or tested on a board. In the notes list the instructions, the settings to set, any limits (blocking avoided, sentinels used, rough flash cost), where the files go, and anything unverified.
+The C++ is not compiled until the user builds the firmware (build and upload), so a typo shows up as a build error there. Offer to fix it if they paste the error: you change the manifest and they paste it again, they never edit the files on disk. Never claim it was compiled or tested on a board. In the notes list the instructions, the settings to set, any limits (blocking avoided, sentinels used, rough flash cost), the library folder name the app will create, and anything unverified.
 
 ## Worked example (DHT)
 The DHT function `readTemperature(bool S, bool force)` takes S = true for Fahrenheit. Expose it as two instructions (DHT_TEMP_C using `{obj}.readTemperature(false)`, DHT_TEMP_F using `{obj}.readTemperature(true)`) and DHT_HUMIDITY using `{obj}.readHumidity()`, ret float, setting `pin` and sensor model, `init` `{obj}.begin();`, include `DHT.h`, dep `adafruit/DHT sensor library`. Note that NaN means a failed read.
 
 ## After the manifest
-Tell the user: Library Manager > Paste a manifest... > OK, set the instance settings (pin and so on) on the library page, then Write glue, build and upload once. After that the instructions appear in the Library menu and later downloads need no reflash.
+Tell the user: Library Manager > Paste a manifest... > OK, set the instance settings (pin and so on) on the library page, then build and upload once. With a `files` block the app asks first and writes the files itself, nothing is copied by hand. After that the instructions appear in the Library menu and later downloads need no reflash.

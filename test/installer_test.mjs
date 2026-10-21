@@ -156,6 +156,12 @@ function makeTemplate(dir, files) {
   ok(!/secplus|AS5600|EspSoftwareSerial|esp32_wroom_da/.test(ini), 'no personal libraries or custom board in the template ini');
   ok(fs.readdirSync(path.join(fw, 'lib')).join() === 'README.md', 'firmware/lib holds only its README');
   ok(get(path.join(fw, 'src/lib_glue.h')).includes('LIB_JSON "{}"'), 'library glue is the empty one');
+  {
+    // Two files in src defining the glue link as a duplicate symbol and every build in the installed copy fails.
+    const srcFiles = fs.readdirSync(path.join(fw, 'src'));
+    const glue = srcFiles.filter((f) => f.endsWith('.cpp') && /\bint\s+lvm_lib_attach\s*\(/.test(get(path.join(fw, 'src', f))));
+    ok(glue.join() === 'lib_glue.cpp', `the template ships exactly one library glue (found ${JSON.stringify(glue)})`);
+  }
   ok(get(path.join(fw, 'src/embedded_program.h')).includes('EMBED_NAME') && get(path.join(fw, 'src/embedded_program.h')).includes('EMBED_LEN = 0'), 'embedded program is the empty one');
   ok(!get(path.join(fw, 'include/board_custom.h')).includes('BOARD_ID'), 'custom board header is a stub');
   ok(!fs.existsSync(path.join(fw, '.pio')), 'no build cache');

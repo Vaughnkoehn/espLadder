@@ -117,5 +117,16 @@ export function generateGlue(project) {
     ...mans.map((m) => `#define LIB_HAS_${m.id.replace(/[^A-Za-z0-9_]/g, '_')} 1`),
     `#define LIB_JSON ${JSON.stringify(JSON.stringify(Object.fromEntries(mans.map((m) => [m.id, manifestHash(m)]))))}`, ''].join('\n');
   const deps = [...new Set(mans.flatMap((m) => m.deps || []))];
-  return { cpp: L.join('\n') + '\n', header, deps, ids: mans.map((m) => m.id), hashes: Object.fromEntries(mans.map((m) => [m.id, manifestHash(m)])) };
+  return { cpp: L.join('\n') + '\n', header, deps, files: libFilesOf(mans), ids: mans.map((m) => m.id), hashes: Object.fromEntries(mans.map((m) => [m.id, manifestHash(m)])) };
+}
+
+// The library source files of every manifest in use, merged. Two manifests may ship the same file (a shared
+// helper library) as long as the text is identical; different text is a mistake the user has to settle.
+export function libFilesOf(mans) {
+  const out = {}, from = {};
+  for (const m of mans) for (const [rel, text] of Object.entries(m.files || {})) {
+    if (out[rel] !== undefined && out[rel] !== text) throw new Error(`libraries ${from[rel]} and ${m.id} both ship ${rel} with different contents, remove one of them`);
+    out[rel] = text; from[rel] = m.id;
+  }
+  return out;
 }

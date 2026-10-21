@@ -1168,5 +1168,131 @@ function crossCheck(name, proj, vectors, hooks) {
   }
 }
 
+// Only one file under firmware/src may define the library glue. A second copy there (a .example.cpp, a backup)
+// links as a duplicate symbol and every firmware build fails, which is exactly what happened once.
+{
+  const srcDir = path.join(here, '../firmware/src');
+  const defines = fs.readdirSync(srcDir).filter((f) => f.endsWith('.cpp') && /\bint\s+lvm_lib_attach\s*\(/.test(fs.readFileSync(path.join(srcDir, f), 'utf8')));
+  ok(defines.length === 1 && defines[0] === 'lib_glue.cpp', `exactly one glue in firmware/src, and it is lib_glue.cpp (found ${JSON.stringify(defines)})`);
+  ok(fs.existsSync(path.join(here, '../firmware/glue-example/lib_glue.cpp')), 'the no-library example glue is kept outside src, where PlatformIO will not compile it');
+}
+
+// Library source files carried in a manifest (editor/js/libfiles.js) and what the helper would write.
+// These are the rules that decide what the app writes to someone's disk, so they are checked hard here.
+{
+  const { checkLibFiles, planLibFiles, LIMITS, MARKER } = await import('../editor/js/libfiles.js');
+  const { libFilesOf } = await import('../editor/js/libgen.js');
+  const { checkManifest } = await import('../editor/js/libs.js');
+  const good = { 'MyLib/library.json': '{"name":"MyLib"}', 'MyLib/src/MyLib.h': '#pragma once\n', 'MyLib/src/MyLib.cpp': '#include "MyLib.h"\n' };
+
+  ok(checkLibFiles(undefined).length === 0 && checkLibFiles({}).length === 0, 'no files block is fine');
+  ok(checkLibFiles(good).length === 0, `a plain library passes: ${JSON.stringify(checkLibFiles(good))}`);
+  const refuses = (files, why, what) => { const b = checkLibFiles(files); ok(b.length > 0 && b.join(' ').includes(what), `${why} (got ${JSON.stringify(b)})`); };
+  refuses({ 'MyLib/library.json': '{}', '../evil.h': 'x' }, 'a path that climbs out of the folder is refused', 'library folder name');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/../../evil.h': 'x' }, 'a path that climbs out mid-way is refused', 'not plain');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib\\src\\x.h': 'x' }, 'a backslash path is refused', 'backslash');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/run.sh': 'rm -rf /' }, 'a shell script is refused', 'only h, hpp');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/x.py': 'import os' }, 'a python file is refused', 'only h, hpp');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/.hidden.h': 'x' }, 'a dotfile is refused', 'not plain');
+  refuses({ 'top.h': 'x' }, 'a file at the top of lib is refused', 'inside a library folder');
+  refuses({ 'MyLib/src/MyLib.h': '#pragma once\n' }, 'a folder with no library.json is refused', 'library.json');
+  refuses({ 'src/library.json': '{}' }, 'the reserved folder name src is refused', 'reserved name');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/x.h': 'a\0b' }, 'a zero byte is refused', 'zero byte');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/x.h': 42 }, 'a non-string file is refused', 'must be text');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/x.h': 'y'.repeat(LIMITS.file + 1) }, 'an oversized file is refused', 'the most allowed for one file');
+  refuses(Object.fromEntries([...Array(LIMITS.files + 2)].map((_, i) => [`MyLib/f${i}.h`, 'x'])), 'too many files is refused', 'the most allowed is');
+  refuses({ 'MyLib/library.json': '{}', 'MyLib/a/b/c/d/e.h': 'x' }, 'too deep a path is refused', 'folders deep');
+  {
+    const big = {};
+    for (let i = 0; i < 8; i++) { big[`MyLib/f${i}.h`] = 'y'.repeat(LIMITS.file - 1); }
+    big['MyLib/library.json'] = '{}';
+    refuses(big, 'too much in total is refused', 'add up to');
+  }
+  ok(checkManifest({ id: 'x', name: 'X', files: { 'MyLib/run.sh': 'x' }, functions: [{ id: 'a', name: 'X_A', label: 'Result is a', args: [], ret: 'int', expr: '1' }] }).some((s) => s.includes('only h, hpp')), 'a pasted manifest is refused for a bad file, not just for a bad function');
+
+  // what the helper would do on disk
+  {
+    const fresh = planLibFiles(good, {});
+    ok(Object.keys(fresh.write).length === 3 && fresh.mark.join() === 'MyLib' && !fresh.conflicts.length && !fresh.remove.length, 'a new folder: write everything and mark it as ours');
+    const same = planLibFiles(good, { MyLib: { exists: true, ours: true, have: { ...good } } });
+    ok(!Object.keys(same.write).length && same.unchanged === 3, 'nothing is rewritten when the text is identical (PlatformIO would rebuild it)');
+    const edited = planLibFiles(good, { MyLib: { exists: true, ours: true, have: { ...good, 'MyLib/src/MyLib.h': 'old\n' } } });
+    ok(Object.keys(edited.write).join() === 'MyLib/src/MyLib.h', 'only the file that changed is written');
+    const dropped = planLibFiles(good, { MyLib: { exists: true, ours: true, have: { ...good, 'MyLib/src/Gone.h': 'x' } } });
+    ok(dropped.remove.join() === 'MyLib/src/Gone.h', 'a file the manifest no longer has is removed from a folder we own');
+    const theirs = { MyLib: { exists: true, ours: false, have: { 'MyLib/src/MyLib.h': 'handwritten\n' } } };
+    const clash = planLibFiles(good, theirs);
+    ok(clash.conflicts.join() === 'MyLib' && !Object.keys(clash.write).length && !clash.remove.length && !clash.mark.length, 'a folder espLadder did not create is left completely alone');
+    const forced = planLibFiles(good, theirs, true);
+    ok(forced.conflicts.join() === 'MyLib' && Object.keys(forced.write).length === 3 && !forced.remove.length && !forced.mark.length, 'forcing writes the listed files but removes nothing and does not claim the folder');
+  }
+
+  // merging the files of every manifest in a project
+  {
+    const a = { id: 'a', files: { 'Shared/library.json': '{}', 'Shared/src/S.h': 'one\n' } };
+    const b = { id: 'b', files: { 'Shared/library.json': '{}', 'Shared/src/S.h': 'one\n' } };
+    ok(Object.keys(libFilesOf([a, b])).length === 2, 'two manifests may ship the same file when the text is identical');
+    let threw = '';
+    try { libFilesOf([a, { id: 'c', files: { 'Shared/src/S.h': 'two\n' } }]); } catch (e) { threw = e.message; }
+    ok(/both ship/.test(threw), 'two manifests shipping different text for one file is reported');
+    ok(Object.keys(libFilesOf([{ id: 'd' }])).length === 0, 'a manifest with no files contributes none');
+  }
+
+  // the helper really writes, really refuses, and really cleans up
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'espladder-libs-'));
+    const env = { ...process.env, ESPLADDER_FIRMWARE: path.join(dir, 'firmware'), PORT: '9194', ESPLADDER_NO_OPEN: '1' };
+    const fw = env.ESPLADDER_FIRMWARE, lib = path.join(fw, 'lib');
+    fs.mkdirSync(path.join(fw, 'src'), { recursive: true });
+    fs.copyFileSync(path.join(here, '../firmware/platformio.ini'), path.join(fw, 'platformio.ini'));
+    const srv = spawn(process.execPath, [path.join(here, '../helper/serve.js')], { env, stdio: 'ignore' });
+    const post = async (p, body) => {
+      const r = await fetch(`http://localhost:9194${p}`, { method: 'POST', headers: { Origin: 'http://localhost:9194', 'Content-Type': 'text/plain' }, body: JSON.stringify(body) });
+      return { status: r.status, json: await r.json().catch(() => ({})) };
+    };
+    const apply = (files, force) => post('/api/libs/apply', { cpp: '// glue\n', header: '#pragma once\n', deps: [], files, force });
+    try {
+      for (let i = 0; i < 60; i++) { try { if ((await fetch('http://localhost:9194/api/env')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
+      const envr = await (await fetch('http://localhost:9194/api/env')).json();
+      ok(envr.ver >= 7 && envr.libdir === lib, 'the helper reports the lib folder so the app can show it');
+
+      let r = await apply(good);
+      ok(r.status === 200 && r.json.wrote === 3, `three files written (${JSON.stringify(r.json)})`);
+      ok(fs.readFileSync(path.join(lib, 'MyLib', 'src', 'MyLib.h'), 'utf8') === good['MyLib/src/MyLib.h'], 'the file on disk is what the manifest said');
+      ok(fs.existsSync(path.join(lib, 'MyLib', MARKER)), 'the folder is marked as written by espLadder');
+
+      const before = fs.statSync(path.join(lib, 'MyLib', 'src', 'MyLib.h')).mtimeMs;
+      await new Promise((res) => setTimeout(res, 20));
+      r = await apply(good);
+      ok(r.json.wrote === 0 && r.json.unchanged === 3 && fs.statSync(path.join(lib, 'MyLib', 'src', 'MyLib.h')).mtimeMs === before, 'applying the same files again touches nothing, so PlatformIO does not rebuild');
+
+      const trimmed = { 'MyLib/library.json': good['MyLib/library.json'], 'MyLib/src/MyLib.h': '#pragma once\n// v2\n' };
+      r = await apply(trimmed);
+      ok(r.json.wrote === 1 && r.json.removed === 1 && !fs.existsSync(path.join(lib, 'MyLib', 'src', 'MyLib.cpp')), 'a file dropped from the manifest is removed from our folder');
+
+      fs.mkdirSync(path.join(lib, 'Theirs', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(lib, 'Theirs', 'src', 'Theirs.h'), 'handwritten\n');
+      const theirs = { 'Theirs/library.json': '{"name":"Theirs"}', 'Theirs/src/Theirs.h': 'from the manifest\n' };
+      r = await apply(theirs);
+      ok(r.status === 409 && r.json.conflicts.join() === 'Theirs' && fs.readFileSync(path.join(lib, 'Theirs', 'src', 'Theirs.h'), 'utf8') === 'handwritten\n', 'a folder the user made is refused, not overwritten');
+      r = await apply(theirs, true);
+      ok(r.status === 200 && fs.readFileSync(path.join(lib, 'Theirs', 'src', 'Theirs.h'), 'utf8') === 'from the manifest\n' && !fs.existsSync(path.join(lib, 'Theirs', MARKER)), 'forcing overwrites but still does not claim the folder');
+
+      for (const [files, why] of [
+        [{ '../../../evil.h': 'x' }, 'a path outside the lib folder'],
+        [{ 'MyLib/library.json': '{}', 'MyLib/evil.sh': 'x' }, 'a shell script'],
+        [{ 'Nope/src/x.h': 'x' }, 'a folder with no library.json'],
+      ]) {
+        r = await apply(files);
+        ok(r.status === 400, `the helper refuses ${why} even though the editor checked first`);
+      }
+      ok(!fs.existsSync(path.join(fw, '..', 'evil.h')) && !fs.existsSync(path.join(lib, '..', '..', 'evil.h')), 'nothing was written outside the lib folder');
+
+      r = await post('/api/libs/apply', { cpp: '// glue\n', header: '#pragma once\n', deps: [], files: [] });
+      ok(r.status === 400, 'a files block that is not an object is refused');
+    } finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

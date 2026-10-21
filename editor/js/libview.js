@@ -2,8 +2,9 @@
 // Everything comes from the manifest, so it reads the same for every library. (The source code viewer was removed on request:
 // ask your AI what a library does, and have it write the manifest with the espladder-library-manifest skill.)
 import { manName } from './libs.js';
+import { folderList } from './libfiles.js';
 
-export function createLibView({ $, esc, getProject, getManifest, onSetting, onRename }) {
+export function createLibView({ $, esc, getProject, getManifest, onSetting, onRename, getLibDir }) {
   let ix = -1;
   const instance = () => (getProject().libs || [])[ix] || null;
 
@@ -17,6 +18,18 @@ export function createLibView({ $, esc, getProject, getManifest, onSetting, onRe
       ${(f.args || []).length ? `<table class="lvargs">${f.args.map(argRow).join('')}</table>` : '<div class="muted small">No arguments.</div>'}
       ${f.ret ? `<div class="small">Puts the result (${esc(f.ret)}) in a tag you choose.</div>` : ''}</div>`;
 
+  // Libraries whose source travels in the manifest: say which files they are and where they are written, so the
+  // folder is never something the user has to go looking for (it is in a different place on every machine).
+  function filesCard(man) {
+    const files = Object.keys(man.files || {}).sort();
+    if (!files.length) return '';
+    const dir = getLibDir ? getLibDir() : '';
+    return `<h4>Source files</h4>
+      <p class="muted small">This library brings its own C++. espLadder writes it into ${dir ? `<code>${esc(dir)}</code>` : 'the firmware lib folder'} when you build, so there is nothing to copy by hand. Editing a file there is undone by the next build: change the manifest instead.</p>
+      <table class="lvargs">${files.map((f) => `<tr><td><code>${esc(f)}</code></td><td class="muted small">${(man.files[f].match(/\n/g) || []).length + 1} lines</td></tr>`).join('')}</table>
+      <div class="muted small">Folder${folderList(man.files).length === 1 ? '' : 's'}: ${folderList(man.files).map((f) => `<code>${esc(f)}</code>`).join(', ')}</div>`;
+  }
+
   function page(inst, man) {
     const settings = (man.settings || []).map((s) => `<tr><td><label for="lvs_${esc(s.name)}">${esc(s.label || s.name)}</label></td><td><input id="lvs_${esc(s.name)}" data-lvset="${esc(s.name)}" type="number" value="${esc(inst.settings?.[s.name] ?? s.default ?? 0)}"></td></tr>`).join('');
     return `<div class="lvpage">
@@ -25,7 +38,8 @@ export function createLibView({ $, esc, getProject, getManifest, onSetting, onRe
       ${(man.deps || []).length ? `<div class="small">Package: ${man.deps.map((d) => `<code>${esc(d)}</code>`).join(', ')}</div>` : ''}
       ${settings ? `<h4>Settings</h4><table class="lvset">${settings}</table>` : ''}
       <h4>Instructions</h4>
-      <div class="lvfns">${(man.functions || []).map(fnCard).join('') || '<span class="muted small">none</span>'}</div></div>`;
+      <div class="lvfns">${(man.functions || []).map(fnCard).join('') || '<span class="muted small">none</span>'}</div>
+      ${filesCard(man)}</div>`;
   }
 
   function render(i) {

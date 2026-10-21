@@ -4,6 +4,7 @@
 //
 // Manifest:
 // { id, name, include:[headers], deps:[platformio lib names], preamble:"C++ at file level", type:"C++ class" (optional),
+//   files:{"MyLib/library.json":"...","MyLib/src/MyLib.h":"..."},  // optional, written into firmware/lib by the helper (libfiles.js)
 //   settings:[{name,type:'int'|'bool',label,default}],       // become constructor or init values, set per instance, no rebuild
 //   new:"new Dht(pin, type)",  (optional, creates the object, settings are in scope by name, then it is {obj})
 //   init:"{obj}.begin();" (optional, runs once when a program is loaded),
@@ -18,6 +19,7 @@
 // {obj} in any snippet means the instance's object. A project holds instances in project.libs:
 //   { name:'Disp', id:'oled', settings:{...} }  and custom manifests in project.manifests[id].
 import { crc32 } from './package.js';
+import { checkLibFiles } from './libfiles.js';
 
 export const OLED_MANIFEST = {
   id: 'oled', name: 'OLED display (SSD1306)', builtin: true,
@@ -137,6 +139,7 @@ export function checkManifest(m) {
   if (!m || typeof m !== 'object') return ['Not a manifest'];
   if (!m.id || !/^[a-z][a-z0-9_]*$/i.test(m.id)) bad.push('id must be letters, digits, underscore');
   if (!m.name) bad.push('name is missing');
+  bad.push(...checkLibFiles(m.files));
   if (!Array.isArray(m.functions) || !m.functions.length) { bad.push('functions is empty'); return bad; }
   const ids = new Set(), names = new Set();
   for (const f of m.functions) {

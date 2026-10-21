@@ -17,7 +17,7 @@ dist/
 
 # Project specific Arduino libraries and the glue the editor generates from them.
 # They stay on disk, they are just not part of the published project.
-# firmware/src/lib_glue.example.* is the no-library default, copy it over to build without the editor.
+# firmware/glue-example/ is the no-library default, copy both files over the ones in src to build without the editor.
 firmware/lib/*
 !firmware/lib/README.md
 firmware/src/lib_glue.cpp
