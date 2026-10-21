@@ -1,0 +1,117 @@
+// HTTP client for the ESP32 runtime. Bodies are text/plain so browsers send simple requests (no preflight).
+import { toHex } from './package.js';
+
+async function req(host, path, opts = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeout || 3000);
+  try {
+    const r = await fetch(`http://${host}${path}`, { ...opts, signal: ctl.signal });
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const getInfo = (h) => req(h, '/api/info');
+export const getState = (h) => req(h, '/api/state', { timeout: 1500 });
+// keep = bumpless change for online editing (values, timers and outputs survive; only valid when existing tags did not move)
+const binOk = new Map();  // host -> firmware accepts the binary upload (needs far less RAM than the hex body)
+export async function sendProgram(h, bytes, keep, name) {
+  const q = [keep ? 'keep=1' : '', name ? 'name=' + encodeURIComponent(String(name).slice(0, 32)) : ''].filter(Boolean).join('&');
+  const hex = () => req(h, '/api/program' + (q ? '?' + q : ''), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: toHex(bytes), timeout: 10000 });
+  if (!binOk.has(h)) { try { binOk.set(h, !!(await getInfo(h)).bin); } catch { /* fall back to hex */ } }
+  if (binOk.get(h)) {
+    const fd = new FormData();
+    fd.append('program', new Blob([bytes], { type: 'application/octet-stream' }), 'program.ldr');
+    const r = await req(h, '/api/programbin' + (q ? '?' + q : ''), { method: 'POST', body: fd, timeout: 20000 });
+    // Firmware before 0.2.16 grabs one 66 KB block for this upload whatever the program's size, which a
+    // board with a fragmented heap cannot always give. The hex path asks only for what this program needs,
+    // so a small program still goes through; it is slower and heavier, hence only as a fallback.
+    if (r && r.ok === false && /out of memory|too large/i.test(String(r.err ?? ''))) {
+      binOk.set(h, false);   // for the rest of this page, go straight to hex instead of failing first
+      return hex();
+    }
+    return r;
+  }
+  return hex();
+}
+export const setRun = (h, on) =>
+  req(h, '/api/run', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: on ? '1' : '0' });
+export const getMqtt = (h) => req(h, '/api/mqtt');
+// text is "key=value" lines: enabled host port user pass base retain interval (pass is left alone when omitted)
+export const setMqtt = (h, text) => req(h, '/api/mqtt', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+export const getMqttTpl = async (h) => { const r = await fetch(`http://${h}/api/mqtttpl`); if (!r.ok) throw new Error('no template support'); return r.text(); };
+export const setMqttTpl = (h, text) => req(h, '/api/mqtttpl', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+export const setMqttMap = (h, text) => req(h, '/api/mqttmap', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+// Forces (see editor/js/force.js). The board keeps them in LittleFS, so they survive a power cycle.
+// GET gives the same text back; it throws on firmware older than 0.2.15, which has no /api/force.
+export const getForces = async (h) => { const r = await fetch(`http://${h}/api/force`); if (!r.ok) throw new Error('no force support'); return r.text(); };
+export const setForces = (h, text) => req(h, '/api/force', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+export const getAp = (h) => req(h, '/api/ap');
+// text is "key=value" lines from netText() in netcfg.js; the board restarts when it accepts them
+export const setAp = (h, text) => req(h, '/api/ap', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+export const setWifi = (h, ssid, pass) =>
+  req(h, `/api/wifi?ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent(pass)}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '' });
+
+// The device sends the data table as hex, 8 characters (one little endian int32) per slot.
+export function decodeTable(hex, dt) {
+  const n = Math.min(hex.length >> 3, dt.length);
+  for (let i = 0; i < n; i++) {
+    const o = i * 8;
+    const v = parseInt(hex.substr(o + 6, 2) + hex.substr(o + 4, 2) + hex.substr(o + 2, 2) + hex.substr(o, 2), 16);
+    dt[i] = v | 0;
+  }
+}
+
+// OTA: sends an app .bin (Blob) to the device as multipart. Resolves with the device reply, rejects with an Error.
+export function sendFirmware(host, blob, pw) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', `http://${host}/api/ota` + (pw ? `?pw=${encodeURIComponent(pw)}` : ''));
+    x.timeout = 120000;
+    // no upload progress listener on purpose: it would make the browser send a CORS preflight the board does not answer
+    x.onload = () => {
+      let j = null; try { j = JSON.parse(x.responseText); } catch { /* not json */ }
+      if (x.status === 200 && j && j.ok) resolve(j); else reject(new Error((j && j.err) || `device answered ${x.status}`));
+    };
+    x.onerror = () => reject(new Error('could not reach the device'));
+    x.ontimeout = () => reject(new Error('upload timed out'));
+    const fd = new FormData();
+    fd.append('firmware', blob, 'firmware.bin');
+    x.send(fd);
+  });
+}
+// New OTA password (empty clears it). cur is the current password when one is set.
+export const setOtaPass = (h, cur, next) =>
+  req(h, '/api/otapass' + (cur ? `?pw=${encodeURIComponent(cur)}` : ''), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: next });
+
+// Trend capture (scan-exact, recorded on the board). cfg: {every, pre, post, trig:{slot, mode}|null, slots:[...]}
+// With cfg.run the board free runs instead: it keeps the newest cfg.cap samples and the editor reads what is
+// new each time, so the long history is built up here rather than on the board.
+export const trendStart = (h, cfg) =>
+  req(h, '/api/trend', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, timeout: 5000,
+    body: (cfg.run
+      ? [`every ${cfg.every}`, 'run 1', `cap ${cfg.cap || 300}`]
+      : [`every ${cfg.every}`, `pre ${cfg.pre}`, `post ${cfg.post}`, cfg.trig ? `trig ${cfg.trig.slot} ${cfg.trig.mode}` : 'trig 0 none']
+    ).concat(cfg.slots.map((s) => `ch ${s}`)).join('\n') });
+export const trendStop = (h) => req(h, '/api/trend', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'stop' });
+// from = the next sample number wanted (running trend only). The reply carries first, from and written.
+export const trendGet = (h, from) => req(h, '/api/trend' + (from === undefined ? '' : `?from=${from >>> 0}`), { timeout: 8000 });
+
+// The project copy the board keeps (firmware 0.2.20+, see projstore.js). getProject resolves with the stored bytes, or
+// null when the board has none. sendProject replies { ok, bytes, fsFree } or { ok:false, err } (too big, no room).
+export async function getProject(h) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const r = await fetch(`http://${h}/api/project`, { signal: ctl.signal });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`device answered ${r.status}`);
+    return new Uint8Array(await r.arrayBuffer());
+  } finally { clearTimeout(timer); }
+}
+export function sendProject(h, bytes) {
+  const fd = new FormData();
+  fd.append('project', new Blob([bytes], { type: 'application/octet-stream' }), 'project.bin');
+  return req(h, '/api/project', { method: 'POST', body: fd, timeout: 20000 });
+}

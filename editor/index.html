@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>espLadder</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="topwrap" id="topwrap">
+<nav class="menubar" aria-label="Menu"><button id="btnFile" title="New, Open, Save, Save As, Preferences">File</button><button id="btnEdit" title="Undo, redo, and cut, copy, paste or delete rungs">Edit</button><button id="btnView" title="Switch page, show the Console, day or night">View</button><button id="btnInsert" title="Every instruction you can add to a rung">Insert</button><button id="btnCtl" title="Download, run, stop, forces and the controller settings">Controller</button><button id="btnHelp" title="Getting started, what the Console messages mean, skills for your AI">Help</button></nav>
+<header class="top">
+  <button id="projName" class="projlabel" title="Click to rename the project"></button>
+      <div id="palette" class="palette inbar">
+        <button data-ins="XIC" title="Examine If Closed" aria-label="Examine If Closed"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 12H14M26 12H40M14 5V19M26 5V19"/></svg></button>
+        <button data-ins="XIO" title="Examine If Open" aria-label="Examine If Open"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 12H14M26 12H40M14 5V19M26 5V19M16 17L24 7"/></svg></button>
+        <button data-ins="OTE" title="Output Energize" aria-label="Output Energize"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/></svg></button>
+        <button data-ins="OTL" title="Output Latch" aria-label="Output Latch"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">L</text></svg></button>
+        <button data-ins="OTU" title="Output Unlatch" aria-label="Output Unlatch"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">U</text></svg></button>
+        <button data-ins="RUNG" title="Rung (click to add after the selected rung, or drag it between rungs)" aria-label="Rung"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M3 3V21M37 3V21M3 12H37"/></svg></button>
+        <button data-ins="BR" title="Branch" aria-label="Branch"><svg viewBox="0 0 40 24" aria-hidden="true"><path d="M0 6H40M8 6V18M32 6V18M8 18H32"/></svg></button>
+        <span class="sep"></span>
+        <button class="grp more" data-grp="more" title="Timers, counters, compare, math, other and library instructions (the same list is in the Insert menu)">More &#9662;</button>
+      </div>
+  <span class="spacer"></span>
+  <div class="devgrp">
+    <select id="modeSeg" class="modesel" aria-label="Mode" title="Edit the program, simulate it here, or watch the running ESP32"><option value="edit">Edit</option><option value="sim">Simulate</option><option value="live">Online</option></select>
+    <select id="portSel" class="mini" title="USB port used when a firmware build and upload is needed"><option value="">USB: auto</option><option value="__refresh">↻ Refresh list</option></select>
+    <button id="btnDownload" class="mini primary ico" aria-label="Download" title="Compile and send the program to the ESP32"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V15M7 10.5L12 15.5L17 10.5M5 20H19"/></svg></button>
+    <button id="btnRun" class="mini ico" aria-label="Run" title="Run the program on the ESP32"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M8 5L19 12L8 19Z"/></svg></button>
+    <button id="btnStop" class="mini ico" aria-label="Stop" title="Stop the program on the ESP32"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M6 6H18V18H6Z"/></svg></button>
+  </div>
+  <input id="fileIn" type="file" accept=".json,application/json" hidden>
+</header>
+<div id="recBanner" class="recbanner hidden" role="status"></div>
+</div>
+<div class="layout">
+<aside id="side" class="side" aria-label="Controller organizer">
+  <div class="sidetree">
+    <details open data-key="ctl"><summary id="ctlName">Controller</summary>
+      <button class="navbtn" data-tab="tags">Controller Tags</button>
+      <button class="navbtn" data-tab="trend" title="Record tags every scan around a trigger and plot them">Trends</button>
+    </details>
+    <details open data-key="tasks"><summary>Tasks</summary>
+      <details open data-key="main" class="sub"><summary id="taskName">Main Task</summary>
+        <div id="progbar" class="progbar"></div>
+      </details>
+    </details>
+    <details open data-key="libs"><summary>Libraries</summary>
+      <button class="navbtn" data-tab="libs">Library Manager</button>
+      <div id="treeLibs"></div>
+    </details>
+    <details open data-key="io"><summary>I/O Configuration</summary>
+      <div id="treeIO"></div>
+    </details>
+  </div>
+</aside>
+<main>
+  <button id="btnBack" class="mini backbtn hidden" title="Go back to the page you were on">&larr; Back</button>
+  <section id="tab-program">
+    <div class="progwrap">
+      <div id="rungs" class="rungs"></div>
+      <div id="problems" class="panel"></div>
+      <div id="props" hidden></div>
+    </div>
+  </section>
+  <section id="tab-tags" class="hidden"></section>
+  <section id="tab-forces" class="hidden"></section>
+  <section id="tab-xref" class="hidden"></section>
+  <section id="tab-libs" class="hidden"></section>
+  <section id="tab-libview" class="hidden"></section>
+  <section id="tab-trend" class="hidden"></section>
+</main>
+</div>
+<datalist id="taglist"></datalist>
+<datalist id="oplist"></datalist>
+<datalist id="typelist"><option>XIC</option><option>XIO</option><option>OTE</option><option>OTL</option><option>OTU</option></datalist>
+<div id="devModal" class="modal hidden" role="dialog" aria-label="Controller Properties">
+  <div class="modalbox">
+    <div class="modalbar"><b>Controller Properties</b><span class="conspacer"></span><button id="devClose" class="mini" title="Close (Esc)">&times;</button></div>
+    <div class="modalbody"><div class="propwrap"><nav id="propNav" class="propnav" aria-label="Sections"></nav><div class="proppane"><div class="card propboard"><h3>Board</h3><div class="fg"><label for="boardSel">Board</label><select id="boardSel" aria-label="Board"></select><span></span><span><button id="btnAddBoard" class="mini" type="button">Add board...</button> <button id="btnBoardSkill" class="mini" type="button" title="Get the instructions your AI needs to write a board definition">Need the skill?</button> <span class="muted small">Paste a board definition from your AI. Changing the board means checking the pin assignments in the Controller Tags.</span></span></div></div>
+    <div id="tab-device"></div></div></div></div>
+  </div>
+</div>
+<div id="fwModal" class="modal hidden" role="dialog" aria-label="Firmware update"></div>
+<div id="dlModal" class="modal hidden" role="dialog" aria-label="Download"></div>
+<div id="helpModal" class="modal hidden" role="dialog" aria-label="Help"></div>
+<div id="prefModal" class="modal hidden" role="dialog" aria-label="Preferences"></div>
+<div id="console" class="conpanel hidden" role="log" aria-label="Console">
+  <div class="conbar"><b>Console</b> <span id="conCount" class="concount"></span><span class="conspacer"></span>
+    <button id="conPin" class="mini" title="Keep the console open (Ctrl+` toggles it)">Pin</button><button id="conClear" class="mini">Clear</button><button id="conClose" class="mini" title="Close">&times;</button></div>
+  <div id="conBody" class="conbody"></div>
+</div>
+<footer id="statusbar" class="statusbar"><span id="pill" class="pill" title="Click to show or hide the Console"></span><span id="forcePill" class="pill" hidden></span></footer>
+<div id="toast" class="toast" role="status"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

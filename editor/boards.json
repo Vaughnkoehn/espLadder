@@ -1,0 +1,877 @@
+{
+ "_note": "Pin lists were written from memory of the board pinouts. Verify against your board's pinout and edit here. caps: io = input or output, i = input only. warn shows in the editor.",
+ "boards": [
+  {
+   "id": "heltec_wifi_kit_32_v3",
+   "name": "Heltec WiFi Kit 32 V3 (ESP32-S3, OLED)",
+   "pioEnv": "heltec_v3",
+   "chip": "ESP32-S3",
+   "led": 35,
+   "oled": {
+    "sda": 17,
+    "scl": 18,
+    "rst": 21
+   },
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io",
+     "warn": "PRG button, boot strap"
+    },
+    {
+     "pin": 1,
+     "caps": "io"
+    },
+    {
+     "pin": 2,
+     "caps": "io"
+    },
+    {
+     "pin": 3,
+     "caps": "io"
+    },
+    {
+     "pin": 4,
+     "caps": "io"
+    },
+    {
+     "pin": 5,
+     "caps": "io"
+    },
+    {
+     "pin": 6,
+     "caps": "io"
+    },
+    {
+     "pin": 7,
+     "caps": "io"
+    },
+    {
+     "pin": 19,
+     "caps": "io",
+     "warn": "USB D-"
+    },
+    {
+     "pin": 20,
+     "caps": "io",
+     "warn": "USB D+"
+    },
+    {
+     "pin": 26,
+     "caps": "io"
+    },
+    {
+     "pin": 33,
+     "caps": "io"
+    },
+    {
+     "pin": 35,
+     "caps": "io",
+     "warn": "On-board LED"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 8,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 9,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 10,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 11,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 12,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 13,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 14,
+     "why": "LoRa radio"
+    },
+    {
+     "pin": 17,
+     "why": "OLED SDA"
+    },
+    {
+     "pin": 18,
+     "why": "OLED SCL"
+    },
+    {
+     "pin": 21,
+     "why": "OLED reset"
+    },
+    {
+     "pin": 36,
+     "why": "Vext power control"
+    },
+    {
+     "pin": 37,
+     "why": "Battery sense control"
+    },
+    {
+     "pin": 43,
+     "why": "UART0 TX"
+    },
+    {
+     "pin": 44,
+     "why": "UART0 RX"
+    }
+   ]
+  },
+  {
+   "id": "heltec_wifi_kit_32_v2",
+   "name": "Heltec WiFi Kit 32 V2 (ESP32, OLED)",
+   "pioEnv": "heltec_v2",
+   "chip": "ESP32",
+   "led": 25,
+   "oled": {
+    "sda": 4,
+    "scl": 15,
+    "rst": 16
+   },
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io",
+     "warn": "PRG button, boot strap"
+    },
+    {
+     "pin": 2,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 5,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 12,
+     "caps": "io",
+     "warn": "Boot strap, must be low at boot"
+    },
+    {
+     "pin": 13,
+     "caps": "io"
+    },
+    {
+     "pin": 14,
+     "caps": "io"
+    },
+    {
+     "pin": 17,
+     "caps": "io"
+    },
+    {
+     "pin": 18,
+     "caps": "io"
+    },
+    {
+     "pin": 19,
+     "caps": "io"
+    },
+    {
+     "pin": 22,
+     "caps": "io"
+    },
+    {
+     "pin": 23,
+     "caps": "io"
+    },
+    {
+     "pin": 25,
+     "caps": "io",
+     "warn": "On-board LED"
+    },
+    {
+     "pin": 26,
+     "caps": "io"
+    },
+    {
+     "pin": 27,
+     "caps": "io"
+    },
+    {
+     "pin": 32,
+     "caps": "io"
+    },
+    {
+     "pin": 33,
+     "caps": "io"
+    },
+    {
+     "pin": 34,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 35,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 36,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 38,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 39,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 1,
+     "why": "UART0 TX"
+    },
+    {
+     "pin": 3,
+     "why": "UART0 RX"
+    },
+    {
+     "pin": 4,
+     "why": "OLED SDA"
+    },
+    {
+     "pin": 15,
+     "why": "OLED SCL"
+    },
+    {
+     "pin": 16,
+     "why": "OLED reset"
+    },
+    {
+     "pin": 21,
+     "why": "Vext power control"
+    },
+    {
+     "pin": 37,
+     "why": "Battery sense"
+    }
+   ]
+  },
+  {
+   "id": "esp32_devkit_v1",
+   "name": "ESP32 DevKit V1 (ESP32, 30 pin)",
+   "pioEnv": "esp32_devkit",
+   "chip": "ESP32",
+   "led": 2,
+   "startPin": 0,
+   "stopPin": 4,
+   "oled": null,
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io",
+     "warn": "BOOT button, boot strap"
+    },
+    {
+     "pin": 2,
+     "caps": "io",
+     "warn": "Boot strap, on-board LED on most boards"
+    },
+    {
+     "pin": 4,
+     "caps": "io"
+    },
+    {
+     "pin": 5,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 12,
+     "caps": "io",
+     "warn": "Boot strap, must be low at boot"
+    },
+    {
+     "pin": 13,
+     "caps": "io"
+    },
+    {
+     "pin": 14,
+     "caps": "io"
+    },
+    {
+     "pin": 15,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 16,
+     "caps": "io"
+    },
+    {
+     "pin": 17,
+     "caps": "io"
+    },
+    {
+     "pin": 18,
+     "caps": "io"
+    },
+    {
+     "pin": 19,
+     "caps": "io"
+    },
+    {
+     "pin": 21,
+     "caps": "io"
+    },
+    {
+     "pin": 22,
+     "caps": "io"
+    },
+    {
+     "pin": 23,
+     "caps": "io"
+    },
+    {
+     "pin": 25,
+     "caps": "io"
+    },
+    {
+     "pin": 26,
+     "caps": "io"
+    },
+    {
+     "pin": 27,
+     "caps": "io"
+    },
+    {
+     "pin": 32,
+     "caps": "io"
+    },
+    {
+     "pin": 33,
+     "caps": "io"
+    },
+    {
+     "pin": 34,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 35,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 36,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 39,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 1,
+     "why": "UART0 TX"
+    },
+    {
+     "pin": 3,
+     "why": "UART0 RX"
+    },
+    {
+     "pin": 6,
+     "why": "Flash"
+    },
+    {
+     "pin": 7,
+     "why": "Flash"
+    },
+    {
+     "pin": 8,
+     "why": "Flash"
+    },
+    {
+     "pin": 9,
+     "why": "Flash"
+    },
+    {
+     "pin": 10,
+     "why": "Flash"
+    },
+    {
+     "pin": 11,
+     "why": "Flash"
+    }
+   ]
+  },
+  {
+   "id": "esp32_s3_devkitc_1",
+   "name": "ESP32-S3 DevKitC-1 (ESP32-S3)",
+   "pioEnv": "esp32_s3_devkitc",
+   "chip": "ESP32-S3",
+   "led": 2,
+   "startPin": 0,
+   "stopPin": 4,
+   "oled": null,
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io",
+     "warn": "BOOT button, boot strap"
+    },
+    {
+     "pin": 1,
+     "caps": "io"
+    },
+    {
+     "pin": 2,
+     "caps": "io"
+    },
+    {
+     "pin": 3,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 4,
+     "caps": "io"
+    },
+    {
+     "pin": 5,
+     "caps": "io"
+    },
+    {
+     "pin": 6,
+     "caps": "io"
+    },
+    {
+     "pin": 7,
+     "caps": "io"
+    },
+    {
+     "pin": 8,
+     "caps": "io"
+    },
+    {
+     "pin": 9,
+     "caps": "io"
+    },
+    {
+     "pin": 10,
+     "caps": "io"
+    },
+    {
+     "pin": 11,
+     "caps": "io"
+    },
+    {
+     "pin": 12,
+     "caps": "io"
+    },
+    {
+     "pin": 13,
+     "caps": "io"
+    },
+    {
+     "pin": 14,
+     "caps": "io"
+    },
+    {
+     "pin": 15,
+     "caps": "io"
+    },
+    {
+     "pin": 16,
+     "caps": "io"
+    },
+    {
+     "pin": 17,
+     "caps": "io"
+    },
+    {
+     "pin": 18,
+     "caps": "io"
+    },
+    {
+     "pin": 21,
+     "caps": "io"
+    },
+    {
+     "pin": 38,
+     "caps": "io"
+    },
+    {
+     "pin": 39,
+     "caps": "io"
+    },
+    {
+     "pin": 40,
+     "caps": "io"
+    },
+    {
+     "pin": 41,
+     "caps": "io"
+    },
+    {
+     "pin": 42,
+     "caps": "io"
+    },
+    {
+     "pin": 45,
+     "caps": "io",
+     "warn": "Boot strap (flash voltage)"
+    },
+    {
+     "pin": 46,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 47,
+     "caps": "io"
+    },
+    {
+     "pin": 48,
+     "caps": "io",
+     "warn": "RGB LED data on v1.1 boards (a plain output will not light it)"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 19,
+     "why": "USB D-"
+    },
+    {
+     "pin": 20,
+     "why": "USB D+"
+    },
+    {
+     "pin": 26,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 27,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 28,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 29,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 30,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 31,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 32,
+     "why": "Flash / PSRAM"
+    },
+    {
+     "pin": 33,
+     "why": "Octal PSRAM on N8R8 modules"
+    },
+    {
+     "pin": 34,
+     "why": "Octal PSRAM on N8R8 modules"
+    },
+    {
+     "pin": 35,
+     "why": "Octal PSRAM on N8R8 modules"
+    },
+    {
+     "pin": 36,
+     "why": "Octal PSRAM on N8R8 modules"
+    },
+    {
+     "pin": 37,
+     "why": "Octal PSRAM on N8R8 modules"
+    },
+    {
+     "pin": 43,
+     "why": "UART0 TX"
+    },
+    {
+     "pin": 44,
+     "why": "UART0 RX"
+    }
+   ]
+  },
+  {
+   "id": "esp32_c3_devkitm_1",
+   "name": "ESP32-C3 DevKitM-1 (ESP32-C3)",
+   "pioEnv": "esp32_c3_devkitm",
+   "chip": "ESP32-C3",
+   "led": 3,
+   "startPin": 9,
+   "stopPin": 4,
+   "oled": null,
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io"
+    },
+    {
+     "pin": 1,
+     "caps": "io"
+    },
+    {
+     "pin": 2,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 3,
+     "caps": "io"
+    },
+    {
+     "pin": 4,
+     "caps": "io"
+    },
+    {
+     "pin": 5,
+     "caps": "io"
+    },
+    {
+     "pin": 6,
+     "caps": "io"
+    },
+    {
+     "pin": 7,
+     "caps": "io"
+    },
+    {
+     "pin": 8,
+     "caps": "io",
+     "warn": "Boot strap, RGB LED on DevKitM-1"
+    },
+    {
+     "pin": 9,
+     "caps": "io",
+     "warn": "BOOT button, boot strap"
+    },
+    {
+     "pin": 10,
+     "caps": "io"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 11,
+     "why": "Flash"
+    },
+    {
+     "pin": 12,
+     "why": "Flash"
+    },
+    {
+     "pin": 13,
+     "why": "Flash"
+    },
+    {
+     "pin": 14,
+     "why": "Flash"
+    },
+    {
+     "pin": 15,
+     "why": "Flash"
+    },
+    {
+     "pin": 16,
+     "why": "Flash"
+    },
+    {
+     "pin": 17,
+     "why": "Flash"
+    },
+    {
+     "pin": 18,
+     "why": "USB D-"
+    },
+    {
+     "pin": 19,
+     "why": "USB D+"
+    },
+    {
+     "pin": 20,
+     "why": "UART0 RX"
+    },
+    {
+     "pin": 21,
+     "why": "UART0 TX"
+    }
+   ]
+  },
+  {
+   "id": "wemos_d1_mini32",
+   "name": "Wemos D1 Mini32 (ESP32)",
+   "pioEnv": "d1_mini32",
+   "chip": "ESP32",
+   "led": 2,
+   "startPin": 0,
+   "stopPin": 4,
+   "oled": null,
+   "pins": [
+    {
+     "pin": 0,
+     "caps": "io",
+     "warn": "BOOT button, boot strap"
+    },
+    {
+     "pin": 2,
+     "caps": "io",
+     "warn": "Boot strap, on-board LED on most boards"
+    },
+    {
+     "pin": 4,
+     "caps": "io"
+    },
+    {
+     "pin": 5,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 12,
+     "caps": "io",
+     "warn": "Boot strap, must be low at boot"
+    },
+    {
+     "pin": 13,
+     "caps": "io"
+    },
+    {
+     "pin": 14,
+     "caps": "io"
+    },
+    {
+     "pin": 15,
+     "caps": "io",
+     "warn": "Boot strap"
+    },
+    {
+     "pin": 16,
+     "caps": "io"
+    },
+    {
+     "pin": 17,
+     "caps": "io"
+    },
+    {
+     "pin": 18,
+     "caps": "io"
+    },
+    {
+     "pin": 19,
+     "caps": "io"
+    },
+    {
+     "pin": 21,
+     "caps": "io"
+    },
+    {
+     "pin": 22,
+     "caps": "io"
+    },
+    {
+     "pin": 23,
+     "caps": "io"
+    },
+    {
+     "pin": 25,
+     "caps": "io"
+    },
+    {
+     "pin": 26,
+     "caps": "io"
+    },
+    {
+     "pin": 27,
+     "caps": "io"
+    },
+    {
+     "pin": 32,
+     "caps": "io"
+    },
+    {
+     "pin": 33,
+     "caps": "io"
+    },
+    {
+     "pin": 34,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 35,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 36,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    },
+    {
+     "pin": 39,
+     "caps": "i",
+     "warn": "Input only, no pull resistors"
+    }
+   ],
+   "reserved": [
+    {
+     "pin": 1,
+     "why": "UART0 TX"
+    },
+    {
+     "pin": 3,
+     "why": "UART0 RX"
+    },
+    {
+     "pin": 6,
+     "why": "Flash"
+    },
+    {
+     "pin": 7,
+     "why": "Flash"
+    },
+    {
+     "pin": 8,
+     "why": "Flash"
+    },
+    {
+     "pin": 9,
+     "why": "Flash"
+    },
+    {
+     "pin": 10,
+     "why": "Flash"
+    },
+    {
+     "pin": 11,
+     "why": "Flash"
+    }
+   ]
+  }
+ ]
+}

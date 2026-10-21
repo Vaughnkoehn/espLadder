@@ -1,0 +1,1060 @@
+// espLadder runtime. Core 1: scan task. Core 0: web server. OLED status in loop().
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <DNSServer.h>
+#include <WebServer.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <esp_system.h>
+#include <esp_freertos_hooks.h>
+#include "board.h"
+#if BOARD_HAS_OLED
+#include <U8g2lib.h>
+#endif
+#include "ladder_vm.h"
+#include "mqtt.h"
+#include "trend_core.h"
+#include "load_core.h"
+#include "embedded_program.h"  // empty unless the editor exported a project or built a binary
+#include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
+
+#define FW_VERSION "0.2.20"
+#define PROGRAM_PATH "/program.ldr"
+#define FORCE_PATH "/forces.txt"
+#define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
+#define PROJECT_TMP "/project.tmp"
+static size_t fsFree();
+static size_t projectSize();
+
+static int32_t dt[LVM_DT_SIZE];  // data table, one 32 bit slot per tag (REAL values share the slots as floats)
+static LvmRuntime rt;
+static LvmProgram prog;
+static bool progValid = false;
+static volatile bool running = false;
+static volatile uint32_t scanUs = 0, scanMaxUs = 0, scanCount = 0;
+static volatile uint32_t scanAvgUs = 0, overrunCount = 0;
+static volatile bool overrunNow = false;
+static SemaphoreHandle_t progLock;
+static TrendCore trend;               // scan-exact trend recorder (see trend_core.h)
+static int32_t* trendBuf = nullptr;
+static WebServer server(80);
+static char devName[24] = "espLadder";  // espLadder-xxxxxx (last 3 MAC bytes), set in startNetwork()
+static Preferences prefs;
+static bool apMode = false;
+static String apName;
+static DNSServer dnsServer;    // answers every name with the board's own address while its own network is up
+static bool dnsOn = false;
+static String hostName;        // mDNS (name.local) and DHCP host name
+static uint8_t apCfgMode = 0;  // 0 join WiFi, own network if that fails, 1 own network only, 2 both
+static uint32_t progCrc = 0;
+
+// ---------- forces ----------
+// A force holds one data table slot at a value whatever the ladder does. The editor sends the list
+// (POST /api/force), it is kept in LittleFS so it survives a power cycle, and the scan task writes it
+// twice per scan: after the inputs are read and again after the scan, before the outputs are driven.
+static LvmForce forces[LVM_MAX_FORCE];
+static int nForces = 0;
+static bool forcesOn = true;
+static void applyForcesNow();  // defined with the other force helpers below, used by loadProgram
+
+// not static: the generated library glue draws on it when a program uses the OLED library
+#if BOARD_HAS_OLED
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, OLED_RST, OLED_SCL, OLED_SDA);
+#endif
+
+// ---------- helpers ----------
+static int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+static bool hexToBytes(const String& s, uint8_t** out, size_t* len) {
+  if (s.length() < 2 || (s.length() & 1)) return false;
+  size_t n = s.length() / 2;
+  uint8_t* b = (uint8_t*)malloc(n);
+  if (!b) return false;
+  for (size_t i = 0; i < n; i++) {
+    int h = hexVal(s[i * 2]), l = hexVal(s[i * 2 + 1]);
+    if (h < 0 || l < 0) { free(b); return false; }
+    b[i] = (uint8_t)(h << 4 | l);
+  }
+  *out = b; *len = n;
+  return true;
+}
+static String bytesToHex(const uint8_t* b, size_t n) {
+  String s; s.reserve(n * 2);
+  const char* d = "0123456789abcdef";
+  for (size_t i = 0; i < n; i++) { s += d[b[i] >> 4]; s += d[b[i] & 15]; }
+  return s;
+}
+
+// ---------- I/O ----------
+static void outputsOff() {
+  for (int i = 0; i < prog.nOut; i++) digitalWrite(prog.out[i].pin, prog.out[i].invert ? HIGH : LOW);
+}
+static void applyIo() {
+  for (int i = 0; i < prog.nIn; i++)
+    pinMode(prog.in[i].pin, prog.in[i].mode == 1 ? INPUT_PULLUP : prog.in[i].mode == 2 ? INPUT_PULLDOWN : INPUT);
+  for (int i = 0; i < prog.nOut; i++) pinMode(prog.out[i].pin, OUTPUT);
+  outputsOff();
+}
+
+// ---------- program load/save ----------
+static char statusLine[40] = "";
+const char* lib_status_line() { return statusLine; }  // used by OLED_STATUS
+
+static int loadProgram(const uint8_t* buf, size_t len, bool persist, bool keep = false) {
+  LvmProgram np;
+  int e = lvm_parse(buf, len, &np);
+  if (e) return e;
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  int oldSlots = progValid ? prog.nSlots : 0;
+  bool bumpless = keep && progValid;
+  if (progValid) {
+    if (bumpless) {  // outputs the new program no longer drives go off, the others keep their state
+      for (int i = 0; i < prog.nOut; i++) {
+        bool still = false;
+        for (int j = 0; j < np.nOut; j++) if (np.out[j].pin == prog.out[i].pin) still = true;
+        if (!still) digitalWrite(prog.out[i].pin, prog.out[i].invert ? HIGH : LOW);
+      }
+    } else outputsOff();
+    lvm_free(&prog); progValid = false;
+  }
+  int le = lvm_libs_attach(&np);  // creates the library objects, refuses a library this firmware lacks or that differs
+  if (le) { lvm_free(&np); running = false; xSemaphoreGive(progLock); return le; }
+  prog = np;
+  progValid = true;
+  if (bumpless) {
+    lvm_keep(&prog, dt, &rt, oldSlots);  // online edit: values, timers and start-once flag survive
+    for (int i = 0; i < prog.nIn; i++)
+      pinMode(prog.in[i].pin, prog.in[i].mode == 1 ? INPUT_PULLUP : prog.in[i].mode == 2 ? INPUT_PULLDOWN : INPUT);
+    for (int i = 0; i < prog.nOut; i++) pinMode(prog.out[i].pin, OUTPUT);  // no write, the next scan sets them
+  } else {
+    lvm_reset(&prog, dt, &rt);  // a normal download clears the data table and applies initial values
+    applyIo();
+    scanCount = 0; scanMaxUs = 0; scanAvgUs = 0; overrunCount = 0; overrunNow = false;
+  }
+  progCrc = lvm_crc32(buf, len - 4);
+  applyForcesNow();  // a download must not leave a forced slot showing the program's value
+  xSemaphoreGive(progLock);
+  if (persist) {
+    File f = LittleFS.open(PROGRAM_PATH, "w");
+    if (f) { f.write(buf, len); f.close(); }
+    LittleFS.remove(PROJECT_PATH);  // a stored project describes the OLD program, the editor sends the new one next
+  }
+  return 0;
+}
+static void loadStored() {
+  File f = LittleFS.open(PROGRAM_PATH, "r");
+  if (!f) return;
+  size_t n = f.size();
+  uint8_t* b = (uint8_t*)malloc(n);
+  if (b && f.read(b, n) == n) loadProgram(b, n, false);
+  if (b) free(b);
+  f.close();
+}
+static void setRun(bool on) {
+  if (on && !progValid) return;
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  running = on;
+  if (!on && progValid) outputsOff();
+  xSemaphoreGive(progLock);
+  prefs.begin("run", false);
+  prefs.putBool("auto", on);
+  prefs.end();
+}
+
+// ---------- device tags ----------
+// Tags of kind "device" (editor: DEVICE_SOURCES) are kept up to date here. Source ids match editor/js/model.js.
+static int32_t floatBits(float f) { int32_t v; memcpy(&v, &f, 4); return v; }
+#ifdef BOARD_HELTEC_V3
+static float readBatteryV() {  // Heltec V3: battery divider on GPIO1, enabled by pulling GPIO37 low
+  pinMode(37, OUTPUT); digitalWrite(37, LOW); delayMicroseconds(200);
+  analogReadResolution(12);
+  uint32_t mv = analogReadMilliVolts(1);
+  digitalWrite(37, HIGH);
+  return mv * 4.9f / 1000.0f;
+}
+#endif
+// Core 0 load, source 13: see load_core.h for what it measures and why. 100 us is the cutoff between "the idle
+// task went round again" and "something else ran in between".
+static LoadCore core0;
+// The return value is NOT "may the core sleep". It is how often the idle task calls this back: true means once
+// per tick or interrupt, false means as fast as the idle loop can go. It has to be false, because the gap
+// between two calls is the whole measurement; with true every gap is a tick long and the core reads 100% busy.
+// The cost is that core 0's idle task spins instead of waiting on an interrupt, so the core never idles down.
+static bool core0IdleHook() { core0.idle((uint32_t)micros()); return false; }
+
+// Slow values (about once a second, from loop(), so they cost the scan nothing).
+static void updateSlowDevTags() {
+  if (!progValid || !prog.nDev) return;
+  int32_t v[14] = {0};
+  bool want[14] = {false};
+  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src < 14) want[prog.dev[i].src] = true;
+  bool wifi = !apMode && WiFi.status() == WL_CONNECTED;
+  v[5] = ESP.getFreeHeap(); v[6] = ESP.getMinFreeHeap(); v[7] = millis() / 1000;
+  v[8] = wifi ? WiFi.RSSI() : 0; v[9] = wifi ? 1 : 0; v[10] = (int)esp_reset_reason();
+  if (want[11]) v[11] = floatBits(temperatureRead());
+#ifdef BOARD_HELTEC_V3
+  if (want[12]) v[12] = floatBits(readBatteryV());
+#endif
+  v[13] = core0.read((uint32_t)micros());  // always, so its window keeps a steady one second whether or not a tag reads it
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src >= 5 && prog.dev[i].src < 14) dt[prog.dev[i].slot] = v[prog.dev[i].src];
+  xSemaphoreGive(progLock);
+}
+
+// ---------- forces ----------
+// Text format, one line each (the same text GET /api/force returns):
+//   on 1          master switch, 1 or 0
+//   f <slot> <v>  one force, v is the raw int32 written into the slot (a REAL force sends its float bits)
+// The caller holds progLock while the table is changed, because the scan task reads it.
+static void applyForcesNow() {
+  lvm_apply_forces(dt, forces, forcesOn ? nForces : 0, progValid ? prog.nSlots : LVM_DT_SIZE);
+}
+static String forceTextOut() {
+  String s = String("on ") + (forcesOn ? "1" : "0") + "\n";
+  for (int i = 0; i < nForces; i++) s += String("f ") + forces[i].slot + " " + forces[i].value + "\n";
+  return s;
+}
+static void saveForces() {
+  File f = LittleFS.open(FORCE_PATH, "w");
+  if (!f) return;
+  f.print(forceTextOut());
+  f.close();
+}
+// Replaces the whole table. Lines that make no sense are skipped; returns false only when nothing could be read.
+static bool parseForceText(const String& body) {
+  LvmForce nf[LVM_MAX_FORCE];
+  int n = 0;
+  bool on = true, sawOn = false;
+  int pos = 0;
+  while (pos < (int)body.length()) {
+    int e = body.indexOf('\n', pos); if (e < 0) e = body.length();
+    String ln = body.substring(pos, e); ln.trim(); pos = e + 1;
+    if (!ln.length() || ln[0] == '#') continue;
+    if (ln.startsWith("on ")) { on = ln.substring(3).toInt() != 0; sawOn = true; continue; }
+    if (!ln.startsWith("f ")) return false;
+    int sp = ln.indexOf(' ', 2); if (sp < 0) return false;
+    long slot = ln.substring(2, sp).toInt();
+    long v = strtol(ln.substring(sp + 1).c_str(), nullptr, 10);
+    if (slot < 0 || slot >= LVM_DT_SIZE) return false;
+    if (n >= LVM_MAX_FORCE) return false;
+    nf[n].slot = (uint16_t)slot;
+    nf[n].value = (int32_t)v;
+    n++;
+  }
+  if (!sawOn && n == 0 && body.length() > 2) return false;
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  memcpy(forces, nf, sizeof(LvmForce) * (size_t)n);
+  nForces = n;
+  forcesOn = on;
+  applyForcesNow();
+  xSemaphoreGive(progLock);
+  return true;
+}
+static void loadStoredForces() {
+  File f = LittleFS.open(FORCE_PATH, "r");
+  if (!f) return;
+  String body = f.readString();
+  f.close();
+  parseForceText(body);
+}
+
+// ---------- scan task (core 1) ----------
+static void ladderTask(void*) {
+  TickType_t last = xTaskGetTickCount();
+  uint32_t lastMs = millis();
+  for (;;) {
+    bool overran = false;
+    if (running && progValid) {
+      uint32_t t0 = micros();
+      uint32_t nowMs = millis(), elapsed = nowMs - lastMs;
+      lastMs = nowMs;
+      if (elapsed > 1000) elapsed = prog.scanMs;  // first scan after a stop
+      xSemaphoreTake(progLock, portMAX_DELAY);
+      for (int i = 0; i < prog.nIn; i++) {
+        int v = digitalRead(prog.in[i].pin);
+        dt[prog.in[i].slot] = (prog.in[i].invert ? !v : v) ? 1 : 0;
+      }
+      if (forcesOn && nForces) lvm_apply_forces(dt, forces, nForces, prog.nSlots);  // forced inputs reach the program
+      lvm_scan(&prog, dt, &rt, elapsed);
+      if (forcesOn && nForces) lvm_apply_forces(dt, forces, nForces, prog.nSlots);  // forced outputs reach the pins
+      for (int i = 0; i < prog.nOut; i++) {
+        int v = dt[prog.out[i].slot] ? 1 : 0;
+        digitalWrite(prog.out[i].pin, (prog.out[i].invert ? !v : v) ? HIGH : LOW);
+      }
+      trend.sample(dt, micros());
+      uint32_t us = micros() - t0;
+      bool over = us > (uint32_t)prog.scanMs * 1000u;
+      if (over) overrunCount++;
+      overrunNow = over;
+      overran = over;
+      scanAvgUs = scanCount ? (uint32_t)((int32_t)scanAvgUs + ((int32_t)us - (int32_t)scanAvgUs) / 16) : us;
+      if (us > scanMaxUs) scanMaxUs = us;
+      scanUs = us;
+      for (int i = 0; i < prog.nDev; i++) {  // fast device tags: the scan statistics, ready for the next scan
+        switch (prog.dev[i].src) {
+          case 0: dt[prog.dev[i].slot] = (int32_t)scanUs; break;
+          case 1: dt[prog.dev[i].slot] = (int32_t)scanMaxUs; break;
+          case 2: dt[prog.dev[i].slot] = (int32_t)scanAvgUs; break;
+          case 3: dt[prog.dev[i].slot] = over ? 1 : 0; break;
+          case 4: dt[prog.dev[i].slot] = (int32_t)overrunCount; break;
+          default: break;
+        }
+      }
+      xSemaphoreGive(progLock);
+      scanCount++;
+    }
+    if (!running) lastMs = millis();
+    uint32_t ms = progValid ? prog.scanMs : 10;
+    if (overran) {
+      // The scan took longer than its period, so vTaskDelayUntil would not sleep at all and this higher priority task
+      // would starve loop() (OLED, MQTT) and the net task. Give way for one tick and restart the schedule from now.
+      vTaskDelay(1);
+      last = xTaskGetTickCount();
+    } else vTaskDelayUntil(&last, pdMS_TO_TICKS(ms));
+  }
+}
+
+// ---------- web API ----------
+static void cors() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Private-Network", "true");
+  server.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.sendHeader("Cache-Control", "no-store");
+}
+static void sendJson(int code, const String& body) { cors(); server.send(code, "application/json", body); }
+
+static String ipString() { return WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString(); }
+
+
+// ---------- OTA firmware update: POST /api/ota (multipart file, optional ?pw=), POST /api/otapass ----------
+static bool otaOk = false;
+static String otaErr;
+static bool otaPassSet() {
+  prefs.begin("ota", true);
+  bool s = prefs.getString("pass", "").length() > 0;
+  prefs.end();
+  return s;
+}
+static bool otaPassOk(const String& given) {
+  prefs.begin("ota", true);
+  String p = prefs.getString("pass", "");
+  prefs.end();
+  return p.length() == 0 || p == given;
+}
+static bool otaFirst = true;
+static void handleOtaUpload() {
+  HTTPUpload& u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    otaOk = false; otaErr = ""; otaFirst = true;
+    if (!otaPassOk(server.arg("pw"))) { otaErr = "bad password"; return; }
+    xSemaphoreTake(progLock, portMAX_DELAY);  // stop scanning and drop the outputs while flashing (auto-run resumes after the reboot)
+    running = false;
+    if (progValid) outputsOff();
+    xSemaphoreGive(progLock);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) otaErr = String("begin: ") + Update.errorString();
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (otaErr.length()) return;
+    if (otaFirst && u.currentSize > 0) {  // check only the first chunk (totalSize is not reliable across library versions)
+      otaFirst = false;
+      if (u.buf[0] != 0xE9) { otaErr = "not an ESP32 app image (.bin from the export, not a merged or bootloader image)"; Update.abort(); return; }
+    }
+    if (Update.write(u.buf, u.currentSize) != u.currentSize) otaErr = String("write: ") + Update.errorString();
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (otaErr.length()) { Update.abort(); return; }
+    if (Update.end(true)) otaOk = true; else otaErr = String("end: ") + Update.errorString();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    otaErr = "upload aborted";
+  }
+}
+static void handleOtaDone() {
+  if (!otaOk) { sendJson(400, "{\"ok\":false,\"err\":\"" + (otaErr.length() ? otaErr : String("no file")) + "\"}"); return; }
+  sendJson(200, "{\"ok\":true,\"rebooting\":true}");
+  delay(300);
+  ESP.restart();
+}
+// ---------- Update page: GET /update (pick a firmware .bin and upload it, no editor needed) ----------
+static const char UPDATE_PAGE[] PROGMEM = R"UPD(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>espLadder update</title>
+<style>:root{--bg:#f6f7f9;--pn:#fff;--tx:#1b1f24;--mu:#5d6773;--ac:#475569;--on:#fff;--bd:#d5dae1;--ok:#1a7f4b;--er:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#09090b;--pn:#131417;--tx:#e8eaed;--mu:#9aa3ad;--ac:#9fb0c4;--on:#09090b;--bd:#2a2d33;--ok:#5cc58f;--er:#f08a82}}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,sans-serif}main{max-width:460px;margin:8vh auto;padding:0 16px}
+.c{background:var(--pn);border:1px solid var(--bd);border-radius:10px;padding:20px}h1{font-size:18px;margin:0 0 4px}p{margin:6px 0;color:var(--mu);font-size:13px}
+input{width:100%;box-sizing:border-box;margin:8px 0;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx)}
+button{width:100%;margin-top:8px;padding:10px;border:0;border-radius:6px;background:var(--ac);color:var(--on);font:inherit;font-weight:600;cursor:pointer}button:disabled{opacity:.5}
+progress{width:100%;margin-top:10px;display:none}#m{margin-top:10px;min-height:20px;font-size:13px}.ok{color:var(--ok)}.er{color:var(--er)}</style></head><body><main><div class="c">
+<h1>espLadder firmware update</h1><p id="i">Reading the board...</p>
+<p>Choose the firmware .bin built for this board type. The program stops while it loads and the board restarts when done.</p>
+<input type="file" id="f" accept=".bin"><input type="password" id="p" placeholder="Update password" hidden>
+<button id="b">Upload and restart</button><progress id="g" max="100" value="0"></progress><div id="m"></div></div></main>
+<script>
+var $=function(i){return document.getElementById(i)};
+function msg(t,c){var m=$('m');m.textContent=t;m.className=c||''}
+fetch('/api/info').then(function(r){return r.json()}).then(function(j){
+  $('i').textContent=(j.name||'espLadder')+', firmware '+j.fw+', board '+j.board+(j.prog?', program: '+j.prog:'');
+  if(j.otaPass)$('p').hidden=false;
+}).catch(function(){$('i').textContent='Could not read the board info.'});
+function back(n){fetch('/api/info').then(function(r){return r.json()}).then(function(j){msg('Done. Firmware '+j.fw+' is running.','ok');$('b').disabled=false})
+  .catch(function(){if(n>0)setTimeout(function(){back(n-1)},2000);else{msg('Sent. The board did not answer yet; give it a few more seconds and reload.','er');$('b').disabled=false}})}
+$('b').onclick=function(){
+  var f=$('f').files[0];if(!f){msg('Choose a .bin file first.','er');return}
+  var fd=new FormData();fd.append('firmware',f,f.name);
+  var x=new XMLHttpRequest();x.open('POST','/api/ota?pw='+encodeURIComponent($('p').value));
+  $('b').disabled=true;$('g').style.display='block';msg('Uploading...');
+  x.upload.onprogress=function(e){if(e.lengthComputable)$('g').value=100*e.loaded/e.total};
+  x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}
+    if(x.status===200&&j.ok){msg('Uploaded. The board is restarting...');setTimeout(function(){back(15)},4000)}
+    else{msg('Rejected: '+(j.err||x.status),'er');$('b').disabled=false}};
+  x.onerror=function(){msg('Lost the connection. If the board restarted, reload and check the firmware version.','er');$('b').disabled=false};
+  x.send(fd)};
+</script></body></html>)UPD";
+static void handleUpdatePage() {
+  server.send_P(200, "text/html", UPDATE_PAGE);
+}
+static void handleOtaPass() {  // body = new password (empty clears it); ?pw= is the current one when set
+  if (!otaPassOk(server.arg("pw"))) { sendJson(403, "{\"ok\":false,\"err\":\"bad password\"}"); return; }
+  String np = server.arg("plain");
+  np.trim();
+  if (np.length() > 63) { sendJson(400, "{\"ok\":false,\"err\":\"too long\"}"); return; }
+  prefs.begin("ota", false);
+  prefs.putString("pass", np);
+  prefs.end();
+  sendJson(200, String("{\"ok\":true,\"otaPass\":") + (np.length() ? "true" : "false") + "}");
+}
+
+static const char* resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "crash (panic)";
+    case ESP_RST_INT_WDT: return "interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "task watchdog";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout (power dip)";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    default: return "other";
+  }
+}
+// Name of the project that was last loaded (sent by the editor with the program, shown next to the board in the editor list).
+static String progName;
+static String cleanName(String n) {
+  String o;
+  for (size_t i = 0; i < n.length() && o.length() < 32; i++) { char c = n[i]; if ((uint8_t)c >= 32 && c != '"' && c != '\\' && c != 127) o += c; }
+  o.trim();
+  return o;
+}
+static void setProgName(const String& n) {
+  progName = cleanName(n);
+  mqtt_set_name(progName.c_str());
+  prefs.begin("run", false);
+  prefs.putString("pname", progName);
+  prefs.end();
+}
+static void handleInfo() {
+  String s = String("{\"app\":\"espLadder\",\"bin\":true,\"name\":\"") + devName + "\",\"prog\":\"" + progName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_ID "\",\"chip\":\"" BOARD_CHIP "\",\"ip\":\"" + ipString() +
+             "\",\"ap\":" + (apMode ? "true" : "false") + ",\"apmode\":" + String(apCfgMode) + ",\"apssid\":\"" + apName + "\",\"apip\":\"" + (((int)WiFi.getMode() & (int)WIFI_MODE_AP) ? WiFi.softAPIP().toString() : String("")) + "\",\"host\":\"" + hostName + "\",\"run\":" + (running ? "true" : "false") +
+             ",\"mqtt\":{\"on\":" + String(mqtt_enabled() ? "true" : "false") + ",\"connected\":" + String(mqtt_connected() ? "true" : "false") + "},\"otaPass\":" + String(otaPassSet() ? "true" : "false") + ",\"libs\":" LIB_JSON ",\"hasProgram\":" + (progValid ? "true" : "false") + ",\"scanMs\":" + String(progValid ? prog.scanMs : 0) +
+             ",\"forces\":" + String(nForces) + ",\"forcesOn\":" + (forcesOn ? "true" : "false") + ",\"proj\":" + String(projectSize()) + ",\"fsFree\":" + String(fsFree()) +
+             ",\"crc\":" + String(progCrc) + ",\"mac\":\"" + WiFi.macAddress() + "\",\"freeHeap\":" + String(ESP.getFreeHeap()) + ",\"maxAlloc\":" + String(ESP.getMaxAllocHeap()) + ",\"minHeap\":" + String(ESP.getMinFreeHeap()) + ",\"uptime\":" + String(millis() / 1000) + ",\"reset\":\"" + resetReasonName() + "\"}";
+  sendJson(200, s);
+}
+static void handleState() {
+  // the data table as hex: 8 characters per slot (little endian int32), nSlots slots
+  int n = progValid ? prog.nSlots : 0;
+  String s = "{\"run\":" + String(running ? "true" : "false") + ",\"scanUs\":" + String(scanUs) + ",\"scanMaxUs\":" + String(scanMaxUs) +
+             ",\"scans\":" + String(scanCount) + ",\"n\":" + String(n) + ",\"over\":" + String(overrunCount) + ",\"avgUs\":" + String(scanAvgUs) + ",\"pus\":[";
+  int np = progValid ? prog.nProg : 0;
+  for (int i = 0; i < np; i++) { if (i) s += ","; s += String(rt.us[i]); }  // last run time of each program, microseconds
+  s += "],\"pmax\":[";
+  for (int i = 0; i < np; i++) { if (i) s += ","; s += String(rt.usMax[i]); }
+  s += "],\"data\":\"" + bytesToHex((const uint8_t*)dt, (size_t)n * 4) + "\"}";
+  sendJson(200, s);
+}
+static void handlePostProgram() {
+  uint8_t* b = nullptr; size_t n = 0;
+  if (!hexToBytes(server.arg("plain"), &b, &n)) { sendJson(400, "{\"ok\":false,\"err\":\"bad hex\"}"); return; }
+  int e = loadProgram(b, n, true, server.arg("keep") == "1");
+  free(b);
+  if (e) { sendJson(400, "{\"ok\":false,\"err\":" + String(e) + "}"); return; }
+  if (server.hasArg("name")) setProgName(server.arg("name"));
+  sendJson(200, "{\"ok\":true,\"crc\":" + String(progCrc) + ",\"keep\":" + (server.arg("keep") == "1" ? "true" : "false") + "}");
+}
+// Binary program upload (multipart, streamed): needs only the program size in RAM. The older hex body
+// (POST /api/program) needs about 5 times as much and can run a small board out of memory on a big program.
+static uint8_t* pbBuf = nullptr; static size_t pbLen = 0, pbCap = 0; static bool pbBad = false;
+static const size_t PB_MAX = 66000;
+// The buffer grows with what actually arrives. It used to claim all PB_MAX up front, which fails on a
+// board with a fragmented heap: plenty free in total, but no single 66 KB block (seen on an ESP32-WROOM-DA
+// with 161 KB free and a largest block of 65,524), so even a 2 KB program was refused.
+static void handleProgBinUpload() {
+  HTTPUpload& u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    if (pbBuf) { free(pbBuf); pbBuf = nullptr; }
+    pbLen = 0; pbCap = 0; pbBad = false;
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (pbBad) return;
+    if (pbLen + u.currentSize > PB_MAX) { pbBad = true; return; }
+    if (pbLen + u.currentSize > pbCap) {
+      size_t want = pbCap ? pbCap * 2 : 4096;
+      while (want < pbLen + u.currentSize) want *= 2;
+      if (want > PB_MAX) want = PB_MAX;
+      uint8_t* nb = (uint8_t*)realloc(pbBuf, want);
+      if (!nb) { pbBad = true; return; }
+      pbBuf = nb; pbCap = want;
+    }
+    memcpy(pbBuf + pbLen, u.buf, u.currentSize); pbLen += u.currentSize;
+  } else if (u.status == UPLOAD_FILE_ABORTED) { pbBad = true; }
+}
+static void handleProgBinDone() {
+  if (pbBad || !pbBuf || pbLen < 24) { if (pbBuf) { free(pbBuf); pbBuf = nullptr; } pbCap = 0; sendJson(400, "{\"ok\":false,\"err\":\"upload failed (out of memory or too large)\"}"); return; }
+  bool keep = server.arg("keep") == "1";
+  int e = loadProgram(pbBuf, pbLen, true, keep);
+  free(pbBuf); pbBuf = nullptr; pbCap = 0;
+  if (e) { sendJson(400, "{\"ok\":false,\"err\":" + String(e) + "}"); return; }
+  if (server.hasArg("name")) setProgName(server.arg("name"));
+  sendJson(200, "{\"ok\":true,\"crc\":" + String(progCrc) + ",\"keep\":" + (keep ? "true" : "false") + "}");
+}
+static void handleGetProgram() {
+  File f = LittleFS.open(PROGRAM_PATH, "r");
+  if (!f) { sendJson(404, "{\"ok\":false,\"err\":\"none\"}"); return; }
+  size_t n = f.size();
+  uint8_t* b = (uint8_t*)malloc(n);
+  if (!b || f.read(b, n) != n) { f.close(); if (b) free(b); sendJson(500, "{\"ok\":false}"); return; }
+  f.close();
+  String hex = bytesToHex(b, n);
+  free(b);
+  sendJson(200, "{\"ok\":true,\"hex\":\"" + hex + "\"}");
+}
+// ---------- stored project (GET/POST /api/project) ----------
+// The board runs compiled bytecode, which has no tag names, comments or library manifests, so on its own it
+// cannot be turned back into something editable. The editor therefore sends the project file itself right after
+// every program download and the board keeps it as one opaque blob in LittleFS (the editor compresses it, the
+// board never looks inside). A new program download deletes the stored copy first, so the copy can never
+// belong to an older program than the one running; the editor then sends the new one. If the copy does not fit
+// the board says so and the program is untouched: this file is never allowed to take room the program,
+// forces or MQTT files need.
+static const size_t PROJ_MAX = 300000;      // largest copy accepted
+static const size_t FS_RESERVE = 96000;     // always left free for program.ldr, forces.txt and the MQTT files
+static File projFile;
+static size_t projLen = 0;
+static const char* projErr = nullptr;       // set by the upload handler, reported when the request finishes
+static size_t fsFree() { size_t t = LittleFS.totalBytes(), u = LittleFS.usedBytes(); return t > u ? t - u : 0; }
+static size_t projectSize() {
+  File f = LittleFS.open(PROJECT_PATH, "r");
+  if (!f) return 0;
+  size_t n = f.size(); f.close();
+  return n;
+}
+static void handleProjectUpload() {
+  HTTPUpload& u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    if (projFile) projFile.close();
+    LittleFS.remove(PROJECT_TMP);
+    projErr = nullptr; projLen = 0;
+    projFile = LittleFS.open(PROJECT_TMP, "w");
+    if (!projFile) projErr = "could not open the file";
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (projErr || !projFile) return;
+    if (projLen + u.currentSize > PROJ_MAX) { projErr = "project too big"; return; }
+    if (fsFree() < FS_RESERVE + u.currentSize) { projErr = "not enough free space on the board"; return; }
+    if (projFile.write(u.buf, u.currentSize) != u.currentSize) { projErr = "write failed"; return; }
+    projLen += u.currentSize;
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (projFile) projFile.close();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    if (projFile) projFile.close();
+    projErr = "upload aborted";
+  }
+}
+static void handleProjectDone() {
+  if (projErr || projLen == 0) {
+    LittleFS.remove(PROJECT_TMP);
+    sendJson(400, String("{\"ok\":false,\"err\":\"") + (projErr ? projErr : "no data") + "\"}");
+    return;
+  }
+  LittleFS.remove(PROJECT_PATH);
+  if (!LittleFS.rename(PROJECT_TMP, PROJECT_PATH)) { LittleFS.remove(PROJECT_TMP); sendJson(500, "{\"ok\":false,\"err\":\"could not save\"}"); return; }
+  sendJson(200, String("{\"ok\":true,\"bytes\":") + projLen + ",\"fsFree\":" + fsFree() + "}");
+}
+static void handleProjectGet() {
+  File f = LittleFS.open(PROJECT_PATH, "r");
+  if (!f) { sendJson(404, "{\"ok\":false,\"err\":\"none\"}"); return; }
+  cors();
+  server.streamFile(f, "application/octet-stream");
+  f.close();
+}
+// ---------- trend (scan-exact capture) ----------
+// POST /api/trend: lines "every N", "pre N", "post N", "trig <slot> <none|rise|fall|change|true|false>",
+// "ch <slot>" (up to 16), "run 1" plus "cap N" for a free running trend, or "stop".
+static void handleTrendPost() {
+  String body = server.arg("plain");
+  uint32_t every = 1, pre = 0, post = 100; int tSlot = -1, tMode = TM_NONE, nch = 0; uint16_t slots[TREND_MAXCH];
+  bool stopReq = false, runReq = false;
+  uint32_t runCap = 300;
+  int pos = 0;
+  while (pos < (int)body.length()) {
+    int e = body.indexOf('\n', pos); if (e < 0) e = body.length();
+    String ln = body.substring(pos, e); ln.trim(); pos = e + 1;
+    if (ln == "stop") stopReq = true;
+    else if (ln.startsWith("every ")) every = ln.substring(6).toInt();
+    else if (ln.startsWith("pre ")) pre = ln.substring(4).toInt();
+    else if (ln.startsWith("post ")) post = ln.substring(5).toInt();
+    else if (ln.startsWith("run ")) runReq = ln.substring(4).toInt() != 0;
+    else if (ln.startsWith("cap ")) runCap = ln.substring(4).toInt();
+    else if (ln.startsWith("ch ")) { int v = ln.substring(3).toInt(); if (nch < TREND_MAXCH && v >= 0 && v < LVM_DT_SIZE) slots[nch++] = (uint16_t)v; }
+    else if (ln.startsWith("trig ")) {
+      int sp = ln.indexOf(' ', 5); if (sp < 0) continue;
+      tSlot = ln.substring(5, sp).toInt(); String m = ln.substring(sp + 1);
+      tMode = m == "rise" ? TM_RISE : m == "fall" ? TM_FALL : m == "change" ? TM_CHANGE : m == "true" ? TM_TRUE : m == "false" ? TM_FALSE : TM_NONE;
+      if (tSlot < 0 || tSlot >= LVM_DT_SIZE) tSlot = -1, tMode = TM_NONE;
+    }
+  }
+  if (stopReq) { xSemaphoreTake(progLock, portMAX_DELAY); trend.stop(); xSemaphoreGive(progLock); sendJson(200, "{\"ok\":true}"); return; }
+  if (nch < 1) { sendJson(400, "{\"ok\":false,\"err\":\"no channels\"}"); return; }
+  if (every < 1) every = 1;
+  if (runReq && (runCap < 10 || runCap > 20000)) { sendJson(400, "{\"ok\":false,\"err\":\"bad cap\"}"); return; }
+  size_t words = runReq ? (size_t)runCap * (1 + nch) : (size_t)(pre + 1 + post) * (1 + nch);
+  if (!runReq && (pre > 20000 || post > 20000)) { sendJson(400, "{\"ok\":false,\"err\":\"too many samples (max 24000 words)\"}"); return; }
+  if (words > 24000) { sendJson(400, "{\"ok\":false,\"err\":\"too many samples (max 24000 words)\"}"); return; }
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  trend.state = TR_IDLE;  // the scan task ignores the buffer while idle
+  int32_t* nb = (int32_t*)realloc(trendBuf, words * sizeof(int32_t));
+  if (!nb) { xSemaphoreGive(progLock); sendJson(500, "{\"ok\":false,\"err\":\"out of memory\"}"); return; }
+  trendBuf = nb;
+  if (runReq) trend.armRun(trendBuf, nch, slots, every, runCap);
+  else trend.arm(trendBuf, nch, slots, every, pre, post, tSlot, tMode);
+  xSemaphoreGive(progLock);
+  sendJson(200, String("{\"ok\":true,\"cap\":") + String(trend.cap) + "}");
+}
+// GET /api/trend, or GET /api/trend?from=<sample number> while a running trend is going.
+// A running trend answers with the samples from the cursor on: "first" is the oldest still in the ring
+// (a cursor below it means the editor was away too long and lost some) and "written" is the next cursor.
+// At most TREND_MAX_SEND rows go out at a time, so one answer never gets huge.
+#define TREND_MAX_SEND 600
+static void handleTrendGet() {
+  cors();
+  const bool running = trend.freeRun;
+  const bool done = trend.state == TR_DONE;
+  uint32_t n = 0, from = 0, first = 0;
+  if (running && server.hasArg("from")) {
+    first = trend.firstAbs();
+    from = (uint32_t)server.arg("from").toInt();
+    if (from < first) from = first;              // the editor fell behind, start it again at the oldest kept
+    if (from > trend.written) from = trend.written;
+    n = trend.written - from;
+    if (n > TREND_MAX_SEND) n = TREND_MAX_SEND;
+  } else if (done) n = trend.count();
+  String h = String("{\"state\":") + trend.state + ",\"nch\":" + trend.nch + ",\"every\":" + trend.every + ",\"got\":" + (trend.written < trend.cap ? trend.written : trend.cap) +
+             ",\"cap\":" + trend.cap + ",\"n\":" + n + ",\"trig\":" + (done && !running ? trend.trigPos() : -1) +
+             ",\"first\":" + first + ",\"from\":" + from + ",\"written\":" + trend.written +
+             ",\"scanMs\":" + String(progValid ? prog.scanMs : 0) + ",\"data\":\"";
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  server.sendContent(h);
+  size_t rw = 1 + trend.nch;
+  if (running && server.hasArg("from")) {
+    for (uint32_t i = 0; i < n; i++) { String chunk = bytesToHex((const uint8_t*)trend.rowAbs(from + i), rw * 4); server.sendContent(chunk); }
+  } else if (done) {
+    for (uint32_t i = 0; i < n; i++) { String chunk = bytesToHex((const uint8_t*)trend.row(i), rw * 4); server.sendContent(chunk); }
+  }
+  server.sendContent("\"}");
+}
+static void handleRun() {
+  bool on = server.arg("plain").startsWith("1");
+  setRun(on);
+  sendJson(200, "{\"ok\":true,\"run\":" + String(running ? "true" : "false") + "}");
+}
+static void handleMqttGet() { sendJson(200, mqtt_config_json()); }
+static void handleMqttPost() {
+  if (!mqtt_set_config(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"bad settings\"}"); return; }
+  sendJson(200, mqtt_config_json());
+}
+static void handleMqttTplGet() { cors(); server.send(200, "text/plain", mqtt_get_template()); }
+static void handleMqttTplPost() {
+  if (!mqtt_set_template(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"template too long (1500 bytes) or not saved\"}"); return; }
+  sendJson(200, "{\"ok\":true}");
+}
+// GET /api/force: the force list as text. POST /api/force: replace it (same text), saved in LittleFS.
+static void handleForceGet() {
+  cors();
+  server.send(200, "text/plain", forceTextOut());
+}
+static void handleForcePost() {
+  if (!parseForceText(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"bad force list\"}"); return; }
+  saveForces();
+  sendJson(200, "{\"ok\":true,\"forces\":" + String(nForces) + ",\"forcesOn\":" + (forcesOn ? "true" : "false") + "}");
+}
+static void handleMqttMap() {
+  if (!mqtt_set_map(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"bad map\"}"); return; }
+  sendJson(200, "{\"ok\":true,\"tags\":" + String(mqtt_map_count()) + "}");
+}
+static void handleWifi() {
+  String ssid = server.arg("ssid"), pass = server.arg("pass");
+  if (!ssid.length()) { sendJson(400, "{\"ok\":false,\"err\":\"ssid\"}"); return; }
+  prefs.begin("net", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+  sendJson(200, "{\"ok\":true,\"note\":\"restarting\"}");
+  delay(500);
+  ESP.restart();
+}
+// ---------- own network (access point) settings: GET/POST /api/ap, EMBED_AP from a built .bin ----------
+static bool okText(const String& s, size_t mn, size_t mx) {
+  if (s.length() < mn || s.length() > mx) return false;
+  for (size_t i = 0; i < s.length(); i++) { char c = s[i]; if (c < 32 || c > 126 || c == '"' || c == '\\') return false; }
+  return true;
+}
+static bool okHost(const String& s) {
+  if (s.length() < 1 || s.length() > 32 || s[0] == '-' || s[s.length() - 1] == '-') return false;
+  for (size_t i = 0; i < s.length(); i++) { char c = s[i]; if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false; }
+  return true;
+}
+static bool parseIp(const String& s, IPAddress& out) {
+  int a, b, c, d; char tail;
+  if (sscanf(s.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &tail) != 4) return false;
+  if (a < 1 || a > 223 || a == 127 || b < 0 || b > 255 || c < 0 || c > 255 || d < 1 || d > 254) return false;
+  out = IPAddress(a, b, c, d);
+  return true;
+}
+static bool parseMask(const String& s, IPAddress& out) {
+  int a, b, c, d; char tail;
+  if (sscanf(s.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &tail) != 4) return false;
+  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+  uint32_t m = ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | (uint32_t)d, inv = ~m;
+  if (m == 0 || (inv & (inv + 1)) != 0) return false;
+  out = IPAddress(a, b, c, d);
+  return true;
+}
+static uint32_t ipInt(const IPAddress& a) { return ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) | ((uint32_t)a[2] << 8) | (uint32_t)a[3]; }
+// text = "key=value" lines (mode ssid pass ip host; fixed fip fgw fmask fdns for a fixed address on the joined WiFi). Missing keys keep their value; an empty pass keeps the password,
+// an empty ssid, ip or host goes back to the default. Returns "" when stored, else what was wrong.
+static String applyApText(const String& text) {
+  prefs.begin("ap", true);
+  uint8_t mode = prefs.getUChar("mode", 0);
+  String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", ""), ip = prefs.getString("ip", ""), host = prefs.getString("host", "");
+  uint8_t fixed = prefs.getUChar("fix", 0);
+  String fip = prefs.getString("fip", ""), fgw = prefs.getString("fgw", ""), fmask = prefs.getString("fmask", ""), fdns = prefs.getString("fdns", "");
+  prefs.end();
+  String wssid = "", wpass = "";  // router login, stored in the "net" namespace only when an ssid is given
+  int p = 0;
+  while (p < (int)text.length()) {
+    int e = text.indexOf('\n', p);
+    if (e < 0) e = text.length();
+    String ln = text.substring(p, e);
+    p = e + 1;
+    ln.trim();
+    int q = ln.indexOf('=');
+    if (q <= 0) continue;
+    String k = ln.substring(0, q), v = ln.substring(q + 1);
+    if (k == "mode") mode = (uint8_t)v.toInt();
+    else if (k == "ssid") ssid = v;
+    else if (k == "pass") { if (v.length()) pass = v; }
+    else if (k == "ip") ip = v;
+    else if (k == "host") host = v;
+    else if (k == "fixed") fixed = v.toInt() ? 1 : 0;
+    else if (k == "fip") fip = v;
+    else if (k == "fgw") fgw = v;
+    else if (k == "fmask") fmask = v;
+    else if (k == "fdns") fdns = v;
+    else if (k == "wssid") wssid = v;
+    else if (k == "wpass") wpass = v;
+  }
+  IPAddress tmp;
+  if (mode > 2) return "mode";
+  if (ssid.length() && !okText(ssid, 1, 32)) return "network name";
+  if (pass.length() && !okText(pass, 8, 63)) return "password (8 to 63 characters)";
+  if (ip.length() && !parseIp(ip, tmp)) return "board address";
+  if (host.length() && !okHost(host)) return "web name";
+  if (wssid.length() && !okText(wssid, 1, 32)) return "WiFi name";
+  if (wssid.length() && wpass.length() && !okText(wpass, 8, 63)) return "WiFi password (8 to 63 characters)";
+  IPAddress fi, fg, fm, fd;
+  if (fip.length() && !parseIp(fip, fi)) return "fixed address";
+  if (fgw.length() && !parseIp(fgw, fg)) return "gateway";
+  if (fmask.length() && !parseMask(fmask, fm)) return "subnet mask";
+  if (fdns.length() && !parseIp(fdns, fd)) return "DNS";
+  if (fixed) {
+    if (!fip.length() || !fgw.length()) return "fixed address needs the address and the gateway";
+    uint32_t mk = fmask.length() ? ipInt(fm) : 0xFFFFFF00u;
+    if ((ipInt(fi) & mk) != (ipInt(fg) & mk) || ipInt(fi) == ipInt(fg)) return "fixed address and gateway are not on the same network";
+  }
+  prefs.begin("ap", false);
+  prefs.putUChar("mode", mode);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.putString("ip", ip);
+  prefs.putString("host", host);
+  prefs.putUChar("fix", fixed);
+  prefs.putString("fip", fip);
+  prefs.putString("fgw", fgw);
+  prefs.putString("fmask", fmask);
+  prefs.putString("fdns", fdns);
+  prefs.end();
+  if (wssid.length()) {
+    prefs.begin("net", false);
+    prefs.putString("ssid", wssid);
+    prefs.putString("pass", wpass);
+    prefs.end();
+  }
+  return "";
+}
+static void handleApGet() {
+  prefs.begin("ap", true);
+  String ssid = prefs.getString("ssid", ""), ip = prefs.getString("ip", ""), host = prefs.getString("host", "");
+  bool hasPass = prefs.getString("pass", "").length() > 0;
+  uint8_t mode = prefs.getUChar("mode", 0);
+  uint8_t fixed = prefs.getUChar("fix", 0);
+  String fip = prefs.getString("fip", ""), fgw = prefs.getString("fgw", ""), fmask = prefs.getString("fmask", ""), fdns = prefs.getString("fdns", "");
+  prefs.end();
+  bool joined = WiFi.status() == WL_CONNECTED;
+  if (joined && !fip.length()) {  // not set yet: show what the router gave, so the editor can prefill a fixed address
+    fip = WiFi.localIP().toString(); fgw = WiFi.gatewayIP().toString(); fmask = WiFi.subnetMask().toString(); fdns = WiFi.dnsIP().toString();
+  }
+  uint8_t m[6];
+  WiFi.macAddress(m);
+  char def[24];
+  snprintf(def, sizeof def, "espLadder-%02X%02X", m[4], m[5]);
+  sendJson(200, String("{\"mode\":") + mode + ",\"ssid\":\"" + ssid + "\",\"ip\":\"" + ip + "\",\"host\":\"" + host + "\",\"hasPass\":" + (hasPass ? "true" : "false") + ",\"fixed\":" + (fixed ? "true" : "false") + ",\"fip\":\"" + fip + "\",\"fgw\":\"" + fgw +
+                    "\",\"fmask\":\"" + fmask + "\",\"fdns\":\"" + fdns + "\",\"joined\":" + (joined ? "true" : "false") +
+                    ",\"defaultSsid\":\"" + def + "\",\"activeIp\":\"" + ipString() + "\"}");
+}
+static void handleApPost() {
+  String err = applyApText(server.arg("plain"));
+  if (err.length()) { sendJson(400, "{\"ok\":false,\"err\":\"" + err + "\"}"); return; }
+  sendJson(200, "{\"ok\":true,\"note\":\"restarting\"}");
+  delay(500);
+  ESP.restart();
+}
+static void handleRoot() {
+  cors();
+  server.send(200, "text/html",
+              "<html><body style='font-family:sans-serif'><h3>espLadder runtime " FW_VERSION "</h3>"
+              "<p>Board " BOARD_ID ". Open the ladder editor and set this device address to <b>" + ipString() + "</b>.</p><p><a href='/update'>Update the firmware</a></p></body></html>");
+}
+// Phones test a new WiFi network by asking a well known address (Android generate_204, Apple hotspot-detect, Windows ncsi).
+// With the board's DNS answering every name, these land here. Answering them the way the real site would makes the phone
+// treat the network as connected, so it stays on it (no jump to mobile data, no sign-in pop-up). Never redirect.
+static void handleProbe204() { server.send(204, "text/plain", ""); }
+static void handleProbeApple() { server.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"); }
+static void handleProbeNcsi() { server.send(200, "text/plain", "Microsoft NCSI"); }
+static void handleProbeConnect() { server.send(200, "text/plain", "Microsoft Connect Test"); }
+static void handleNotFound() {
+  cors();
+  if (server.method() == HTTP_OPTIONS) server.send(204);
+  else if (server.uri().startsWith("/api/")) server.send(404, "text/plain", "not found");  // the editor relies on 404 for endpoints an older firmware lacks
+  else server.send(204, "text/plain", "");  // any other address a phone tries: no redirect, no pop-up
+}
+static void netTask(void*) {
+  for (;;) {
+    server.handleClient();
+    if (dnsOn) dnsServer.processNextRequest();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+// ---------- display ----------
+#if BOARD_HAS_OLED
+static void drawLines(const char* a, const char* b, const char* c, const char* d, const char* e) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(0, 10, a); u8g2.drawStr(0, 22, b); u8g2.drawStr(0, 34, c); u8g2.drawStr(0, 46, d); u8g2.drawStr(0, 58, e);
+  u8g2.sendBuffer();
+}
+#else
+static void drawLines(const char*, const char*, const char*, const char*, const char*) {}
+#endif
+static bool progUsesOled() {
+  if (!progValid) return false;
+  for (int i = 0; i < prog.nLib; i++) if (strcmp(prog.lib[i].name, "oled") == 0) return true;
+  return false;
+}
+static void drawStatus() {
+  // FORCED is shown next to the run state, like a controller front panel, so nobody misses a force in the field.
+  const char* fstr = (forcesOn && nForces) ? " FORCED" : "";
+  snprintf(statusLine, sizeof statusLine, "%s %s%s", ipString().c_str(), !progValid ? "NOPROG" : running ? "RUN" : "STOP", fstr);
+  if (progUsesOled()) return;  // the program draws the screen itself
+  char l1[32], l2[32], l3[32], l4[32], l5[32];
+  snprintf(l1, sizeof l1, "espLadder %s%s", FW_VERSION, apMode ? " AP" : "");
+  snprintf(l2, sizeof l2, "%s", ipString().c_str());
+  if (fstr[0]) snprintf(l3, sizeof l3, "%s FORCED %d", !progValid ? "NOPROG" : running ? "RUN" : "STOP", nForces);
+  else snprintf(l3, sizeof l3, "%s %luus (max %lu)", !progValid ? "NOPROG" : running ? "RUN" : "STOP", (unsigned long)scanUs, (unsigned long)scanMaxUs);
+  // First 16 mapped inputs and outputs, in tag order
+  char in[17], out[17];
+  for (int i = 0; i < 16; i++) {
+    in[i] = i < prog.nIn ? (dt[prog.in[i].slot] ? '#' : '.') : ' ';
+    out[i] = i < prog.nOut ? (dt[prog.out[i].slot] ? '#' : '.') : ' ';
+  }
+  in[16] = out[16] = 0;
+  snprintf(l4, sizeof l4, "I %s", in);
+  snprintf(l5, sizeof l5, "O %s", out);
+  drawLines(l1, l2, l3, l4, l5);
+}
+
+// ---------- network ----------
+static void startNetwork() {
+  // settings baked into a .bin by the editor apply once, the first time that image boots with different settings
+  if (strlen(EMBED_AP) > 0) {
+    uint32_t fp = 2166136261u;
+    for (const char* c = EMBED_AP; *c; c++) { fp ^= (uint8_t)*c; fp *= 16777619u; }
+    prefs.begin("ap", true);
+    uint32_t last = prefs.getUInt("fp", 0);
+    prefs.end();
+    if (fp != last) {
+      applyApText(String(EMBED_AP));
+      prefs.begin("ap", false);
+      prefs.putUInt("fp", fp);  // remembered even when invalid, so a bad one is not retried at every boot
+      prefs.end();
+    }
+  }
+  prefs.begin("net", true);
+  String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
+  prefs.end();
+  prefs.begin("ap", true);
+  apCfgMode = prefs.getUChar("mode", 0);
+  String aSsid = prefs.getString("ssid", ""), aPass = prefs.getString("pass", ""), aIp = prefs.getString("ip", ""), aHost = prefs.getString("host", "");
+  uint8_t aFix = prefs.getUChar("fix", 0);
+  String aFip = prefs.getString("fip", ""), aFgw = prefs.getString("fgw", ""), aFmask = prefs.getString("fmask", ""), aFdns = prefs.getString("fdns", "");
+  prefs.end();
+  if (apCfgMode > 2) apCfgMode = 0;
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(devName, sizeof devName, "espLadder-%02x%02x%02x", mac[3], mac[4], mac[5]);
+  hostName = aHost.length() ? aHost : String(devName);
+  hostName.toLowerCase();
+  char nm[24];
+  snprintf(nm, sizeof nm, "espLadder-%02X%02X", mac[4], mac[5]);
+  apName = aSsid.length() ? aSsid : String(nm);
+  String apPass = aPass.length() ? aPass : String("ladder123");
+  IPAddress apIp(192, 168, 4, 1);
+  if (aIp.length()) parseIp(aIp, apIp);
+  WiFi.mode(apCfgMode == 1 ? WIFI_AP : (apCfgMode == 2 ? WIFI_AP_STA : WIFI_STA));
+  WiFi.setHostname(hostName.c_str());
+  bool tryJoin = apCfgMode != 1 && ssid.length();
+  if (tryJoin && aFix) {  // fixed address on the router's network (validated when stored)
+    IPAddress fi, fg, fm(255, 255, 255, 0), fd;
+    if (parseIp(aFip, fi) && parseIp(aFgw, fg)) {
+      if (aFmask.length()) parseMask(aFmask, fm);
+      if (!(aFdns.length() && parseIp(aFdns, fd))) fd = fg;
+      WiFi.config(fi, fg, fm, fd);
+    }
+  }
+  if (tryJoin) {
+    drawLines("espLadder", "Connecting WiFi...", ssid.c_str(), "", "");
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    uint32_t t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) delay(250);
+  }
+  bool joined = tryJoin && WiFi.status() == WL_CONNECTED;
+  if (apCfgMode != 0 || !joined) {
+    if (apCfgMode == 0) WiFi.mode(WIFI_AP);
+    if (joined) {  // the own network must not share a subnet with the network this board joined
+      IPAddress s = WiFi.localIP();
+      if (s[0] == apIp[0] && s[1] == apIp[1] && s[2] == apIp[2]) apIp = IPAddress(apIp[0], apIp[1], (uint8_t)(s[2] + 1), apIp[3]);
+    }
+    WiFi.softAPConfig(apIp, apIp, IPAddress(255, 255, 255, 0));
+    WiFi.softAP(apName.c_str(), apPass.c_str());
+    WiFi.setSleep(false);  // modem power save makes pages slow on the board's own network
+    dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+    dnsOn = dnsServer.start(53, "*", apIp);
+  }
+  apMode = !joined;  // the board's address is its own network when it did not join one
+  MDNS.begin(hostName.c_str());
+  MDNS.addService("http", "tcp", 80);
+}
+
+void setup() {
+  Serial.begin(115200);
+#if BOARD_HAS_OLED
+#ifdef VEXT_PIN
+  pinMode(VEXT_PIN, OUTPUT);
+  digitalWrite(VEXT_PIN, LOW);  // power the OLED
+  delay(50);
+#endif
+  u8g2.begin();
+#endif
+  drawLines("espLadder", "Starting...", "", "", "");
+  progLock = xSemaphoreCreateMutex();
+  memset(&prog, 0, sizeof(prog));
+  LittleFS.begin(true);
+  loadStoredForces();  // forces survive a power cycle, so they are in place before the first scan
+  loadStored();
+  if (EMBED_LEN > 0) {  // a program exported from the editor: load it when it is new (or nothing is stored), then run it
+    prefs.begin("run", true);
+    uint32_t lastEmbed = prefs.getUInt("embcrc", 0);
+    prefs.end();
+    if (lastEmbed != EMBED_CRC || !progValid) {
+      if (loadProgram(EMBED_PROG, EMBED_LEN, true) == 0) {
+        mqtt_set_map(String(EMBED_MQTT));
+        prefs.begin("run", false);
+        prefs.putUInt("embcrc", EMBED_CRC);
+        prefs.putBool("auto", true);
+        prefs.end();
+        setProgName(String(EMBED_NAME));
+      }
+    }
+  }
+  prefs.begin("run", true);
+  bool autoRun = prefs.getBool("auto", false);
+  progName = cleanName(prefs.getString("pname", ""));
+  mqtt_set_name(progName.c_str());
+  prefs.end();
+  if (progValid && autoRun) running = true;
+
+  startNetwork();
+  mqtt_begin(dt);
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/info", HTTP_GET, handleInfo);
+  server.on("/api/state", HTTP_GET, handleState);
+  server.on("/api/program", HTTP_POST, handlePostProgram);
+  server.on("/api/program", HTTP_GET, handleGetProgram);
+  server.on("/api/programbin", HTTP_POST, handleProgBinDone, handleProgBinUpload);
+  server.on("/api/project", HTTP_POST, handleProjectDone, handleProjectUpload);
+  server.on("/api/project", HTTP_GET, handleProjectGet);
+  server.on("/api/trend", HTTP_POST, handleTrendPost);
+  server.on("/api/trend", HTTP_GET, handleTrendGet);
+  server.on("/api/run", HTTP_POST, handleRun);
+  server.on("/api/wifi", HTTP_POST, handleWifi);
+  server.on("/api/mqtt", HTTP_GET, handleMqttGet);
+  server.on("/api/mqtt", HTTP_POST, handleMqttPost);
+  server.on("/api/mqttmap", HTTP_POST, handleMqttMap);
+  server.on("/api/force", HTTP_GET, handleForceGet);
+  server.on("/api/force", HTTP_POST, handleForcePost);
+  server.on("/api/mqtttpl", HTTP_GET, handleMqttTplGet);
+  server.on("/api/mqtttpl", HTTP_POST, handleMqttTplPost);
+  server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
+  server.on("/api/otapass", HTTP_POST, handleOtaPass);
+  server.on("/update", HTTP_GET, handleUpdatePage);
+  server.on("/generate_204", HTTP_GET, handleProbe204);
+  server.on("/gen_204", HTTP_GET, handleProbe204);
+  server.on("/favicon.ico", HTTP_GET, handleProbe204);
+  server.on("/hotspot-detect.html", HTTP_GET, handleProbeApple);
+  server.on("/library/test/success.html", HTTP_GET, handleProbeApple);
+  server.on("/ncsi.txt", HTTP_GET, handleProbeNcsi);
+  server.on("/connecttest.txt", HTTP_GET, handleProbeConnect);
+  server.on("/api/ap", HTTP_GET, handleApGet);
+  server.on("/api/ap", HTTP_POST, handleApPost);
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  lvm_set_clock([]() -> uint32_t { return (uint32_t)micros(); });
+  xTaskCreatePinnedToCore(ladderTask, "ladder", 8192, nullptr, 5, nullptr, 1);
+  xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, nullptr, 0);
+  core0.init(100);
+  esp_register_freertos_idle_hook_for_cpu(core0IdleHook, 0);  // feeds device tag source 13, core 0 load
+  Serial.printf("IP %s, board %s\n", ipString().c_str(), BOARD_ID);
+}
+
+void loop() {
+  static uint32_t lastDraw = 0;
+  if (millis() - lastDraw > 250) { lastDraw = millis(); drawStatus(); }
+  mqtt_loop();
+  static uint32_t lastSlow = 0;
+  if (millis() - lastSlow > 1000) { lastSlow = millis(); updateSlowDevTags(); }
+  delay(20);
+}

@@ -1,0 +1,14 @@
+{
+  "name": "esp32-ladder",
+  "version": "0.1.0",
+  "description": "Ladder logic editor and runtime for ESP32",
+  "type": "module",
+  "scripts": {
+    "start": "node helper/serve.js",
+    "test": "node test/run.js"
+  },
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "esbuild": "^0.21.5"
+  }
+}

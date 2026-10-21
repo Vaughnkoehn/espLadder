@@ -1,0 +1,3864 @@
+import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW } from './model.js';
+import { compileProject } from './compiler.js';
+import { parsePackage, crc32 } from './package.js';
+import { scan, createRuntime, initTable, applyForces } from './vm.js';
+import { flowRung } from './flow.js';
+import { renderRung, rungNeed } from './render.js';
+import * as dev from './device.js';
+import { boardCopy, packProject, unpackProject, storedState, PROJECT_FW } from './projstore.js';
+import { createLibView } from './libview.js';
+import { checkBoard } from './boardcheck.js';
+import { helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
+import { embedHeader } from './exportcpp.js';
+import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
+import { PulseSim, ioxScale } from './ioext.js';
+import { SKILLS } from './skilltext.js';
+import { OLED_MANIFEST, MQTT_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
+import { generateGlue } from './libgen.js';
+import { createTrendUI } from './trendui.js';
+import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
+import { START } from './start.js';
+import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces } from './mqtt.js';
+import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
+import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, MAX_FORCES, FORCE_FW } from './force.js';
+
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const STORE = 'esp32-ladder-project';
+// The hosted artifact is served over https, so browsers block calls to http devices and there is no local helper.
+const HOSTED = location.protocol === 'https:';
+
+let boards = [];
+let project;
+let mode = 'edit'; // edit | sim | live
+let tab = 'program';
+let sel = null;
+let compileResult = null;
+let trendUI = null;
+let libView = null, libViewIx = 0; // library viewer tab (libview.js) and which library instance it shows
+let simPkg = null, simRt = null, simLast = 0, simTimer = null, liveTimer = null, polling = false, lastBits = '';
+let live = { ok: false, run: false, scan: '' };
+let liveProg = null; // online: own run time of each program in microseconds, from the board (last and longest)
+let helper = null;
+const dt = new Int32Array(DT_SIZE);
+const fdt = new Float32Array(dt.buffer);
+const undoStack = [], redoStack = [];
+let lastErrSig = '';
+
+// Editing is allowed in Edit mode and in Online mode (online edit pushes changes to the running device).
+const ed = () => mode === 'edit' || mode === 'live';
+// Built in boards plus the ones pasted in from an AI (kept on this computer and inside the project file)
+const BOARDS_KEY = 'esp32-ladder-boards';
+function savedBoards() { try { const v = JSON.parse(localStorage.getItem(BOARDS_KEY) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } }
+function allBoards() {
+  const out = [...boards];
+  for (const d of [...savedBoards(), ...(project && Array.isArray(project.customBoards) ? project.customBoards : [])]) {
+    const r = checkBoard(d, boards);
+    if (!r.errors.length) { const i = out.findIndex((b) => b.id === r.board.id && b.custom); if (i >= 0) out[i] = r.board; else out.push(r.board); }
+  }
+  return out;
+}
+const board = () => { const l = allBoards(); return l.find((b) => b.id === project.board) || boards[0]; };
+
+// ---------- console (errors and download messages, bottom of the window) ----------
+// Unpinned, it shows when an error arrives and hides itself a few seconds later. Pinned, it stays until closed.
+const con = { lines: [], pinned: false, open: false, timer: null, hover: false };
+try { con.pinned = localStorage.getItem('esp32-ladder-console-pin') === '1'; } catch { /* storage may be blocked */ }
+function cons(level, msg, show) {
+  const t = new Date();
+  con.lines.push({ level, msg, at: t.toLocaleTimeString([], { hour12: false }) });
+  if (con.lines.length > 200) con.lines.shift();
+  if (level === 'error') queueMicrotask(updatePill);
+  if (show || (con.open && level !== 'info')) { con.open = true; }
+  renderConsole();
+  armConsoleHide();
+}
+// Only compile errors pop the console open (see changed and consoleErrors); other failures go to the log, the red pill and a toast
+const fail = (msg) => { cons('error', msg, false); toast(msg.length > 160 ? msg.slice(0, 157) + '...' : msg); };
+function consoleErrors(list, title) {
+  cons('error', title, !con.pinned);
+  for (const e of list) cons('error', e.loc && !String(e.msg).startsWith(e.loc) ? `${e.loc}: ${e.msg}` : e.msg, !con.pinned);
+}
+function armConsoleHide() {
+  clearTimeout(con.timer);
+  if (con.pinned || !con.open) return;
+  con.timer = setTimeout(() => { if (!con.pinned && !con.hover) { con.open = false; renderConsole(); } else armConsoleHide(); }, 7000);
+}
+function renderConsole() {
+  const el = $('#console');
+  if (!el) return;
+  el.classList.toggle('hidden', !con.open);
+  document.body.classList.toggle('consoleOpen', con.open);
+  if (!con.open) return;
+  const r = compileResult;
+  const diag = !r ? [] : [...r.errors.map((e) => ({ level: 'error', msg: e.loc && !String(e.msg).startsWith(e.loc) ? `${e.loc}: ${e.msg}` : e.msg })), ...r.warnings.map((e) => ({ level: 'warn', msg: e.msg }))];
+  const nErr = (r ? r.errors.length : 0) + con.lines.filter((l) => l.level === 'error').length, nWarn = r ? r.warnings.length : 0;
+  $('#conCount').textContent = [nErr ? `${nErr} error${nErr > 1 ? 's' : ''}` : '', nWarn ? `${nWarn} warning${nWarn > 1 ? 's' : ''}` : ''].filter(Boolean).join(', ');
+  $('#conPin').classList.toggle('on', con.pinned);
+  $('#conPin').textContent = con.pinned ? 'Pinned' : 'Pin';
+  const body = $('#conBody');
+  const hl = (msg) => { const h = helpFor(msg); return h ? ` <a class="conlink helplink" data-help="${h.id}" title="Open Help: ${esc(h.title)}">Help</a>` : ''; };
+  const head = !r ? '' : r.ok && !r.warnings.length ? `<div class="cl info">Compiles cleanly. ${r.stats.rungs} rung${r.stats.rungs === 1 ? '' : 's'}, ${r.stats.tags} tags, ${r.stats.codeBytes} bytes of code, ${r.stats.inputs} input${r.stats.inputs === 1 ? '' : 's'} and ${r.stats.outputs} output${r.stats.outputs === 1 ? '' : 's'} mapped to pins.</div>` : diag.map((l) => `<div class="cl ${l.level}">${esc(l.level === 'error' ? 'Error' : 'Warning')}: ${esc(l.msg)}${hl(l.msg)}</div>`).join('');
+  body.innerHTML = head + con.lines.map((l) => {
+    const h = helpFor(l.msg);
+    const txt = esc(l.msg).replace(/\(error (\d+)\)/g, (m, n) => `<a class="conlink" data-help="err-${n}" title="Open Help">(error ${n})</a>`);
+    return `<div class="cl ${l.level}"><span class="ct">${esc(l.at)}</span> ${txt}${h && !/\(error \d+\)/.test(l.msg) && l.level !== 'info' ? hl(l.msg) : ''}</div>`;
+  }).join('');
+  body.scrollTop = body.scrollHeight;
+}
+function initConsole() {
+  const el = $('#console');
+  el.addEventListener('mouseenter', () => { con.hover = true; });
+  el.addEventListener('mouseleave', () => { con.hover = false; armConsoleHide(); });
+  $('#conPin').addEventListener('click', () => {
+    con.pinned = !con.pinned;
+    try { localStorage.setItem('esp32-ladder-console-pin', con.pinned ? '1' : '0'); } catch { /* ignore */ }
+    renderConsole(); armConsoleHide();
+  });
+  $('#conBody').addEventListener('click', (e) => { const a = e.target.closest('[data-help]'); if (a) openHelp(a.dataset.help); });
+  $('#conClear').addEventListener('click', () => { con.lines = []; renderConsole(); updatePill(); });
+  $('#conClose').addEventListener('click', () => { con.open = false; renderConsole(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'F12' || (e.ctrlKey && e.key === '`')) { e.preventDefault(); con.open = !con.open; renderConsole(); armConsoleHide(); } });
+  if (con.pinned) { con.open = true; renderConsole(); }
+}
+
+// ---------- persistence and undo ----------
+function persist() { try { localStorage.setItem(STORE, JSON.stringify(project)); } catch { /* storage may be blocked */ } }
+let noSnap = false;
+function snap() { if (noSnap) return; undoStack.push(JSON.stringify(project)); if (undoStack.length > 60) undoStack.shift(); redoStack.length = 0; }
+function undo(redo) {
+  const from = redo ? redoStack : undoStack, to = redo ? undoStack : redoStack;
+  if (!from.length) return;
+  to.push(JSON.stringify(project));
+  project = adopt(JSON.parse(from.pop()));
+  sel = null;
+  changed(true);
+}
+function changed(skipPersist) {
+  if (flattenBranches(project)) sel = null;
+  if (!skipPersist) persist();
+  compileResult = compileProject(project, board());
+  const sig = compileResult.errors.map((e) => e.msg).join('|');
+  if (sig && sig !== lastErrSig && !con.pinned) { con.open = true; armConsoleHide(); }
+  lastErrSig = sig;
+  renderConsole();
+  renderAll();
+  if (mode === 'live') schedulePush();
+}
+
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
+}
+
+// ---------- program tab ----------
+function flowFor(ri) { return mode === 'edit' ? null : flowRung(project, project.rungs[ri], ri, dt).map; }
+const rungsWidth = () => Math.max(0, ($('#rungs')?.clientWidth || 0) - 2);
+function rungSvg(ri) { return renderRung(project, ri, { flow: flowFor(ri), sel, edit: ed(), forced: forcedRefs(project), forcesOn: forcesOn(project), minW: Math.max(rungsWidth(), ...project.rungs.map((_, i) => rungNeed(project, i))) }); }
+
+function renderProgram() {
+  const rungs = project.rungs.map((r, ri) => `
+    <div class="rung" data-ri="${ri}">
+      <div class="runghead">
+        <input class="comment" data-ri="${ri}" value="${esc(r.comment)}" placeholder="Rung comment" ${ed() ? '' : 'disabled'}>
+      </div>
+      <div class="svgwrap">${rungSvg(ri)}</div>
+    </div>`).join('');
+  $('#rungs').innerHTML = rungs + (ed() ? `<button class="addrung" data-act="rungadd" data-ri="${project.rungs.length - 1}">+ Add rung</button>` : '');
+  renderProgBar();
+  fitPalette();
+  renderProps();
+  renderProblems();
+  if (sel && sel.editField) { const f = sel.editField, path = sel.path; sel.editField = null; requestAnimationFrame(() => editInline(path, f)); }
+}
+
+function refreshRungs() {
+  if (tab !== 'program') return;
+  const wraps = document.querySelectorAll('#rungs .svgwrap');
+  wraps.forEach((w, ri) => { if (project.rungs[ri]) w.innerHTML = rungSvg(ri); });
+}
+
+function renderProblems() {
+  $('#problems').innerHTML = '';
+}
+
+function renderProps() {
+  if ($('#props').hidden) return;
+  const p = $('#props');
+  if (!ed()) {
+    p.innerHTML = mode === 'sim'
+      ? '<h4>Simulation</h4><p class="muted">Runs the compiled bytecode in this browser. Click an input contact to toggle it.</p>'
+      : '<h4>Online</h4><p class="muted">Showing live data from the ESP32. Switch to Edit to change the program, then download again.</p>';
+    return;
+  }
+  if (!sel) { p.innerHTML = '<h4>Properties</h4><p class="muted">Click an instruction, then pick one from the bar to add it to the right. Or drag one from the bar onto a rung. Coils always go to the end.</p>'; return; }
+  if (sel.kind === 'slot') { p.innerHTML = '<h4>Insert point</h4><p class="muted">Pick an instruction from the bar above, or drag one onto a dot (or press I, N, E, L, U, B). Left and Right arrows move the insert point.</p>'; return; }
+  if (sel.kind === 'rung') {
+    const r = rungRange(), n = r[1] - r[0] + 1;
+    p.innerHTML = `<h4>${n > 1 ? `Rungs ${r[0]} to ${r[1]}` : `Rung ${r[0]}`}</h4>
+      <p class="muted small">Shift-click another rung number to select several. Keys: Ctrl+C copy, Ctrl+X cut, Ctrl+V paste below, Delete, Alt+Up and Alt+Down move.</p>
+      <button data-act="rcopy">Copy</button> <button data-act="rcut">Cut</button> <button data-act="rpaste" ${rungClip.length ? '' : 'disabled'}>Paste below</button>
+      <h4 class="sub">Move</h4>
+      <button data-act="rup" ${r[0] > 0 ? '' : 'disabled'}>&uarr; Move up</button> <button data-act="rdown" ${r[1] < project.rungs.length - 1 ? '' : 'disabled'}>Move down &darr;</button>
+      <button class="danger" data-act="rdel">Delete ${n > 1 ? 'rungs' : 'rung'}</button>`;
+    return;
+  }
+  const el = getEl(project, sel.path);
+  if (!el) { sel = null; return renderProps(); }
+  if (el.t === 'BR') {
+    p.innerHTML = `<h4>Branch</h4><p class="muted">${el.legs.length} legs. Each leg is an alternate path (OR).</p>
+      <button data-act="addleg">Add leg</button> <button data-act="rmleg" ${el.legs.length > 1 && !el.legs[el.legs.length - 1].length ? '' : 'disabled'}>Remove last leg</button>
+      <h4 class="sub">Move</h4>
+      <p class="muted small">Drag a side bar up or down to move it, sideways to stretch, or use these (Alt+Left and Alt+Right also work).</p>
+      ${moveButtons(sel.path, true)}
+      <button class="danger" data-act="delel">Delete branch</button>`;
+    return;
+  }
+  p.innerHTML = `<h4>${el.t} <span class="muted">${INSTR_NAMES[el.t]}</span></h4>
+    <label>Type <select id="elType">${[...CONTACTS, ...COILS].map((t) => `<option ${t === el.t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label>Tag <input id="elTag" data-sug="tag" value="${esc(el.tag)}" autocomplete="off" spellcheck="false"></label>
+    <p class="muted small">Type a new name to create a tag, or pick an existing one. New tags start as memory, change them to input or output in the Tags tab. Double-click the tag name on the rung to edit it there, or the symbol to change the type.</p>
+    <h4 class="sub">Move</h4>
+    ${moveButtons(sel.path, false)}
+    <button class="danger" data-act="delel">Delete instruction</button>`;
+  const inp = $('#elTag');
+  if (inp && sel.focusTag) { sel.focusTag = false; inp.focus(); inp.select(); }
+}
+
+// Double-click the tag name (top of the instruction) or the symbol: the tag name or the type turns into an input box.
+// Every instruction you can type in place (library functions keep their own function list)
+const TYPE_LIST = Object.keys(INSTR).filter((k) => k !== 'LIB');
+// Point a library instruction at another function of its library (arguments go back to the defaults)
+function setLibFn(el, nf) { el.fn = nf.id; el.args = nf.args.map((a) => a.default ?? ''); el.ret = nf.ret ? el.ret || '' : ''; }
+// Change an element to another instruction: keep the fields both share, add the new ones empty, drop the rest
+function setInstrType(el, v) {
+  el.t = v;
+  for (const k of ['tag', 'a', 'b', 'dest', 'prog']) { if (!INSTR[v].includes(k)) delete el[k]; else if (el[k] === undefined) el[k] = ''; }
+}
+// The editable lines of a box instruction, top to bottom (each one is edited in place on the box)
+function boxFields(t) {
+  if (['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(t)) return ['tag', 'pre', 'acc'];
+  if (['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'].includes(t)) return ['a', 'b'];
+  if (['ADD', 'SUB', 'MUL', 'DIV'].includes(t)) return ['a', 'b', 'dest'];
+  if (t === 'MOV') return ['a', 'dest'];
+  if (t === 'CLR') return ['dest'];
+  if (t === 'RES' || t === 'ONS') return ['tag'];
+  if (t === 'JSR') return ['prog'];
+  return [];
+}
+function editInline(path, field) {
+  closeTagEditor();
+  if (field === 'params') return openParamDialog(path);
+  const hit = document.querySelector(`.elhit[data-path="${path}"]`);
+  const el = getEl(project, path);
+  if (!hit || !el || el.t === 'BR' || !ed()) return;
+  const r = hit.getBoundingClientRect();
+  const inp = document.createElement('input');
+  inp.id = 'tagedit';
+  inp.className = 'tagedit';
+  inp.setAttribute('autocomplete', 'off');
+  inp.spellcheck = false;
+  const numTag = field === 'pre' || field === 'acc' ? tagByName(project, el.tag) : null;
+  if ((field === 'pre' || field === 'acc') && !numTag) return toast('Give the instruction a timer or counter tag first');
+  const lrr = el.t === 'LIB' ? resolveLib(project, el) : null;
+  const lf = /^(ldev|lret|larg:\d+)$/.test(field);
+  if (lf && (!lrr || lrr.error)) return openParamDialog(path);
+  const argIx = field.startsWith('larg:') ? +field.slice(5) : -1, argDef = argIx >= 0 ? lrr.fn.args[argIx] : null;
+  if (el.t === 'LIB' && field === 't' && (!lrr || lrr.error)) return openParamDialog(path);
+  inp.value = (field === 'a' || field === 'b' || field === 'dest') && el.t !== 'LIB' ? el[field] || '' : field === 'prog' ? el.prog || '' : field === 'ldev' ? el.lib || '' : field === 'lret' ? el.ret || '' : argDef ? String(el.args?.[argIx] ?? '') : field === 'tag' ? el.tag || '' : field === 'pre' ? numTag.preset ?? 0 : field === 'acc' ? numTag.acc ?? 0 : lrr ? lrr.fn.name : el.t;
+  inp.style.left = `${r.left + 2}px`; inp.style.width = `${Math.max(r.width - 4, 80)}px`; inp.style.top = `${r.top + (field === 'tag' ? 0 : field === 'pre' ? 30 : field === 'acc' ? 43 : isBox(el.t) ? 3 : 20)}px`;
+  const bfl = el.t !== 'LIB' && isBox(el.t) ? boxFields(el.t) : [], bix = bfl.indexOf(field);
+  if (bix >= 0 && field !== 'pre' && field !== 'acc') {
+    const named = field === 'tag' || field === 'prog'; // the name line is centred, the operand lines start after their label
+    const lx = r.left + 20 + (named ? 0 : field === 'dest' ? 30 : 16);
+    inp.style.height = '16px'; inp.style.top = `${r.top + 17 + bix * 13}px`; inp.style.left = `${lx}px`; inp.style.width = `${Math.max(r.right - 20 - lx, 60)}px`;
+  }
+  if (lf) {
+    const row = field === 'ldev' ? 0 : field === 'lret' ? 1 + lrr.fn.args.length : 1 + argIx;
+    inp.style.height = '16px'; inp.style.top = `${r.top + 17 + row * 13}px`; inp.style.width = '100px'; inp.style.left = `${r.right - 14 - 100}px`; inp.style.textAlign = 'right';
+  }
+  if (field === 'pre' || field === 'acc') { inp.style.height = '16px'; inp.style.left = `${r.left + r.width / 2 - 30}px`; inp.style.width = '60px'; inp.style.textAlign = 'right'; inp.inputMode = 'numeric'; }
+  // suggestion list under the box: every tag (or type) that matches what has been typed
+  const sug = document.createElement('div');
+  sug.id = 'tagsug';
+  sug.className = 'tagsug';
+  const tagItems = () => project.tags.flatMap((t) => [{ v: t.name, k: t.type || 'BOOL' }, ...(BOOL_MEMBERS[t.type] || []).map((m) => ({ v: `${t.name}.${m}`, k: `${t.type.toLowerCase()} bit` }))]);
+  const all = field === 'ldev' ? project.libs.filter((l) => l.id === lrr.inst.id).map((l) => ({ v: l.name, k: manName(lrr.man) }))
+    : field === 'lret' ? tagItems()
+    : argDef ? [...(argDef.choices || []).map((c) => ({ v: c.t, k: `value ${c.v}` })), ...(argDef.type === 'string' || argDef.choices ? [] : tagItems().map((x) => ({ ...x, n: true })))]
+    : field === 'prog' ? project.programs.filter((p) => p !== project.programs[project.active]).map((p) => ({ v: p.name, k: 'program' }))
+    : field === 'dest' && el.t !== 'LIB' ? tagItems()
+    : (field === 'a' || field === 'b') && el.t !== 'LIB' ? tagItems().map((x) => ({ ...x, n: true })) // a number is just as likely: list tags only once the typing matches one
+    : field === 'pre' || field === 'acc' ? [] : field === 'tag'
+    ? project.tags.flatMap((t) => [{ v: t.name, k: (t.type || 'BOOL') + (t.type === 'BOOL' || !t.type ? ' ' + t.kind : '') + (t.pin !== null && t.pin !== '' && t.pin !== undefined ? ` GPIO ${t.pin}` : '') }, ...(BOOL_MEMBERS[t.type] || []).map((m) => ({ v: `${t.name}.${m}`, k: `${t.type.toLowerCase()} bit` }))])
+    : lrr ? lrr.man.functions.map((f) => ({ v: f.name, k: f.label || '' })) : TYPE_LIST.map((v) => ({ v, k: INSTR_NAMES[v] }));
+  let items = [], hi = -1, typed = false;
+  const drawSug = () => {
+    const q = typed ? inp.value.trim().toLowerCase() : '';
+    const numLike = /^[+-]?[\d.]/.test(q);
+    items = all.filter((x) => (!x.n || (q && !numLike)) && (!q || x.v.toLowerCase().includes(q))).slice(0, 8);
+    if (!items.length) { sug.style.display = 'none'; return; }
+    hi = Math.min(hi, items.length - 1);
+    sug.innerHTML = items.map((x, i) => `<div class="sugitem ${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.v)}</b><span>${esc(x.k)}</span></div>`).join('');
+    const ir = inp.getBoundingClientRect();
+    sug.style.display = 'block';
+    sug.style.left = `${ir.left}px`; sug.style.top = `${ir.bottom + 2}px`; sug.style.width = `${Math.max(ir.width, 170)}px`;
+  };
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    sug.remove();
+    const v = field === 'tag' || field === 'pre' || field === 'acc' || lf || field === 'a' || field === 'b' || field === 'dest' || field === 'prog' ? inp.value : inp.value.trim().toUpperCase();
+    inp.remove();
+    if (save && lf) {
+      const t = v.trim();
+      if (field === 'ldev') {
+        const ni = project.libs.find((l) => l.name === t);
+        if (!ni || ni.id !== lrr.inst.id) return toast(`Pick one of: ${project.libs.filter((l) => l.id === lrr.inst.id).map((l) => l.name).join(', ')}`);
+        if (t !== el.lib) { snap(); el.lib = t; changed(); }
+        return;
+      }
+      if (field === 'lret') {
+        if (t === (el.ret || '')) return;
+        snap(); el.ret = t;
+        if (t && validName(t) && !tagByName(project, t) && project.tags.length < DT_SIZE) {
+          const ty = lrr.fn.ret === 'float' ? 'REAL' : lrr.fn.ret === 'bool' ? 'BOOL' : 'INT';
+          project.tags.push({ ...newTag(project, 'memory', ty), name: t });
+          toast(`Created ${ty} tag ${t}`);
+        }
+        changed(); return;
+      }
+      const ch = argDef.choices ? argDef.choices.find((c) => c.t.toLowerCase() === t.toLowerCase()) : null;
+      const nv = ch ? String(ch.v) : t;
+      if (nv === String(el.args?.[argIx] ?? '')) return;
+      snap(); el.args = el.args || []; el.args[argIx] = nv; changed(); return;
+    }
+    if (save && (field === 'pre' || field === 'acc')) {
+      const n = Math.trunc(+v.trim());
+      if (v.trim() === '' || !Number.isFinite(n)) return toast('Type a whole number');
+      if (n === (numTag[field === 'pre' ? 'preset' : 'acc'] ?? 0)) return;
+      snap(); if (field === 'pre') numTag.preset = n; else numTag.acc = n; changed(); return;
+    }
+    if (save && field === 'prog') {
+      const t = v.trim();
+      if (t === (el.prog || '')) return;
+      if (t && !project.programs.some((p) => p.name === t)) return toast(`No program named ${t}`);
+      snap(); el.prog = t; changed(); return;
+    }
+    if (save && (field === 'a' || field === 'b' || field === 'dest')) {
+      const t = v.trim();
+      if (t === (el[field] ?? '')) return;
+      const q = t ? parseRef(project, t) : null;
+      if (field === 'dest' && q && q.kind === 'const') return toast('Destination must be a tag');
+      const isNew = q && q.error && /unknown tag/.test(q.error) && field === 'dest' && validName(t);
+      if (q && q.error && !isNew) return toast(q.error.replace(/^uses /, ''));
+      snap(); el[field] = t;
+      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in the Tags tab if it should be a real.`); }
+      changed(); return;
+    }
+    if (save && field === 'tag') return commitTag(path, v);
+    if (save && lrr) {
+      const nf = lrr.man.functions.find((x) => x.name === v || x.id.toUpperCase() === v);
+      if (!nf) return toast(`${lrr.man.name} has no instruction ${v}`);
+      if (nf.id === lrr.fn.id) return;
+      snap(); setLibFn(el, nf); changed(); return;
+    }
+    if (!save || v === el.t) return;
+    if (!TYPE_LIST.includes(v)) return toast(`Unknown instruction ${v}. Use ${TYPE_LIST.join(', ')}.`);
+    snap(); setInstrType(el, v); sel = { kind: 'el', path }; changed();
+  };
+  inp.addEventListener('input', () => { typed = true; hi = -1; drawSug(); });
+  sug.addEventListener('mousedown', (e) => {
+    const it = e.target.closest('.sugitem');
+    if (!it) return;
+    e.preventDefault();
+    inp.value = items[+it.dataset.i].v;
+    finish(true);
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (items.length) { hi = (hi + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; drawSug(); } }
+    else if (e.key === 'Enter') { e.preventDefault(); if (hi >= 0 && items[hi]) inp.value = items[hi].v; finish(true); }
+    else if (e.key === 'Escape') { e.stopPropagation(); finish(false); }
+  });
+  inp.addEventListener('blur', () => finish(true));
+  document.body.appendChild(sug);
+  document.body.appendChild(inp);
+  drawSug();
+  inp.focus();
+  inp.select();
+  setTimeout(() => { if (document.activeElement === inp && inp.selectionStart === inp.selectionEnd && !typed) inp.select(); }, 40); // the click that opened it can still move the caret
+}
+function closeTagEditor() { document.getElementById('tagedit')?.blur(); document.getElementById('tagedit')?.remove(); document.getElementById('tagsug')?.remove(); }
+
+
+function moveButtons(path, isBranch) {
+  const { seqPath, idx } = splitElPath(path);
+  const seq = getSeq(project, seqPath);
+  const b = (act, label, ok) => `<button data-act="${act}" ${ok ? '' : 'disabled'}>${label}</button>`;
+  return b('mvl', '&larr; Move left', idx > 0) + b('mvr', 'Move right &rarr;', idx < seq.length - 1) +
+    (isBranch ? b('wrapprev', 'Wrap previous', idx > 0) + b('wrapnext', 'Wrap next', idx < seq.length - 1) : '');
+}
+
+// Swap the selected element with its neighbour in the same row.
+function nudge(path, dir) {
+  const { seqPath, idx } = splitElPath(path);
+  const seq = getSeq(project, seqPath);
+  const j = idx + dir;
+  if (j < 0 || j >= seq.length) return;
+  snap();
+  [seq[idx], seq[j]] = [seq[j], seq[idx]];
+  sel = { kind: 'el', path: `${seqPath}.${j}` };
+  changed();
+}
+
+// Pull the neighbouring instruction into the branch's first leg.
+function wrap(path, dir) {
+  const { seqPath, idx } = splitElPath(path);
+  const seq = getSeq(project, seqPath);
+  const j = idx + dir;
+  if (j < 0 || j >= seq.length || seq[idx].t !== 'BR') return;
+  snap();
+  const [moved] = seq.splice(j, 1);
+  const bi = dir < 0 ? idx - 1 : idx;
+  if (dir < 0) seq[bi].legs[0].unshift(moved); else seq[bi].legs[0].push(moved);
+  sel = { kind: 'el', path: `${seqPath}.${bi}` };
+  changed();
+}
+
+// Push the first or last instruction of the branch's top leg back out of the branch.
+function unwrap(path, side) {
+  const { seqPath, idx } = splitElPath(path);
+  const seq = getSeq(project, seqPath);
+  const br = seq[idx];
+  if (!br || br.t !== 'BR' || !br.legs[0].length) return false;
+  snap();
+  if (side === 'R') seq.splice(idx + 1, 0, br.legs[0].pop());
+  else seq.splice(idx, 0, br.legs[0].shift());
+  sel = { kind: 'el', path: side === 'R' ? path : `${seqPath}.${idx + 1}` };
+  changed();
+  return true;
+}
+
+const boxCenter = (path) => {
+  const n = document.querySelector(`.elhit[data-path="${path}"], .brbox[data-bpath="${path}"]`);
+  if (!n) return null;
+  const r = n.getBoundingClientRect();
+  return r.x + r.width / 2;
+};
+
+const boxRect = (path) => document.querySelector(`.elhit[data-path="${path}"], .brbox[data-bpath="${path}"]`)?.getBoundingClientRect() || null;
+
+// Side bar drag does not change the program until you let go: the branch stays where it is and a dashed
+// outline shows the size it will get. (Older note: the edge used to follow the pointer live.)
+// Passing the centre of the next instruction pulls it in (m > 0), passing back over the last
+// instruction of the top leg pushes it out (m < 0). Undo records one step on release.
+function stretchStart(d) {
+  const { seqPath, idx } = splitElPath(d.path);
+  const br = getSeq(project, seqPath)[idx];
+  if (!br || br.t !== 'BR') return;
+  const c = (path) => { const r = boxRect(path); return r ? r.left + r.width / 2 : null; };
+  const n = br.legs[0].length, seqLen = getSeq(project, seqPath).length;
+  d.inc = []; d.exc = [];
+  if (d.side === 'R') {
+    for (let i = idx + 1; i < seqLen; i++) d.inc.push(c(`${seqPath}.${i}`));
+    for (let j = n - 1; j >= 0; j--) d.exc.push(c(`${d.path}.0.${j}`));
+  } else {
+    for (let i = idx - 1; i >= 0; i--) d.inc.push(c(`${seqPath}.${i}`));
+    for (let j = 0; j < n; j++) d.exc.push(c(`${d.path}.0.${j}`));
+  }
+  d.base = JSON.stringify(project);
+  d.m = 0;
+}
+
+function stretchPreview(e) {
+  const d = drag;
+  if (!d.base) return;
+  const X = e.clientX;
+  const passed = d.side === 'R' ? (c) => X > c : (c) => X < c;
+  const passedBack = d.side === 'R' ? (c) => X < c : (c) => X > c;
+  let m = 0;
+  while (m < d.inc.length && d.inc[m] !== null && passed(d.inc[m])) m++;
+  if (m === 0) while (-m < d.exc.length && d.exc[-m] !== null && passedBack(d.exc[-m])) m--;
+  d.m = m;
+  // Outline of the branch as it will be after release
+  const { seqPath, idx } = splitElPath(d.path);
+  const cur = boxRect(d.path);
+  if (!cur) return;
+  const n = getSeq(project, seqPath)[idx].legs[0].length;
+  let left = cur.left, right = cur.right;
+  if (d.side === 'R') {
+    const r = m > 0 ? boxRect(`${seqPath}.${idx + m}`) : m < 0 ? (n + m - 1 >= 0 ? boxRect(`${d.path}.0.${n + m - 1}`) : null) : null;
+    if (r) right = r.right; else if (m < 0) right = cur.left + 30;
+  } else {
+    const r = m > 0 ? boxRect(`${seqPath}.${idx - m}`) : m < 0 ? (-m < n ? boxRect(`${d.path}.0.${-m}`) : null) : null;
+    if (r) left = r.left; else if (m < 0) left = cur.right - 30;
+  }
+  // Draw just the branch as it will be: the dashed bracket from the top rail down and across the lower leg
+  const slot = document.querySelector(`.slothit[data-seq="${seqPath}"][data-idx="${idx}"]`);
+  const sr = slot ? slot.getBoundingClientRect() : null;
+  const railY = sr ? sr.top + sr.height / 2 : cur.top + 33;
+  let o = document.getElementById('stretchline');
+  if (!o) { o = document.createElement('div'); o.id = 'stretchline'; o.className = 'brpreview ok'; document.body.appendChild(o); }
+  o.style.left = `${left}px`; o.style.width = `${Math.max(right - left, 30)}px`; o.style.top = `${railY}px`; o.style.height = `${Math.max(cur.bottom - 35 - railY, 30)}px`; o.style.display = 'block';
+}
+
+function applyStretch(d) {
+  let path = d.path;
+  const { seqPath } = splitElPath(path);
+  for (let n = Math.abs(d.m); n > 0; n--) {
+    if (d.m > 0) { wrap(path, d.side === 'R' ? 1 : -1); if (d.side === 'L') path = `${seqPath}.${splitElPath(path).idx - 1}`; }
+    else { unwrap(path, d.side); if (d.side === 'L') path = `${seqPath}.${splitElPath(path).idx + 1}`; }
+  }
+}
+
+// ---------- rung selection, copy, paste, move, delete ----------
+let rungClip = [];
+const rungRange = () => (sel && sel.kind === 'rung' ? [Math.min(sel.a, sel.b), Math.max(sel.a, sel.b)] : null);
+function copyRungs(cut) {
+  const r = rungRange();
+  if (!r) return;
+  rungClip = project.rungs.slice(r[0], r[1] + 1).map((x) => JSON.parse(JSON.stringify(x)));
+  toast(`${cut ? 'Cut' : 'Copied'} ${rungClip.length} rung${rungClip.length > 1 ? 's' : ''}`);
+  if (cut) deleteRungs();
+  else renderAll();
+}
+function pasteRungs() {
+  if (!rungClip.length) return toast('Nothing copied yet');
+  let at = project.rungs.length;
+  const r = rungRange();
+  if (r) at = r[1] + 1;
+  else if (sel && sel.kind === 'el') at = +splitElPath(sel.path).seqPath.match(/^r(\d+)/)[1] + 1;
+  else if (sel && sel.kind === 'slot') at = +sel.seq.match(/^r(\d+)/)[1] + 1;
+  snap();
+  project.rungs.splice(at, 0, ...rungClip.map((x) => JSON.parse(JSON.stringify(x))));
+  sel = { kind: 'rung', a: at, b: at + rungClip.length - 1 };
+  changed();
+}
+function deleteRungs() {
+  const r = rungRange();
+  if (!r) return;
+  snap();
+  project.rungs.splice(r[0], r[1] - r[0] + 1);
+  if (!project.rungs.length) project.rungs.push({ comment: '', elements: [] });
+  sel = null;
+  changed();
+}
+function moveRungs(dir) {
+  const r = rungRange();
+  if (!r) return;
+  if (r[0] + dir < 0 || r[1] + dir >= project.rungs.length) return;
+  snap();
+  const moved = project.rungs.splice(r[0], r[1] - r[0] + 1);
+  project.rungs.splice(r[0] + dir, 0, ...moved);
+  sel = { kind: 'rung', a: r[0] + dir, b: r[1] + dir };
+  changed();
+}
+
+// Drop the selected rungs at gap `at` (0 = above the first rung, length = after the last).
+function moveRungsTo(at) {
+  const r = rungRange();
+  if (!r) return;
+  const n = r[1] - r[0] + 1;
+  if (at >= r[0] && at <= r[1] + 1) return;   // dropped back where it came from
+  snap();
+  const moved = project.rungs.splice(r[0], n);
+  const dest = at > r[1] ? at - n : at;       // taking them out shifts every later gap down
+  project.rungs.splice(dest, 0, ...moved);
+  sel = { kind: 'rung', a: dest, b: dest + n - 1 };
+  changed();
+}
+
+function insertInstr(type, tpl) {
+  if (type === 'RUNG') { // click: new empty rung after the selected one (or at the end)
+    if (!ed()) return;
+    const m = sel && (sel.kind === 'rung' ? [0, Math.max(sel.a, sel.b)] : /^r(\d+)/.exec(sel.seq || sel.path || ''));
+    const at = m ? +m[1] + 1 : project.rungs.length;
+    snap(); project.rungs.splice(at, 0, { comment: '', elements: [] });
+    sel = { kind: 'slot', seq: `r${at}`, idx: 0 }; changed(); return;
+  }
+  if (!ed()) return;
+  if (sel && sel.kind === 'rung') { const ri = Math.max(sel.a, sel.b); sel = { kind: 'slot', seq: `r${ri}`, idx: project.rungs[ri].elements.length }; }
+  // New instructions go to the right of the selected one; with nothing selected they go on the end of the last rung.
+  if (sel && sel.kind === 'el') { const sp = splitElPath(sel.path); sel = { kind: 'slot', seq: sp.seqPath, idx: sp.idx + 1 }; }
+  else if (!sel || sel.kind !== 'slot') { const ri = project.rungs.length - 1; sel = { kind: 'slot', seq: `r${ri}`, idx: project.rungs[ri].elements.length }; }
+  snap();
+  const seq = getSeq(project, sel.seq);
+  if (isOutputLike(type) && /^r\d+$/.test(sel.seq)) sel = { ...sel, idx: seq.length }; // coils and other outputs snap to the right edge
+  const path = `${sel.seq}.${sel.idx}`;
+  if (type === 'BR') {
+    seq.splice(sel.idx, 0, { t: 'BR', legs: [[], []] });
+    sel = { kind: 'slot', seq: `${path}.0`, idx: 0 };
+  } else {
+    const el = tpl ? JSON.parse(JSON.stringify(tpl)) : { t: type };
+    if (!tpl) for (const f of INSTR[type] || ['tag']) el[f] = '';
+    seq.splice(sel.idx, 0, el);
+    sel = { kind: 'el', path, editField: isBox(type) ? 'params' : 'tag' };
+  }
+  changed();
+}
+
+function commitTag(path, value) {
+  value = value.trim();
+  const el = getEl(project, path);
+  if (!el || el.tag === value) return;
+  snap();
+  el.tag = value;
+  if (value && !tagByName(project, value) && validName(value) && project.tags.length < DT_SIZE) {
+    const want = TIMERS.includes(el.t) || el.t === 'RES' ? 'TIMER' : COUNTERS.includes(el.t) ? 'COUNTER' : null;
+    const [kind, why] = want ? ['memory', `${el.t} needs a ${want.toLowerCase()}`] : el.t === 'ONS' ? ['memory', 'a one shot remembers its last state in a memory tag'] : guessKind(value, el.t);
+    project.tags.push({ ...newTag(project, kind, want || 'BOOL'), name: value });
+    changed();
+    openNewTagDialog(value, `Guessed ${want || kind} because ${why}`, path);
+    return;
+  }
+  changed();
+}
+
+function deleteSelected() {
+  if (sel && sel.kind === 'rung') return deleteRungs();
+  if (!sel || sel.kind !== 'el') return;
+  const { seqPath, idx } = splitElPath(sel.path);
+  snap();
+  getSeq(project, seqPath).splice(idx, 1);
+  sel = { kind: 'slot', seq: seqPath, idx };
+  changed();
+}
+
+function moveSlot(d) {
+  if (!sel || sel.kind !== 'slot') return;
+  const n = getSeq(project, sel.seq).length;
+  sel = { ...sel, idx: Math.max(0, Math.min(n, sel.idx + d)) };
+  renderAll();
+}
+
+function onRungsClick(e) {
+  if (suppressClick) return;
+  const t = e.target.closest('[data-act]');
+  if (!t) return;
+  const act = t.dataset.act;
+  const ri = +t.dataset.ri;
+  if (act === 'rungsel' && ed()) { const a = +t.dataset.ri; sel = e.shiftKey && sel && sel.kind === 'rung' ? { kind: 'rung', a: sel.a, b: a } : { kind: 'rung', a, b: a }; renderAll(); }
+  else if (act === 'brcorner' && ed()) { sel = { kind: 'el', path: t.dataset.path }; renderAll(); }
+  else if (act === 'slot' && ed()) { sel = { kind: 'slot', seq: t.dataset.seq, idx: +t.dataset.idx }; renderAll(); }
+  else if (act === 'el') {
+    if (ed()) {
+      // the rung is redrawn on the first click, so the browser's own dblclick never fires: time two clicks instead
+      const now = Date.now(), again = lastClick.path === t.dataset.path && now - lastClick.at < 450;
+      lastClick = { path: t.dataset.path, at: again ? 0 : now };
+      const cel = getEl(project, t.dataset.path), top = e.clientY - t.getBoundingClientRect().top < (getEl(project, t.dataset.path)?.t === 'LIB' ? 19 : 24);
+      const wasSel = sel && sel.kind === 'el' && sel.path === t.dataset.path;
+      // double-click: the instruction name (box title) turns into an input; a box body opens its parameters; a contact's top is its tag
+      // a single click on the instruction name of an already selected box also edits it
+      let ef = null;
+      if (cel && cel.t !== 'BR') {
+        const rel = e.clientY - t.getBoundingClientRect().top, tc = ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(cel.t);
+        const lr = cel.t === 'LIB' ? resolveLib(project, cel) : null;
+        const nrows = lr && !lr.error ? 1 + lr.fn.args.length + (lr.fn.ret ? 1 : 0) : 0;
+        const row = nrows ? Math.floor((rel - 19) / 13) : -1; // library box: row 0 is the device, then each argument, then the result tag
+        if (nrows && (again || wasSel) && row >= 0 && row < nrows) ef = row === 0 ? 'ldev' : row <= lr.fn.args.length ? `larg:${row - 1}` : 'lret';
+        else if (isBox(cel.t)) {
+          const bf = boxFields(cel.t), brow = Math.floor((rel - 19) / 13);
+          ef = (again || wasSel) && rel >= 19 && brow >= 0 && brow < bf.length ? bf[brow] : top && (again || wasSel) ? 't' : again ? 'params' : null;
+        }
+        else ef = again ? (top ? 'tag' : 't') : null;
+      }
+      sel = { kind: 'el', path: t.dataset.path, editField: ef };
+      renderAll();
+    }
+    else if (mode === 'sim') {
+      const el = getEl(project, t.dataset.path);
+      if (el && CONTACTS.includes(el.t)) {
+        const tg = tagByName(project, el.tag);
+        if (tg && tg.kind === 'input') { dt[tagSlot(project, tg.name)] ^= 1; refreshRungs(); }
+      }
+    }
+  } else if (ed()) {
+    if (act === 'rungadd') { snap(); project.rungs.splice(ri + 1, 0, { comment: '', elements: [] }); sel = { kind: 'slot', seq: `r${ri + 1}`, idx: 0 }; changed(); }
+    else if (act === 'rungdel') { snap(); project.rungs.splice(ri, 1); if (!project.rungs.length) project.rungs.push({ comment: '', elements: [] }); sel = null; changed(); }
+  }
+}
+
+
+// ---------- drag and drop, branch menu ----------
+let suppressClick = false;
+let lastClick = { path: '', at: 0 };
+let drag = null;
+
+function moveElement(fromPath, toSeqPath, toIdx) {
+  if (toSeqPath === fromPath || toSeqPath.startsWith(fromPath + '.')) return false; // cannot drop into itself
+  const { seqPath, idx } = splitElPath(fromPath);
+  const moving = getEl(project, fromPath);
+  if (moving && isOutputLike(moving.t) && /^r\d+$/.test(toSeqPath)) toIdx = getSeq(project, toSeqPath).length; // coils snap to the right edge
+  if (toSeqPath === seqPath && (toIdx === idx || toIdx === idx + 1)) return false;     // same place
+  const target = getSeq(project, toSeqPath); // array reference, stays valid after the removal below
+  snap();
+  const [el] = getSeq(project, seqPath).splice(idx, 1);
+  target.splice(target === getSeq(project, seqPath) && toIdx > idx ? toIdx - 1 : toIdx, 0, el);
+  sel = null;
+  changed();
+  return true;
+}
+
+function startGhost(d) {
+  const el = d.path ? getEl(project, d.path) : null;
+  const g = document.createElement('div');
+  g.id = 'dragghost';
+  g.className = 'dragghost';
+  g.textContent = d.type ? (d.type === 'BR' ? 'Branch' : d.type === 'RUNG' ? 'Rung' : d.name || d.type) : el.t === 'BR' ? 'Branch' : `${el.t} ${el.tag || ''}`;
+  document.body.appendChild(g);
+  document.body.classList.add('dragging');
+}
+function clearDropMarks() { document.querySelectorAll('.slothit.drop').forEach((n) => n.classList.remove('drop')); }
+// The drop spot is the one under the pointer, or else the nearest one along the same row, so you
+// do not have to hit a small spot exactly (works the same on a rung and inside a branch).
+function slotNear(e, accept) {
+  const hit = document.elementFromPoint(e.clientX, e.clientY);
+  const direct = hit?.closest?.('.slothit');
+  if (direct && accept(direct)) return direct;
+  const svg = hit?.closest?.('.rungsvg');
+  if (!svg) return null;
+  let best = null, bestD = 70;
+  for (const n of svg.querySelectorAll('.slothit')) {
+    const r = n.getBoundingClientRect();
+    if (e.clientY < r.top - 8 || e.clientY > r.bottom + 8 || !accept(n)) continue;
+    const d = e.clientX < r.left ? r.left - e.clientX : e.clientX > r.right ? e.clientX - r.right : 0;
+    if (d < bestD) { bestD = d; best = n; }
+  }
+  return best;
+}
+function slotUnder(e) {
+  if (!drag) return null;
+  return slotNear(e, (n) => !(drag.path && (n.dataset.seq === drag.path || n.dataset.seq.startsWith(drag.path + '.'))));
+}
+function cancelDrag() { document.body.classList.remove('dragging', 'stretching'); drag = null; document.getElementById('dragghost')?.remove(); document.getElementById('dropoutline')?.remove(); document.getElementById('rungline')?.remove(); document.getElementById('stretchline')?.remove(); document.getElementById('brpreview')?.remove(); clearDropMarks(); }
+
+function onPointerDown(e) {
+  if (!ed() || e.button !== 0) return;
+  // The rung number strip selects on click and reorders on drag.
+  const rg = e.target.closest('[data-act="rungsel"]');
+  if (rg) {
+    const ri = +rg.dataset.ri;
+    if (!e.shiftKey) {                       // shift is still "extend the selection", not a drag
+      const cur = rungRange();
+      if (!cur || ri < cur[0] || ri > cur[1]) { sel = { kind: 'rung', a: ri, b: ri }; renderAll(); }
+      drag = { type: 'RUNGMOVE', ri, x: e.clientX, y: e.clientY, active: false };
+    }
+    return;
+  }
+  const c = e.target.closest('.brcorner');
+  if (c) { drag = { stretch: true, path: c.dataset.path, side: c.dataset.side, x: e.clientX, y: e.clientY, active: false }; return; }
+  const sh = e.target.closest('.slothit');
+  if (sh) {
+    const r = sh.getBoundingClientRect();
+    drag = { branch: true, seq: sh.dataset.seq, idx: +sh.dataset.idx, x: e.clientX, y: e.clientY, sx: r.left + r.width / 2, sy: r.top + r.height / 2, active: false };
+    return;
+  }
+  const gr = e.target.closest('.brgrab');
+  if (gr) { drag = { grab: true, side: gr.dataset.side, path: gr.dataset.path, x: e.clientX, y: e.clientY, active: false }; return; }
+  const t = e.target.closest('[data-act="el"]');
+  if (t) drag = { path: t.dataset.path, x: e.clientX, y: e.clientY, active: false };
+}
+// Dragging an instruction from the insert bar onto a dot on a rung
+function onPalettePointerDown(e) {
+  if (!ed() || e.button !== 0) return;
+  const b = e.target.closest('[data-ins]');
+  if (b) drag = { type: b.dataset.ins, x: e.clientX, y: e.clientY, active: false };
+}
+// Dragging along a rung from a dot draws a new branch around everything between the two dots.
+function branchTarget(e) {
+  return slotNear(e, (n) => n.dataset.seq === drag.seq && +n.dataset.idx !== drag.idx);
+}
+function branchPreview(e) {
+  if (!drag.active) {
+    if (Math.abs(e.clientX - drag.x) < 6) return;
+    drag.active = true;
+    document.body.classList.add('dragging');
+    const o = document.createElement('div');
+    o.id = 'brpreview'; o.className = 'brpreview';
+    document.body.appendChild(o);
+  }
+  const o = document.getElementById('brpreview');
+  if (!o) return;
+  const t = branchTarget(e);
+  let tx = e.clientX;
+  if (t) { const r = t.getBoundingClientRect(); tx = r.left + r.width / 2; }
+  o.classList.toggle('ok', !!t);
+  o.style.left = `${Math.min(drag.sx, tx)}px`; o.style.width = `${Math.abs(tx - drag.sx)}px`;
+  o.style.top = `${drag.sy}px`;
+  clearDropMarks();
+  t?.classList.add('drop');
+}
+
+// Where a dragged Rung lands: above or below the rung under the pointer (below the last one past the end)
+function rungDrop(e) {
+  const list = [...document.querySelectorAll('#rungs .rung')];
+  if (!list.length) return null;
+  const host = document.getElementById('rungs').getBoundingClientRect();
+  if (e.clientX < host.left - 40 || e.clientX > host.right + 40) return null;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i].getBoundingClientRect();
+    if (e.clientY < r.top) return { at: i, y: r.top };
+    if (e.clientY <= r.bottom) return e.clientY < r.top + r.height / 2 ? { at: i, y: r.top } : { at: i + 1, y: r.bottom };
+  }
+  const last = list[list.length - 1].getBoundingClientRect();
+  return e.clientY < last.bottom + 60 ? { at: list.length, y: last.bottom } : null;
+}
+function onPointerMove(e) {
+  if (!drag) return;
+  if (drag.fromMenu && drag.active) {
+    const mn = document.getElementById('ctxmenu');
+    if (mn) { const r = mn.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeMenu(); }
+  }
+  if (drag.type === 'RUNG' || drag.type === 'RUNGMOVE') {
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+      drag.active = true;
+      if (drag.type === 'RUNGMOVE') { const r = rungRange(); drag.name = r && r[1] > r[0] ? `${r[1] - r[0] + 1} rungs` : `Rung ${String(drag.ri).padStart(4, '0')}`; }
+      startGhost(drag);
+      const l = document.createElement('div'); l.id = 'rungline'; l.className = 'rungline'; l.style.display = 'none'; document.body.appendChild(l);
+    }
+    const g = document.getElementById('dragghost');
+    if (g) { g.style.left = `${e.clientX + 12}px`; g.style.top = `${e.clientY + 12}px`; }
+    const t = rungDrop(e), l = document.getElementById('rungline');
+    if (l) {
+      if (t) { const h = document.getElementById('rungs').getBoundingClientRect(); l.style.display = 'block'; l.style.left = `${h.left}px`; l.style.width = `${h.width}px`; l.style.top = `${t.y - 1}px`; } else l.style.display = 'none';
+    }
+    return;
+  }
+  if (drag.branch) { branchPreview(e); return; }
+  if (drag.grab && !drag.active) { // side bar: sideways = stretch, up/down = move
+    const dx = Math.abs(e.clientX - drag.x), dy = Math.abs(e.clientY - drag.y);
+    if (Math.max(dx, dy) < 6) return;
+    if (dx >= dy) drag.stretch = true; else drag.grab = false;
+  }
+  if (drag.stretch) {
+    if (!drag.active) {
+      if (Math.abs(e.clientX - drag.x) < 5) return;
+      drag.active = true;
+      document.body.classList.add('dragging', 'stretching');
+      stretchStart(drag);
+    }
+    stretchPreview(e);
+    return;
+  }
+  if (!drag.active) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+    drag.active = true;
+    startGhost(drag);
+    const src = drag.path ? document.querySelector(drag.path && getEl(project, drag.path)?.t === 'BR' ? `.brbox[data-bpath="${drag.path}"]` : `.elhit[data-path="${drag.path}"]`) : null;
+    const r = src ? src.getBoundingClientRect() : null;
+    drag.w = r ? r.width : 100; drag.h = r ? r.height : 62;
+    drag.isBr = (drag.path ? getEl(project, drag.path)?.t : drag.type) === 'BR';
+    const o = document.createElement('div');
+    o.id = 'dropoutline';
+    o.className = 'dropoutline';
+    o.style.display = 'none';
+    document.body.appendChild(o);
+  }
+  const g = document.getElementById('dragghost');
+  if (g) { g.style.left = `${e.clientX + 12}px`; g.style.top = `${e.clientY + 12}px`; }
+  clearDropMarks();
+  const sl = slotUnder(e);
+  sl?.classList.add('drop');
+  const o = document.getElementById('dropoutline');
+  if (o) {
+    if (sl) {
+      const r = sl.getBoundingClientRect();
+      o.style.display = 'block';
+      if (drag.isBr) { // same dashed bracket as drawing a new branch, at the branch's width and depth
+        o.className = 'brpreview ok';
+        o.style.width = `${drag.w}px`; o.style.height = `${Math.max(drag.h - 35, 40)}px`;
+        o.style.left = `${r.left + r.width / 2 - drag.w / 2}px`; o.style.top = `${r.top + r.height / 2}px`;
+      } else {
+        o.style.width = `${drag.w}px`; o.style.height = `${drag.h}px`;
+        o.style.left = `${r.left + r.width / 2 - drag.w / 2}px`; o.style.top = `${r.top + r.height / 2 - drag.h / 2}px`;
+      }
+    } else o.style.display = 'none';
+  }
+}
+function onPointerUp(e) {
+  if (!drag) return;
+  const d = drag;
+  const rt = (d.type === 'RUNG' || d.type === 'RUNGMOVE') && d.active ? rungDrop(e) : null;
+  const bt = d.branch && d.active ? branchTarget(e) : null;
+  const slot = d.active && !d.stretch && !d.branch && d.type !== 'RUNG' ? slotUnder(e) : null;
+  cancelDrag();
+  if (!d.active) return;
+  suppressClick = true;
+  setTimeout(() => { suppressClick = false; }, 0);
+  if (d.type === 'RUNGMOVE') { if (rt) moveRungsTo(rt.at); return; }
+  if (d.type === 'RUNG') {
+    if (!rt) return;
+    snap(); project.rungs.splice(rt.at, 0, { comment: '', elements: [] });
+    sel = { kind: 'slot', seq: `r${rt.at}`, idx: 0 }; changed();
+    return;
+  }
+  if (d.branch) {
+    if (!bt) return;
+    const lo = Math.min(d.idx, +bt.dataset.idx), hi = Math.max(d.idx, +bt.dataset.idx);
+    const seq = getSeq(project, d.seq);
+    snap();
+    const inner = seq.splice(lo, hi - lo, { t: 'BR', legs: [[], []] });
+    seq[lo].legs[0] = inner;
+    sel = { kind: 'el', path: `${d.seq}.${lo}` };
+    changed();
+    return;
+  }
+  if (d.stretch) {
+    if (d.m && d.base) { snap(); noSnap = true; try { applyStretch(d); } finally { noSnap = false; } changed(); }
+    return;
+  }
+  if (!slot) return;
+  if (d.type) { sel = { kind: 'slot', seq: slot.dataset.seq, idx: +slot.dataset.idx }; insertInstr(d.type, d.mk ? d.mk() : undefined); }
+  else moveElement(d.path, slot.dataset.seq, +slot.dataset.idx);
+}
+
+let menuPath = null;
+// Menus, with submenus. An item carrying `sub` (a list of items) opens a child menu beside it, on hover
+// or on click. Open menus are stacked in menuEls, outermost first, so closing one closes everything deeper.
+const menuEls = [];
+function closeMenu(depth = 0) {
+  while (menuEls.length > depth) menuEls.pop().remove();
+  if (depth === 0) { document.getElementById('ctxmenu')?.remove(); menuPath = null; }
+}
+function openMenu(items, x, y) { closeMenu(); buildMenu(items, { x, y }, 0); }
+function buildMenu(items, at, depth) {
+  closeMenu(depth);
+  const m = document.createElement('div');
+  if (!depth) m.id = 'ctxmenu';
+  m.className = 'ctxmenu';
+  m.innerHTML = items.map((it, i) => (it.sep ? '<hr>'
+    : `<button data-i="${i}" ${it.disabled ? 'disabled' : ''} class="${it.danger ? 'danger' : ''} ${it.check === true ? 'chk' : it.check === false ? 'nochk' : ''} ${it.sub ? 'hassub' : ''}">${it.label}</button>`)).join('');
+  document.body.appendChild(m);              // in the page first, so it can be measured
+  const w = m.offsetWidth, h = m.offsetHeight;
+  let L, T;
+  if (at.parent) {                           // a child menu sits beside its item, flipped if it would run off
+    L = at.parent.right - 4;
+    if (L + w > window.innerWidth - 6) L = at.parent.left - w + 4;
+    T = at.parent.top - 4;
+  } else {
+    L = Math.min(at.x, window.innerWidth - w - 6);
+    T = at.y;
+  }
+  m.style.left = `${Math.max(6, L)}px`;
+  m.style.top = `${Math.max(4, Math.min(T, window.innerHeight - h - 8))}px`;
+  menuEls.push(m);
+  const openSub = (btn, it) => {
+    if (it.disabled) return;
+    if (menuEls.length > depth + 1 && menuEls[depth + 1].dataset.of === btn.dataset.i) return;  // already showing
+    const child = buildMenu(it.sub, { parent: btn.getBoundingClientRect() }, depth + 1);
+    child.dataset.of = btn.dataset.i;
+  };
+  m.addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b || suppressClick) return;
+    const it = items[+b.dataset.i];
+    if (it.sub) return openSub(b, it);
+    closeMenu();
+    it.fn();
+  });
+  // moving onto an item opens its submenu, and moving onto any other item closes the one that was open
+  m.addEventListener('pointerover', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    const it = items[+b.dataset.i];
+    if (it.sub) openSub(b, it); else closeMenu(depth + 1);
+  });
+  // an instruction in a menu can be dragged out of it onto any rung; the menu closes once the pointer is off it
+  m.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || !ed()) return;
+    const b = ev.target.closest('button');
+    const dr = b ? items[+b.dataset.i].dr : null;
+    if (dr) drag = { type: dr.type, mk: dr.mk, name: dr.name, x: ev.clientX, y: ev.clientY, active: false, fromMenu: true };
+  });
+  return m;
+}
+
+function openBranchMenu(path, x, y) {
+  closeMenu();
+  const el = getEl(project, path);
+  if (!el || el.t !== 'BR') return;
+  menuPath = path;
+  sel = { kind: 'el', path };
+  renderAll();
+  const canRemove = el.legs.length > 1 && !el.legs[el.legs.length - 1].length;
+  const canRemoveTop = el.legs.length > 1 && !el.legs[0].length;
+  const m = document.createElement('div');
+  m.id = 'ctxmenu';
+  m.className = 'ctxmenu';
+  m.innerHTML = `<button data-m="extend">Extend branch down</button><button data-m="extendup">Extend branch up</button><button data-m="remove" ${canRemove ? '' : 'disabled'}>Remove empty bottom leg</button><button data-m="removetop" ${canRemoveTop ? '' : 'disabled'}>Remove empty top leg</button><button data-m="delete" class="danger">Delete branch</button>`;
+  m.style.left = `${Math.min(x, window.innerWidth - 220)}px`;
+  m.style.top = `${Math.min(y, window.innerHeight - 190)}px`;
+  m.addEventListener('click', (ev) => {
+    const a = ev.target.closest('button')?.dataset.m;
+    if (!a || !menuPath) return;
+    const b = getEl(project, menuPath);
+    if (a === 'extend') { snap(); b.legs.push([]); sel = { kind: 'slot', seq: `${menuPath}.${b.legs.length - 1}`, idx: 0 }; changed(); }
+    else if (a === 'extendup') { snap(); b.legs.unshift([]); sel = { kind: 'slot', seq: `${menuPath}.0`, idx: 0 }; changed(); }
+    else if (a === 'remove') { snap(); b.legs.pop(); changed(); }
+    else if (a === 'removetop') { snap(); b.legs.shift(); changed(); }
+    else if (a === 'delete') { sel = { kind: 'el', path: menuPath }; deleteSelected(); }
+    closeMenu();
+  });
+  document.body.appendChild(m);
+}
+
+
+function onContextMenu(e) {
+  // Simulate has no editing menu, but forcing belongs there as much as anywhere, so an instruction
+  // still offers its force entries.
+  if (mode === 'sim') {
+    const h = e.target.closest('.elhit');
+    if (!h) return;
+    const el = getEl(project, h.dataset.path);
+    if (!el || el.t === 'BR') return;
+    e.preventDefault();
+    const items = forceMenuItems(el, e.clientX, e.clientY);
+    openMenu(items[0] && items[0].sep ? items.slice(1) : items, e.clientX, e.clientY);
+    return;
+  }
+  if (!ed()) return;
+  const g = e.target.closest('.rungsel');
+  if (g) {
+    e.preventDefault();
+    const ri = +g.dataset.ri, r = rungRange();
+    if (!r || ri < r[0] || ri > r[1]) { sel = { kind: 'rung', a: ri, b: ri }; renderAll(); }
+    const rr = rungRange();
+    openMenu([
+      { label: 'Copy', fn: () => copyRungs(false) },
+      { label: 'Cut', fn: () => copyRungs(true) },
+      { label: 'Paste below', fn: pasteRungs, disabled: !rungClip.length },
+      { label: 'Insert empty rung below', fn: () => { snap(); project.rungs.splice(rr[1] + 1, 0, { comment: '', elements: [] }); sel = { kind: 'slot', seq: `r${rr[1] + 1}`, idx: 0 }; changed(); } },
+      { label: 'Move up', fn: () => moveRungs(-1), disabled: rr[0] === 0 },
+      { label: 'Move down', fn: () => moveRungs(1), disabled: rr[1] >= project.rungs.length - 1 },
+      { label: rr[1] > rr[0] ? 'Delete rungs' : 'Delete rung', fn: deleteRungs, danger: true },
+    ], e.clientX, e.clientY);
+    return;
+  }
+  const h = e.target.closest('.elhit');
+  if (h && getEl(project, h.dataset.path)?.t !== 'BR') {
+    e.preventDefault();
+    const path = h.dataset.path, { seqPath, idx } = splitElPath(path), n = getSeq(project, seqPath).length;
+    sel = { kind: 'el', path };
+    renderAll();
+    const box = isBox(getEl(project, path).t);
+    openMenu([
+      box ? { label: 'Edit parameters', fn: () => requestAnimationFrame(() => openParamDialog(path)) } : { label: 'Edit tag', fn: () => requestAnimationFrame(() => editInline(path, 'tag')) },
+      ...(box ? [] : [{ label: 'Change type', fn: () => requestAnimationFrame(() => editInline(path, 't')) }]),
+      { label: 'Move left', fn: () => nudge(path, -1), disabled: idx === 0 },
+      { label: 'Move right', fn: () => nudge(path, 1), disabled: idx >= n - 1 },
+      { label: 'Delete instruction', fn: deleteSelected, danger: true },
+      ...xrefMenuItems(getEl(project, path)),
+      ...forceMenuItems(getEl(project, path), e.clientX, e.clientY),
+    ], e.clientX, e.clientY);
+    return;
+  }
+  const t = e.target.closest('[data-act="brcorner"], .brgrab, .brh');
+  if (!t) return;
+  e.preventDefault();
+  openBranchMenu(t.dataset.path, e.clientX, e.clientY);
+}
+
+const goTab = (t) => { tab = t; sel = null; renderAll(); };
+const TAB_NAMES = { program: 'Program', tags: 'Controller Tags', forces: 'Forces', xref: 'Cross reference', trend: 'Trends', libs: 'Libraries', libview: 'Library page' };
+
+// ---------- forces ----------
+// A force holds a tag (or a member) at a value whatever the program does. See editor/js/force.js for the model.
+// Unlike a program edit, a force takes effect at once: in Simulate on the next scan, and on a connected board as
+// soon as the list reaches it. That is the point of forcing, so there is no Download step. Every change is logged.
+let deviceForces = null;      // force text last accepted by the board
+let forceFwWarned = false;    // only say "this firmware has no forces" once per session
+
+// The references of an instruction that are worth forcing from its own right-click menu.
+// Timers and counters offer DN and ACC; the full member list is on the Forces page.
+function forceRefsOf(el) {
+  if (!el || el.t === 'BR') return [];
+  const refs = [];
+  const add = (r) => { const v = typeof r === 'string' ? r.trim() : ''; if (v && !refs.includes(v) && canForce(project, v)) refs.push(v); };
+  if (['TON', 'TOF', 'RTO', 'CTU', 'CTD', 'RES'].includes(el.t)) { add(`${el.tag}.DN`); add(`${el.tag}.ACC`); }
+  else add(el.tag);
+  add(el.a); add(el.b); add(el.dest); add(el.ret);
+  (el.args || []).forEach(add);
+  return refs.slice(0, 4);
+}
+
+// One force changed. Saves it, redraws, and sends the list to the board when one is connected.
+// inPlace: the change came from the Value column of Controller Tags, so the table is updated where it stands
+// (rebuilding it would drop the keyboard focus). It also says so out loud when the board could not be reached,
+// because the person typed the value to make something happen.
+function forceChanged(msg, { inPlace = false } = {}) {
+  if (inPlace) { persist(); syncTop(); }
+  else changed();
+  if (msg) cons('info', msg);
+  if (mode === 'sim') applyForces(dt, forceSlots(project));
+  if (mode === 'live') sendForces(!inPlace).then((sent) => { if (sent && inPlace) pollLive(); });
+  updatePill();
+  if (inPlace) { refreshRungs(); refreshValues(); }
+}
+function doForce(ref, value, opts) {
+  snap();
+  const why = setForce(project, ref, value);
+  if (why) { undoStack.pop(); toast(why); return false; }
+  const f = forceList(project).forces.find((x) => x.ref === ref);
+  forceChanged(`Forced ${ref} to ${f ? forceText1(f) : value}${forcesOn(project) ? '' : ' (forces are switched off)'}`, opts);
+  if (opts && opts.inPlace && !forcesOn(project)) toast(`${ref} is forced, but forces are switched off. Switch them on in Forces to apply it.`);
+  return true;
+}
+function doUnforce(ref, opts) {
+  if (!forceOf(project, ref)) return;
+  snap();
+  clearForce(project, ref);
+  forceChanged(`Removed the force on ${ref}`, opts);
+}
+// Every force on a tag and its members (a timer or counter can have several).
+function doUnforceTag(name, opts) {
+  if (!forcesOnTag(project, name).length) return;
+  snap();
+  const gone = clearTagForces(project, name);
+  forceChanged(`Removed the force${gone.length === 1 ? '' : 's'} on ${gone.join(', ')}`, opts);
+}
+function setForcesOn(on) {
+  if (forcesOn(project) === !!on) return;
+  snap();
+  project.forcesOn = !!on;
+  forceChanged(on ? `Forces switched on (${forceArr(project).length} installed)` : 'Forces switched off (they stay in the list)');
+}
+
+// Asks what to force a reference to. A bit gets On/Off/Remove at the pointer, a number gets a small value box.
+function forcePrompt(ref, x, y) {
+  const why = checkForce(project, ref);
+  if (why) return toast(why.charAt(0).toUpperCase() + why.slice(1));
+  const r = parseRef(project, ref);
+  const cur = forceOf(project, ref);
+  if (r.bool) {
+    openMenu([
+      { label: `Force ${ref} on`, check: !!cur && !!cur.value, fn: () => doForce(ref, 1) },
+      { label: `Force ${ref} off`, check: !!cur && !cur.value, fn: () => doForce(ref, 0) },
+      { sep: true },
+      { label: 'Remove force', fn: () => doUnforce(ref), disabled: !cur, danger: true },
+    ], x, y);
+    return;
+  }
+  const now = cur ? cur.value : (r.float ? fdt[r.slot] : dt[r.slot]) || 0;
+  miniPrompt(x, y, `Force ${ref} to`, String(now), (v) => {
+    if (v === '') return doUnforce(ref);
+    if (!Number.isFinite(+v)) return toast('Type a number, or leave it empty to remove the force');
+    doForce(ref, normForce(project, ref, +v));
+  });
+}
+// Every member of a timer or counter, so a structure tag can be forced from one button.
+function forceMemberMenu(tagName, x, y) {
+  const t = tagByName(project, tagName);
+  const members = Object.keys(MEMBERS[t ? t.type : ''] || {});
+  if (!members.length) return forcePrompt(tagName, x, y);
+  const shown = forceList(project).forces;
+  openMenu(members.map((m) => {
+    const ref = `${tagName}.${m}`;
+    const f = shown.find((z) => z.ref === ref);
+    return { label: `${ref}${f ? `  (forced ${forceText1(f)})` : ''}...`, fn: () => requestAnimationFrame(() => forcePrompt(ref, x, y)) };
+  }), x, y);
+}
+
+// Menu entries added to an instruction's right-click menu.
+function forceMenuItems(el, x, y) {
+  const refs = forceRefsOf(el);
+  if (!refs.length) return [{ sep: true }, { label: 'Forces...', fn: () => goTab('forces') }];
+  const items = [{ sep: true }];
+  if (refs.length === 1) {
+    const ref = refs[0], r = parseRef(project, ref), cur = forceOf(project, ref);
+    if (r.bool) {
+      items.push({ label: `Force ${ref} on`, check: !!cur && !!cur.value, fn: () => doForce(ref, 1) });
+      items.push({ label: `Force ${ref} off`, check: !!cur && !cur.value, fn: () => doForce(ref, 0) });
+    } else items.push({ label: `Force ${ref}...`, fn: () => requestAnimationFrame(() => forcePrompt(ref, x, y)) });
+    if (cur) items.push({ label: `Remove force on ${ref}`, fn: () => doUnforce(ref), danger: true });
+  } else {
+    refs.forEach((ref) => items.push({ label: `Force ${ref}${forceOf(project, ref) ? ' (forced)' : ''}...`, fn: () => requestAnimationFrame(() => forcePrompt(ref, x, y)) }));
+  }
+  items.push({ label: 'All forces...', fn: () => goTab('forces') });
+  return items;
+}
+
+// ---------- cross reference ----------
+// Where a tag is used: program, rung, instruction, and whether that instruction reads it or writes it.
+// A member counts as a use of its tag, so looking up Motor finds Motor.DN too.
+const XREF_READ = {
+  XIC: ['tag'], XIO: ['tag'],
+  EQU: ['a', 'b'], NEQ: ['a', 'b'], GRT: ['a', 'b'], LES: ['a', 'b'], GEQ: ['a', 'b'], LEQ: ['a', 'b'],
+  ADD: ['a', 'b'], SUB: ['a', 'b'], MUL: ['a', 'b'], DIV: ['a', 'b'], MOV: ['a'],
+};
+const XREF_WRITE = {
+  OTE: ['tag'], OTL: ['tag'], OTU: ['tag'],
+  TON: ['tag'], TOF: ['tag'], RTO: ['tag'], CTU: ['tag'], CTD: ['tag'], RES: ['tag'], ONS: ['tag'],
+  ADD: ['dest'], SUB: ['dest'], MUL: ['dest'], DIV: ['dest'], MOV: ['dest'], CLR: ['dest'],
+};
+const FIELD_NAME = { tag: 'Tag', a: 'Source A', b: 'Source B', dest: 'Destination' };
+
+function xrefUses(ref) {
+  const want = String(ref || '').trim();
+  if (!want) return [];
+  const hit = (v) => typeof v === 'string' && (v === want || v.startsWith(`${want}.`));
+  const out = [];
+  (project.programs || []).forEach((pg, pi) => (pg.rungs || []).forEach((r, ri) => {
+    const walk = (els) => (els || []).forEach((el) => {
+      if (el.t === 'BR') return el.legs.forEach(walk);
+      const put = (field, used, mode) => out.push({ pi, prog: pg.name, ri, comment: r.comment || '', instr: el.t, field, ref: used, mode });
+      (XREF_READ[el.t] || []).forEach((f) => { if (hit(el[f])) put(FIELD_NAME[f] || f, el[f], 'read'); });
+      (XREF_WRITE[el.t] || []).forEach((f) => { if (hit(el[f])) put(FIELD_NAME[f] || f, el[f], 'write'); });
+      if (el.t === 'LIB') {
+        (el.args || []).forEach((a, i) => { if (hit(a)) out.push({ pi, prog: pg.name, ri, comment: r.comment || '', instr: el.fn || 'LIB', field: `Argument ${i + 1}`, ref: a, mode: 'read' }); });
+        if (hit(el.ret)) out.push({ pi, prog: pg.name, ri, comment: r.comment || '', instr: el.fn || 'LIB', field: 'Result', ref: el.ret, mode: 'write' });
+      }
+    });
+    walk(r.elements);
+  }));
+  return out;
+}
+// How many rungs write a tag, so the page can point out the two cases that bite: nothing writes it, or several do.
+const xrefCount = (ref) => { const u = xrefUses(ref); return { total: u.length, writes: u.filter((x) => x.mode === 'write').length }; };
+
+// The tag references an instruction carries, so its right-click menu can offer Where used for each.
+function xrefRefsOf(el) {
+  if (!el || el.t === 'BR') return [];
+  const out = [];
+  const add = (v) => { const t = typeof v === 'string' ? v.trim() : ''; if (!t || out.includes(t)) return; const r = parseRef(project, t); if (!r.error && r.kind === 'slot') out.push(t); };
+  add(el.tag); add(el.a); add(el.b); add(el.dest); add(el.ret);
+  (el.args || []).forEach(add);
+  return out.slice(0, 4);
+}
+function xrefMenuItems(el) {
+  const refs = xrefRefsOf(el);
+  if (!refs.length) return [];
+  // The tag name stays in the label: an instruction with more than one reference gets one entry each.
+  return [{ sep: true }, ...refs.map((r) => ({ label: `Cross reference ${r}...`, fn: () => goXref(String(r).split('.')[0]) }))];
+}
+
+let xrefRef = '', xrefQuery = '', xrefOpen = false, xrefHi = 0;
+function goXref(ref) { xrefRef = ref || xrefRef; xrefOpen = false; xrefQuery = ''; xrefHi = 0; tab = 'xref'; sel = null; renderAll(); }
+
+// The tags that match what is typed in the search bar, in tag order.
+function xrefMatches() {
+  const q = xrefQuery.trim().toLowerCase();
+  return project.tags.filter((t) => !q || `${t.name} ${t.desc || ''} ${t.type || 'BOOL'} ${t.kind || ''}`.toLowerCase().includes(q));
+}
+// Pick a tag from the drop-down: show its uses and put the list away.
+function xrefPick(name) {
+  xrefRef = name; xrefOpen = false; xrefQuery = ''; xrefHi = 0;
+  renderXref();
+}
+function renderXref() {
+  const list = xrefMatches();
+  if (xrefHi >= list.length) xrefHi = Math.max(0, list.length - 1);
+  const rows = list.map((t, i) => {
+    const c = xrefCount(t.name);
+    return `<div class="xrtag ${t.name === xrefRef ? 'sel' : ''} ${i === xrefHi ? 'hi' : ''}" data-xref="${esc(t.name)}">
+      <b>${esc(t.name)}</b><small>${esc(t.type || 'BOOL')}${t.kind && t.kind !== 'memory' ? `, ${esc(t.kind)}` : ''}</small>
+      <span class="xrn ${c.total ? '' : 'none'}">${c.total || 'unused'}</span></div>`;
+  }).join('');
+  const uses = xrefRef ? xrefUses(xrefRef) : [];
+  const cnt = xrefRef ? xrefCount(xrefRef) : null;
+  const note = !xrefRef ? ''
+    : !cnt.total ? `<p class="xrnote warn">${esc(xrefRef)} is not used in any rung.</p>`
+    : !cnt.writes ? `<p class="xrnote warn">Nothing writes ${esc(xrefRef)}. It is only read.</p>`
+    : cnt.writes > 1 ? `<p class="xrnote warn">${cnt.writes} instructions write ${esc(xrefRef)}. The last one to run each scan wins.</p>` : '';
+  // The whole row jumps to the rung. The rung used to be a button, which read as a box you could type in.
+  const useRows = uses.map((u, i) => `<tr class="xrgo" data-xgo="${i}" title="Go to this rung">
+      <td>${esc(u.prog)}</td>
+      <td class="c">Rung ${String(u.ri).padStart(4, '0')}</td>
+      <td><b>${esc(u.instr)}</b> <span class="muted small">${esc(u.field)}</span></td>
+      <td>${esc(u.ref)}</td>
+      <td class="c"><span class="xrw ${u.mode}">${u.mode === 'write' ? 'writes' : 'reads'}</span></td>
+      <td class="muted small">${esc(u.comment)}</td>
+    </tr>`).join('');
+  xrefHits = uses;
+  $('#tab-xref').innerHTML = `<div class="xrefpage">
+    <div class="xrsearch">
+      <input id="xrSearch" placeholder="Search a tag by name, description or type" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="${xrefOpen}" value="${esc(xrefQuery)}">
+      ${xrefOpen ? `<div class="xrdrop">${rows || '<p class="muted small xrnone">No tag matches that.</p>'}</div>` : ''}
+    </div>
+    <div class="xrmain card">
+      <h3>${xrefRef ? `Where ${esc(xrefRef)} is used` : 'Cross reference'}</h3>
+      ${xrefRef ? '' : '<p class="muted small">Type in the box above to find a tag, then pick it to see every rung that uses it. You can also right-click an instruction on a rung and choose Cross reference, or use the row menu in Controller Tags. Click a row in the table to go to that rung.</p>'}
+      ${note}
+      ${xrefRef && uses.length ? `<div class="tablewrap"><table class="xrtable"><thead><tr><th>Program</th><th class="c">Rung</th><th>Instruction</th><th>Reference</th><th class="c">Read or write</th><th>Rung comment</th></tr></thead><tbody>${useRows}</tbody></table></div>` : ''}
+    </div></div>`;
+}
+let xrefHits = [];
+function onXrefClick(e) {
+  // Clicking the box drops the list down, the same as giving it focus with the keyboard
+  if (e.target.id === 'xrSearch') { if (!xrefOpen) { xrefOpen = true; renderXref(); $('#xrSearch')?.focus(); } return; }
+  const t = e.target.closest('[data-xref]');
+  if (t) return xrefPick(t.dataset.xref);
+  const g = e.target.closest('[data-xgo]');
+  if (!g) return;
+  const u = xrefHits[+g.dataset.xgo];
+  if (!u) return;
+  project.active = u.pi;
+  tab = 'program';
+  sel = { kind: 'rung', a: u.ri, b: u.ri };
+  renderAll();
+  requestAnimationFrame(() => document.querySelector(`#rungs .rung[data-ri="${u.ri}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
+}
+
+// ---------- Forces page ----------
+// How many forces the board itself holds, and whether that is the same list this project has.
+const deviceForceCount = (text) => String(text || '').split('\n').filter((l) => l.startsWith('f ')).length;
+function deviceForceLine() {
+  if (deviceForceText === null) return `<span class="muted small">The board did not answer about forces${deviceForceErr ? ` (${esc(deviceForceErr)})` : ''}. Forces need firmware ${esc(FORCE_FW)} or newer.</span>`;
+  const n = deviceForceCount(deviceForceText);
+  const same = deviceForceText === forceText(project).trim();
+  const off = /^on 0/m.test(deviceForceText) ? ', switched off' : '';
+  return `<span class="${same ? 'muted small' : 'forcestate'}">Board: ${n} force${n === 1 ? '' : 's'}${off}${same ? ' (matches this project)' : ' (differs from this project)'}</span>`;
+}
+function renderForces() {
+  const { forces: fs, problems } = forceList(project);
+  const on = forcesOn(project);
+  const all = forceArr(project);
+  const bad = all.filter((f) => !!checkForce(project, f.ref));
+  const rows = fs.map((f) => `<tr>
+      <td><b>${esc(f.ref)}</b></td>
+      <td class="muted">${esc(f.member ? `${f.tag.type} member` : (f.tag.type || 'BOOL'))}${f.tag.kind && f.tag.kind !== 'memory' ? `, ${esc(f.tag.kind)}` : ''}</td>
+      <td><button class="mini fbtn set" data-act="forceedit" data-ref="${esc(f.ref)}">${esc(forceText1(f))}</button></td>
+      <td class="muted small">${esc(f.tag.desc || '')}</td>
+      <td class="c"><button class="mini danger" data-act="forcedel" data-ref="${esc(f.ref)}">Remove</button></td>
+    </tr>`).join('')
+    + bad.map((f) => `<tr class="bad"><td><b>${esc(f.ref)}</b></td><td colspan="3">${esc(checkForce(project, f.ref))}</td><td class="c"><button class="mini danger" data-act="forcedel" data-ref="${esc(f.ref)}">Remove</button></td></tr>`).join('');
+  $('#tab-forces').innerHTML = `<div class="forcepage">
+    <h3>Forces</h3>
+    <p class="muted small">A force holds a tag at a value whatever the program does. It is written into the data table twice every scan, once before the program runs so the logic sees it, and once after so a forced output reaches its pin. Forces take effect straight away, there is no download. They are saved with the project and on the board, so they survive a power cycle. The board needs firmware ${esc(FORCE_FW)} or newer.</p>
+    <div class="forcebar">
+      <label class="chk"><input type="checkbox" id="forceOn" ${on ? 'checked' : ''}> Forces enabled</label>
+      <span class="forcestate ${all.length && on ? '' : 'idle'}">${all.length ? (on ? `${all.length} force${all.length === 1 ? '' : 's'} active` : `${all.length} installed, switched off`) : 'no forces'}</span>
+      <span class="grow"></span>
+      <button class="mini" data-act="forceadd">+ Add force...</button>
+      <button class="mini danger" data-act="forceclear" ${all.length ? '' : 'disabled'}>Remove all forces</button>
+    </div>
+    ${mode === 'live' ? `<div class="forcebar">${deviceForceLine()}<span class="grow"></span><button class="mini" data-act="forceread">Read from board</button><button class="mini primary" data-act="forcesend">Send to board</button></div>` : ''}
+    ${all.length ? `<table class="forcetable"><thead><tr><th>Tag</th><th>Type</th><th>Forced to</th><th>Description</th><th class="c"></th></tr></thead><tbody>${rows}</tbody></table>`
+      : '<p class="muted">Nothing is forced. Right-click an instruction on a rung, or type a value in the Value column of Controller Tags while simulating or online.</p>'}
+    ${problems.length ? `<ul class="small">${problems.map((p) => `<li class="warn">${esc(p)}</li>`).join('')}</ul>` : ''}
+    <p class="muted small">Limit: ${MAX_FORCES} forces. A device tag cannot be forced, the board rewrites it every scan.</p>
+  </div>`;
+}
+function onForcesClick(e) {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const a = b.dataset.act;
+  if (a === 'forceedit') forcePrompt(b.dataset.ref, e.clientX, e.clientY);
+  else if (a === 'forcedel') doUnforce(b.dataset.ref);
+  else if (a === 'forceclear') { if (confirm(`Remove all ${forceArr(project).length} forces?`)) { snap(); clearAllForces(project); forceChanged('All forces removed'); } }
+  else if (a === 'forceread') readDeviceForces().then(() => toast('Read the board force list'));
+  else if (a === 'forcesend') sendForces(false).then((okk) => { if (okk) { toast('Forces sent to the board'); readDeviceForces(); } });
+  else if (a === 'forceadd') miniPrompt(e.clientX, e.clientY, 'Force which tag? (Name or Name.MEMBER)', '', (v) => { if (v) requestAnimationFrame(() => forcePrompt(v, e.clientX, e.clientY)); });
+}
+function onForcesChange(e) {
+  if (e.target.id === 'forceOn') setForcesOn(e.target.checked);
+}
+
+// What the board says it is forcing. The board keeps its own list through a power cycle, so entering Online
+// says whether it matches this project instead of quietly overwriting it.
+let deviceForceText = null, deviceForceErr = '';
+async function readDeviceForces() {
+  deviceForceText = null; deviceForceErr = '';
+  try {
+    deviceForceText = (await dev.getForces(project.deviceHost)).trim();
+    deviceForces = deviceForceText + '\n';
+    if (deviceForceText !== forceText(project).trim()) {
+      const n = deviceForceCount(deviceForceText);
+      cons('warn', `The board is forcing ${n} tag${n === 1 ? '' : 's'}, this project lists ${forceArr(project).length}. Open Forces to send this project's list to the board or to clear it.`);
+    }
+  } catch (err) { deviceForceErr = err.message; deviceForces = null; }
+  if (tab === 'forces') renderForces();
+  updatePill();
+}
+
+// Sends the force list to the board. quiet = do not complain when the board is simply not there.
+async function sendForces(quiet) {
+  const text = forceText(project);
+  try {
+    const r = await dev.setForces(project.deviceHost, text);
+    if (r && r.ok === false) throw new Error(r.err || 'rejected');
+    deviceForces = text;
+    return true;
+  } catch (err) {
+    deviceForces = null;
+    if (!quiet) fail(`Could not send the forces to ${project.deviceHost}: ${err.message}`);
+    else if (!forceFwWarned && forceArr(project).length) {
+      forceFwWarned = true;
+      cons('warn', `The board did not take the force list. Forces need firmware ${FORCE_FW} or newer; update it in Controller Properties, Firmware.`);
+    }
+    return false;
+  }
+}
+
+// ---------- tags tab ----------
+function pinOptions(cur, kind, self) {
+  const pins = board().pins.filter((p) => kind === 'input' || p.caps === 'io');
+  const usedBy = (n) => project.tags.find((t) => t !== self && t.kind !== 'memory' && t.pin !== null && t.pin !== '' && +t.pin === n);
+  return `<option value="">no pin (virtual)</option>` + pins.map((p) => {
+    const u = usedBy(p.pin);
+    return `<option value="${p.pin}" ${cur !== null && cur !== '' && cur !== undefined && +cur === p.pin ? 'selected' : ''}>GPIO ${p.pin}${p.warn ? ' (' + esc(p.warn) + ')' : ''}${u ? ' [used by ' + esc(u.name) + ']' : ''}</option>`;
+  }).join('');
+}
+
+// Guess what a brand new tag is from its name and from the instruction it was typed into.
+function guessKind(name, instr) {
+  const n = name.toLowerCase();
+  if (/^(m_|mem|flag|aux|tmp|temp|state|step|seq|latch|seal|auto|manual|fault|alarm|ok|done|busy)/.test(n)) return ['memory', 'the name looks like an internal flag'];
+  if (/(start|stop|btn|button|pb|sw|switch|sensor|sens|limit|prox|estop|e_stop|input|^in_|key|door|float|level|photo|eye|reset|ready)/.test(n) && !COILS.includes(instr)) return ['input', 'the name looks like a button or sensor'];
+  if (/(motor|pump|valve|lamp|light|led|relay|horn|siren|fan|heater|output|^out_|contactor|solenoid|buzzer|coil|run|open|close)/.test(n)) return ['output', 'the name looks like something you switch'];
+  if (COILS.includes(instr)) return ['output', 'it is set by a coil'];
+  return ['input', 'it is read by a contact and nothing sets it yet'];
+}
+
+function openNewTagDialog(tagName, hint, path) {
+  document.getElementById('tagdlg')?.remove();
+  const tg = tagByName(project, tagName);
+  if (!tg) return;
+  const hit = document.querySelector(`.elhit[data-path="${path}"]`);
+  const r = hit ? hit.getBoundingClientRect() : { left: 200, bottom: 200 };
+  const d = document.createElement('div');
+  d.id = 'tagdlg';
+  d.className = 'tagdlg';
+  const draw = () => {
+    const ty = tg.type || 'BOOL';
+    const phys = ty === 'BOOL' && tg.kind !== 'memory';
+    d.innerHTML = `<h4>New tag <b>${esc(tg.name)}</b></h4>
+      <p class="muted small">${esc(hint)}. Change it if that is wrong.</p>
+      <label>Data type <select data-f="type">${TYPES.map((k) => `<option ${ty === k ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
+      ${ty === 'BOOL' ? `<label>Type <select data-f="kind">${KINDS.filter((k) => k !== 'device').map((k) => `<option ${tg.kind === k ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
+      <label>Pin <select data-f="pin" ${phys ? '' : 'disabled'}>${phys ? pinOptions(tg.pin, tg.kind, tg) : '<option>internal</option>'}</select></label>
+      <label>Pull <select data-f="pull" ${tg.kind === 'input' ? '' : 'disabled'}>${['none', 'up', 'down'].map((x) => `<option ${tg.pull === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
+      <label class="chk"><input type="checkbox" data-f="invert" ${tg.invert ? 'checked' : ''} ${phys ? '' : 'disabled'}> Invert</label>`
+      : ty === 'TIMER' ? `<label>Preset (ms) <input type="number" data-f="preset" value="${tg.preset ?? 1000}"></label>`
+      : ty === 'COUNTER' ? `<label>Preset (counts) <input type="number" data-f="preset" value="${tg.preset ?? 10}"></label>`
+      : `<label>Initial value <input type="number" step="any" data-f="init" value="${tg.init ?? 0}"></label>`}
+      <div class="row"><button class="primary" data-a="ok">OK</button></div>`;
+  };
+  draw();
+  d.style.left = `${Math.min(r.left, window.innerWidth - 270)}px`;
+  d.style.top = `${Math.min(r.bottom + 6, window.innerHeight - 290)}px`;
+  const close = () => { d.remove(); renderAll(); };
+  d.addEventListener('change', (e) => {
+    const f = e.target.dataset.f;
+    if (!f) return;
+    snap();
+    if (f === 'type') {
+      tg.type = e.target.value;
+      if (tg.type !== 'BOOL') { tg.kind = 'memory'; tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      if (tg.type === 'TIMER') tg.preset = tg.preset ?? 1000; else if (tg.type === 'COUNTER') tg.preset = tg.preset ?? 10;
+      if (tg.type === 'INT' || tg.type === 'REAL') tg.init = tg.init ?? 0;
+    } else if (f === 'preset') tg.preset = Math.trunc(+e.target.value) || 0;
+    else if (f === 'init') tg.init = tg.type === 'INT' ? Math.trunc(+e.target.value) || 0 : +e.target.value || 0;
+    else if (f === 'kind') {
+      tg.kind = e.target.value;
+      if (tg.kind === 'memory') { tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      else if (tg.kind === 'input' && tg.pull === 'none') tg.pull = 'up';
+      else if (tg.kind === 'output') tg.pull = 'none';
+    } else if (f === 'pin') tg.pin = e.target.value === '' ? null : +e.target.value;
+    else if (f === 'pull') tg.pull = e.target.value;
+    else if (f === 'invert') tg.invert = e.target.checked;
+    persist();
+    compileResult = compileProject(project, board());
+    draw();
+    (d.querySelector(`[data-f="${f}"]`) || d.querySelector('[data-f="type"]'))?.focus();
+  });
+  d.addEventListener('click', (e) => { if (e.target.dataset.a === 'ok') close(); });
+  d.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
+  document.body.appendChild(d);
+  d.style.top = `${Math.max(8, Math.min(r.bottom + 6, window.innerHeight - d.offsetHeight - 10))}px`;
+  d.querySelector('[data-f="type"]').focus();
+}
+function renameTag(oldName, newName) {
+  const fix = (v) => (v === oldName ? newName : typeof v === 'string' && v.startsWith(oldName + '.') ? newName + v.slice(oldName.length) : v);
+  const walk = (els) => els.forEach((el) => {
+    if (el.t === 'BR') el.legs.forEach(walk);
+    else for (const f of ['tag', 'a', 'b', 'dest']) if (typeof el[f] === 'string') el[f] = fix(el[f]);
+  });
+  project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
+}
+
+const fmtNum = (v) => (Number.isInteger(v) ? String(v) : String(+v.toFixed(4)));
+function tagValueText(t, i) {
+  const base = slotBase(project, i), ty = t.type || 'BOOL';
+  if (ty === 'REAL') return fmtNum(fdt[base]);
+  if (ty === 'INT') return String(dt[base]);
+  if (ty === 'TIMER' || ty === 'COUNTER') return `${dt[base + 1]} / ${dt[base]}${dt[base + 4] ? ' DN' : ''}`;
+  return dt[base] ? '1' : '0';
+}
+// ---- Value column of Controller Tags ----
+// While simulating or online, typing a value there (or clicking a bit) forces the tag to it. A forced cell is outlined
+// with a x beside it that removes the force. A timer or counter takes its accumulator, the other members are forced from
+// the row menu. A device tag shows its value but cannot be forced. In Edit mode the column is empty (nothing is running).
+const valRef = (t) => (t.type === 'TIMER' || t.type === 'COUNTER' ? `${t.name}.ACC` : t.name);
+const forceMap = () => new Map(forceArr(project).map((f) => [f.ref, f]));
+const forceShown = (ref, f) => forceText1({ bool: !!parseRef(project, ref).bool, value: f.value });
+function valueTip(t, ref, f, on, bit) {
+  if (t.kind === 'device') return 'The board writes this tag every scan, so it cannot be forced';
+  if (!f) return bit ? `Click to force this bit to ${bit === 1 ? 'Off (0)' : 'On (1)'}` : 'Type a value and press Enter to force this tag to it';
+  return `Forced to ${forceShown(ref, f)}${on ? '' : ', but forces are switched off so it is not applied'}. ${bit ? 'Click to flip it.' : 'Type a new value to change it, or leave it empty to remove the force.'} The × removes the force.`;
+}
+function valueCell(t, i) {
+  if (mode === 'edit') return '';
+  const ty = t.type || 'BOOL', base = slotBase(project, i), ref = valRef(t);
+  const dev = t.kind === 'device', struct = ty === 'TIMER' || ty === 'COUNTER';
+  let ctl;
+  if (ty === 'BOOL') ctl = `<button class="mini valbtn ${dt[base] ? 'hi' : ''}" data-act="togval" data-ti="${i}" ${dev ? 'disabled' : ''}>${dt[base] ? 1 : 0}</button>`;
+  else if (struct) ctl = `<input class="valnum" data-f="acc" data-ti="${i}" value="${dt[base + 1]}" size="7" spellcheck="false">`;
+  else ctl = `<input class="valnum" data-f="val" data-ti="${i}" value="${esc(tagValueText(t, i))}" ${dev ? 'disabled' : ''} size="9" spellcheck="false">`;
+  const fx = dev ? '' : `<button class="fx" data-act="unforce" data-ref="${esc(ref)}" aria-label="Remove the force on ${esc(ref)}">&times;</button>`;
+  const tail = struct ? `<span class="valtxt" data-ti="${i}"> / ${dt[base]}${dt[base + 4] ? ' DN' : ''}</span><span class="valnote muted small"></span>` : '';
+  return `<span class="valwrap" data-ref="${esc(ref)}">${ctl}${fx}</span>${tail}`;
+}
+// Outline, tooltip and the note about other forced members, for one row. Called for every row on each refresh.
+function markForce(tr, t, fm, on) {
+  const w = tr.querySelector('.valwrap');
+  if (!w) return;
+  const ref = w.dataset.ref, f = fm.get(ref);
+  w.classList.toggle('forced', !!f);
+  w.classList.toggle('off', !!f && !on);
+  w.title = valueTip(t, ref, f, on, t.type === 'BOOL' || !t.type ? (tr.querySelector('.valbtn')?.textContent === '1' ? 1 : 2) : 0);
+  const note = tr.querySelector('.valnote');
+  if (note) {
+    const others = [...fm.keys()].filter((r) => r.startsWith(`${t.name}.`) && r !== ref).map((r) => r.slice(t.name.length + 1));
+    note.textContent = others.length ? ` (${others.join(', ')} forced)` : '';
+  }
+}
+// refresh the live numbers in the tags tab without rebuilding it (keeps focus in boxes)
+function refreshValues() {
+  const fm = forceMap(), on = forcesOn(project), act = document.activeElement;
+  const names = new Set([...fm.keys()].map((r) => r.split('.')[0]));
+  document.querySelectorAll('#tab-tags tr[data-ti]').forEach((tr) => {
+    const i = +tr.dataset.ti, t = project.tags[i];
+    if (!t) return;
+    const ty = t.type || 'BOOL', base = slotBase(project, i);
+    const b = tr.querySelector('.valbtn');
+    if (b) { b.textContent = dt[base] ? 1 : 0; b.classList.toggle('hi', !!dt[base]); }
+    const n = tr.querySelector('[data-f="val"]');
+    if (n && act !== n) n.value = tagValueText(t, i);
+    const ac = tr.querySelector('[data-f="acc"]');
+    if (ac && act !== ac) ac.value = dt[base + 1];
+    const x = tr.querySelector('.valtxt');
+    if (x) x.textContent = ` / ${dt[base]}${dt[base + 4] ? ' DN' : ''}`;
+    tr.classList.toggle('forcedrow', names.has(t.name));
+    tr.title = names.has(t.name) ? [...fm].filter(([r]) => r === t.name || r.startsWith(`${t.name}.`)).map(([r, f]) => `Forced: ${r} = ${forceShown(r, f)}${on ? '' : ' (forces are switched off)'}`).join('\n') : '';
+    markForce(tr, t, fm, on);
+  });
+}
+// Themed suggestion list for any input marked data-sug (tag, op or list). It replaces the browser's own drop-down.
+// "op" fields take a number or a tag, so their list only opens once the typing starts to match a tag or member.
+const gsug = { inp: null, items: [], hi: -1 };
+function gsugClose() { document.getElementById('dlgsug')?.remove(); gsug.inp = null; gsug.items = []; gsug.hi = -1; }
+function gsugSource(inp) {
+  const k = inp.dataset.sug;
+  if (k === 'tag') return { all: project.tags.map((t) => ({ v: t.name, k: t.type || 'BOOL' })), needMatch: false };
+  if (k === 'op') return { all: project.tags.flatMap((t) => [{ v: t.name, k: t.type || 'BOOL' }, ...Object.keys(MEMBERS[t.type] || {}).map((m) => ({ v: `${t.name}.${m}`, k: `${(t.type || '').toLowerCase()} member` }))]), needMatch: true };
+  try { return { all: JSON.parse(inp.dataset.sugList || '[]'), needMatch: false }; } catch { return { all: [], needMatch: false }; }
+}
+function gsugDraw(inp, typed) {
+  const { all, needMatch } = gsugSource(inp);
+  const q = typed ? inp.value.trim().toLowerCase() : '';
+  if (needMatch && (!q || /^[+-]?[\d.]/.test(q))) return gsugClose();
+  const items = all.filter((x) => !q || x.v.toLowerCase().includes(q)).filter((x) => x.v.toLowerCase() !== q || all.length === 1).slice(0, 8);
+  if (!items.length) return gsugClose();
+  let box = document.getElementById('dlgsug');
+  if (!box) {
+    box = document.createElement('div'); box.id = 'dlgsug'; box.className = 'tagsug';
+    box.addEventListener('mousedown', (e) => {
+      e.preventDefault(); // keep the focus in the input
+      const it = e.target.closest('.sugitem'); if (!it || !gsug.inp) return;
+      const x = gsug.items[+it.dataset.i], inp = gsug.inp; if (!x) return;
+      inp.value = x.v; gsugClose();
+      inp.dispatchEvent(new Event('input', { bubbles: true })); inp.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    document.body.appendChild(box);
+  }
+  gsug.inp = inp; gsug.items = items; gsug.hi = Math.min(gsug.hi, items.length - 1);
+  box.innerHTML = items.map((x, i) => `<div class="sugitem ${i === gsug.hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.v)}</b><span>${esc(x.k)}</span></div>`).join('');
+  const ir = inp.getBoundingClientRect();
+  box.style.display = 'block'; box.style.left = `${ir.left}px`; box.style.top = `${ir.bottom + 2}px`; box.style.width = `${Math.max(ir.width, 170)}px`;
+}
+document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; gsugDraw(e.target, false); } else if (gsug.inp) gsugClose(); });
+document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; gsugDraw(e.target, true); } });
+document.addEventListener('focusout', (e) => { if (e.target === gsug.inp) gsugClose(); });
+document.addEventListener('keydown', (e) => {
+  if (!gsug.inp || e.target !== gsug.inp || !gsug.items.length) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); gsug.hi = (gsug.hi + (e.key === 'ArrowDown' ? 1 : -1) + gsug.items.length) % gsug.items.length; gsugDraw(gsug.inp, true); }
+  else if (e.key === 'Enter' && gsug.hi >= 0) {
+    e.preventDefault(); e.stopImmediatePropagation();
+    const inp = gsug.inp, x = gsug.items[gsug.hi]; inp.value = x.v; gsugClose();
+    inp.dispatchEvent(new Event('input', { bubbles: true })); inp.dispatchEvent(new Event('change', { bubbles: true }));
+  } else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); gsugClose(); }
+}, true);
+function syncLists() {
+  $('#taglist').innerHTML = project.tags.map((t) => `<option value="${esc(t.name)}">${esc(t.type || 'BOOL')}</option>`).join('');
+  $('#oplist').innerHTML = project.tags.flatMap((t) => [`<option value="${esc(t.name)}">${esc(t.type || 'BOOL')}</option>`, ...Object.keys(MEMBERS[t.type] || {}).map((m) => `<option value="${esc(t.name)}.${m}">${esc((t.type || '').toLowerCase())} member</option>`)]).join('');
+}
+
+// View-only sort: the tag order in the project (and its data table slots) never changes.
+let tagSort = { f: '', dir: 1 };
+const SORT_COLS = [['name', 'Name'], ['type', 'Data type'], ['kind', 'Kind'], ['pin', 'Pin'], ['pull', 'Pull'], ['invert', 'Invert'], ['preset', 'Preset / start'], ['desc', 'Description'], ['mqtt', 'MQTT']];
+function tagKey(t, f) {
+  if (f === 'type') return t.type || 'BOOL';
+  if (f === 'kind') return (t.type || 'BOOL') === 'BOOL' ? t.kind || '' : '';
+  if (f === 'pin') return t.pin === null || t.pin === undefined ? Infinity : +t.pin;
+  if (f === 'invert') return t.invert ? 0 : 1;
+  if (f === 'preset') return +(t.preset ?? t.init ?? 0);
+  if (f === 'mqtt') return t.mqtt || '';
+  return String(t[f] ?? '').toLowerCase();
+}
+function renderTags() {
+  const b = board();
+  const order = project.tags.map((_, i) => i);
+  if (tagSort.f) order.sort((x, y) => { const a = tagKey(project.tags[x], tagSort.f), c = tagKey(project.tags[y], tagSort.f); return (a < c ? -1 : a > c ? 1 : x - y) * tagSort.dir; });
+  const th = SORT_COLS.map(([f, l]) => `<th class="sortable" data-act="sort" data-f="${f}" title="${f === 'pin' ? `Pin on ${esc(b.name)}. ` : ''}Click to sort">${l}${tagSort.f === f ? (tagSort.dir > 0 ? ' \u25B2' : ' \u25BC') : ''}</th>`).join('');
+  const rows = order.map((i) => { const t = project.tags[i];
+    const ty = t.type || 'BOOL';
+    const bool = ty === 'BOOL';
+    const dev = t.kind === 'device';
+    const phys = bool && t.kind !== 'memory' && !dev;
+    const preset = dev ? '' : ty === 'TIMER' || ty === 'COUNTER' ? `<input data-f="preset" type="number" value="${t.preset ?? 0}" class="numin" title="${ty === 'TIMER' ? 'Preset in milliseconds' : 'Preset count'}">`
+      : ty === 'INT' || ty === 'REAL' ? `<input data-f="init" type="number" step="any" value="${t.init ?? 0}" class="numin" title="Value at start">` : '';
+    return `<tr data-ti="${i}">
+      <td><input data-f="name" value="${esc(t.name)}" spellcheck="false"></td>
+      <td><select data-f="type">${TYPES.map((k) => `<option ${ty === k ? 'selected' : ''}>${k}</option>`).join('')}</select></td>
+      <td><select data-f="kind" ${['BOOL', 'INT', 'REAL'].includes(ty) ? '' : 'disabled'}>${kindsFor(ty).map((k) => `<option ${t.kind === k ? 'selected' : ''}>${k}</option>`).join('')}</select></td>
+      <td>${dev ? `<select data-f="src" title="The board keeps this tag up to date. Read only in ladder.">${DEVICE_SOURCES.filter((s) => s.type === ty).map((s) => `<option value="${s.id}" ${t.src === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : `<select data-f="pin" ${phys ? '' : 'disabled'}>${phys ? pinOptions(t.pin, t.kind, t) : '<option>internal</option>'}</select>`}</td>
+      <td><select data-f="pull" ${t.kind === 'input' && bool ? '' : 'disabled'}>${['none', 'up', 'down'].map((x) => `<option ${t.pull === x ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
+      <td class="c"><input type="checkbox" data-f="invert" ${t.invert ? 'checked' : ''} ${phys ? '' : 'disabled'}></td>
+      <td>${preset}</td>
+      <td><input data-f="desc" value="${esc(t.desc)}" placeholder="Description"></td>
+      <td><div class="mqttcell"><select data-f="mqtt" ${['BOOL', 'INT', 'REAL'].includes(ty) ? '' : 'disabled'} title="Publish this tag to MQTT, accept writes from MQTT, or both">${MQTT_MODES.map(([v, l]) => `<option value="${v}" ${(t.mqtt || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${t.mqtt ? `<input data-f="topic" value="${esc(t.topic || '')}" placeholder="${esc(t.name)}" title="Name of this tag on MQTT. Plain topics: relative to the base topic, subscribe listens on {topic}/set. {base}, {name} (program name) and {client} (client id) can be typed anywhere in it. Sparkplug B: this is the metric name (slashes make folders)." spellcheck="false">` : ''}</div></td>
+      <td class="c valcell">${valueCell(t, i)}</td>
+      <td class="c"><button class="mini rowmenu" data-act="tagmenu" data-ti="${i}" title="What you can do with this tag">⋯</button></td></tr>`;
+  }).join('');
+  $('#tab-tags').innerHTML = `
+    <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
+    <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">Programs use tags by name. A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
+    <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <button class="addrow" data-act="addtag">+ Add row</button>`;
+  syncLists();
+  refreshValues();
+}
+
+// A value was typed in the Value column: force the tag to it, or remove the force when the box is empty.
+// Asking twice for the same value is harmless (Enter and the box losing focus both call this).
+function commitValue(el, t, i) {
+  if (mode === 'edit') return;
+  const ref = valRef(t), base = slotBase(project, i);
+  const shown = () => (el.dataset.f === 'acc' ? String(dt[base + 1]) : tagValueText(t, i));
+  const r = parseForceInput(project, ref, el.value);
+  if (r.error) { toast(r.error); el.value = shown(); return; }
+  const cur = forceOf(project, ref);
+  if (r.clear) { if (cur) doUnforce(ref, { inPlace: true }); el.value = shown(); return; }
+  if (!cur || cur.value !== r.value) doForce(ref, r.value, { inPlace: true });
+  el.value = String(el.dataset.f !== 'acc' && t.type === 'REAL' ? fmtNum(r.value) : r.value);
+}
+function onTagsKey(e) {
+  const el = e.target;
+  if (!el.matches || !el.matches('input[data-f="val"], input[data-f="acc"]')) return;
+  const tr = el.closest('tr[data-ti]');
+  if (!tr) return;
+  const i = +tr.dataset.ti;
+  if (e.key === 'Enter') { e.preventDefault(); commitValue(el, project.tags[i], i); }
+  else if (e.key === 'Escape') { // give up the typing
+    const base = slotBase(project, i);
+    el.value = el.dataset.f === 'acc' ? String(dt[base + 1]) : tagValueText(project.tags[i], i);
+    el.blur();
+  }
+}
+
+function onTagsChange(e) {
+  const tr = e.target.closest('tr[data-ti]');
+  const f = e.target.dataset.f;
+  if (!tr || !f) return;
+  const t = project.tags[+tr.dataset.ti];
+  if (f === 'val' || f === 'acc') { commitValue(e.target, t, +tr.dataset.ti); return; } // typing in the Value column
+  snap();
+  if (f === 'name') {
+    const v = e.target.value.trim();
+    if (!validName(v) || project.tags.some((x) => x !== t && x.name === v)) { toast('Tag names must be unique, start with a letter, and use letters, digits, underscore'); undoStack.pop(); return renderTags(); }
+    renameTag(t.name, v);
+    t.name = v;
+  } else if (f === 'type') {
+    t.type = e.target.value;
+    if (!['BOOL', 'INT', 'REAL'].includes(t.type)) { delete t.mqtt; delete t.topic; }
+    if (t.type !== 'BOOL') { t.kind = t.kind === 'device' ? 'device' : 'memory'; t.pin = null; t.pull = 'none'; t.invert = false; }
+    if (t.kind === 'device' && deviceSource(t.src)?.type !== t.type) { t.kind = 'memory'; delete t.src; }
+    if (t.type === 'TIMER') t.preset = t.preset ?? 1000; else if (t.type === 'COUNTER') t.preset = t.preset ?? 10;
+    if (t.type === 'INT' || t.type === 'REAL') t.init = t.init ?? 0;
+  } else if (f === 'src') t.src = +e.target.value;
+  else if (f === 'kind') {
+    t.kind = e.target.value;
+    if (t.kind === 'device') { t.pin = null; t.pull = 'none'; t.invert = false; if (deviceSource(t.src)?.type !== t.type) t.src = DEVICE_SOURCES.find((s) => s.type === (t.type || 'BOOL'))?.id; }
+    else delete t.src;
+    if (t.kind === 'memory') { t.pin = null; t.pull = 'none'; t.invert = false; }
+    else if (t.kind === 'input' && t.pull === 'none' && t.pin === null) t.pull = 'up';
+  } else if (f === 'pin') t.pin = e.target.value === '' ? null : +e.target.value;
+  else if (f === 'invert') t.invert = e.target.checked;
+  else if (f === 'preset') t.preset = Math.trunc(+e.target.value) || 0;
+  else if (f === 'init') t.init = t.type === 'INT' ? Math.trunc(+e.target.value) || 0 : +e.target.value || 0;
+  else if (f === 'mqtt') { if (e.target.value) t.mqtt = e.target.value; else { delete t.mqtt; delete t.topic; } renderTags(); }
+  else if (f === 'topic') { const v = e.target.value.trim(); if (v) t.topic = v; else delete t.topic; }
+  else t[f] = e.target.value;
+  changed();
+}
+
+function onTagsClick(e) {
+  const t = e.target.closest('[data-act]');
+  if (!t) return;
+  if (t.dataset.act === 'sort') {
+    const f = t.dataset.f;
+    if (tagSort.f !== f) tagSort = { f, dir: 1 }; else if (tagSort.dir > 0) tagSort.dir = -1; else tagSort = { f: '', dir: 1 };
+    renderTags(); refreshValues();
+    return;
+  }
+  if (t.dataset.act === 'addtag' && ed()) {
+    if (project.tags.length >= DT_SIZE) return toast('Tag limit reached');
+    snap();
+    project.tags.push(newTag(project, t.dataset.kind || 'memory', t.dataset.type || 'BOOL'));
+    changed();
+  } else if (t.dataset.act === 'deltag' && ed()) {
+    const name = project.tags[+t.dataset.ti].name;
+    snap();
+    project.tags.splice(+t.dataset.ti, 1);
+    changed();
+    if (compileResult.errors.some((x) => x.msg.includes(`"${name}"`))) toast(`Tag ${name} is still used in the program`);
+  } else if (t.dataset.act === 'tagmenu') {
+    const i = +t.dataset.ti, tg = project.tags[i];
+    const struct = ['TIMER', 'COUNTER'].includes(tg.type);
+    return menuUnder(t, [
+      { label: 'Cross reference...', fn: () => goXref(tg.name) },
+      { sep: true },
+      { label: struct ? 'Force a member...' : forceOf(project, tg.name) ? 'Change the force...' : 'Force...', fn: () => (struct ? forceMemberMenu(tg.name, e.clientX, e.clientY) : forcePrompt(tg.name, e.clientX, e.clientY)), disabled: tg.kind === 'device' },
+      ...(forcesOnTag(project, tg.name).length ? [{ label: struct ? `Remove forces on ${tg.name}` : `Remove force on ${tg.name}`, fn: () => doUnforceTag(tg.name) }] : []),
+      { sep: true },
+      { label: `Delete ${tg.name}`, danger: true, disabled: !ed(), fn: () => {
+        snap(); project.tags.splice(i, 1); changed();
+        if (compileResult.errors.some((x) => x.msg.includes(`"${tg.name}"`))) toast(`Tag ${tg.name} is still used in the program`);
+      } },
+    ]);
+  } else if (t.dataset.act === 'togval' && mode !== 'edit') { // clicking a bit forces it to the opposite of what it reads
+    const i = +t.dataset.ti, tg = project.tags[i];
+    if (tg.kind !== 'device') doForce(tg.name, dt[slotBase(project, i)] ? 0 : 1, { inPlace: true });
+  } else if (t.dataset.act === 'unforce' && mode !== 'edit') {
+    doUnforce(t.dataset.ref, { inPlace: true });
+  }
+}
+
+// ---------- device and firmware tab ----------
+let devInfoText = 'Not connected yet.';
+const mq = { cfg: null, msg: '', tpl: '' };
+const MQ_TPL_EXAMPLE = '{"name":"{name}","controls":[{{each}}{"id":"{id}","kind":"{kind}","writable":{writable}}{,}{{end}}]}';
+let fwLog = '';
+
+// Controller Properties: sections listed on the left, the chosen one on the right.
+let propSec = 'Board';
+const SEC_NAME = { 'ESP32 over WiFi': 'Connection', 'Firmware (build and flash)': 'Firmware' };
+function propLayout() {
+  const pane = document.querySelector('#devModal .proppane'), nav = $('#propNav');
+  if (!pane || !nav) return;
+  const cards = [...pane.querySelectorAll('.card:not(.notice)')].filter((c) => c.querySelector('h3'));
+  const names = cards.map((c) => c.querySelector('h3').textContent.trim());
+  if (!names.includes(propSec)) propSec = names[0];
+  nav.innerHTML = names.map((n) => `<button class="${n === propSec ? 'active' : ''}" data-sec="${esc(n)}">${esc(SEC_NAME[n] || n)}</button>`).join('');
+  cards.forEach((c, i) => c.classList.toggle('hidden', names[i] !== propSec));
+}
+function openSection(name) { propSec = name; openDevice(); }
+function renderDevice() {
+  const b = board();
+  $('#tab-device').innerHTML = `
+    ${HOSTED ? '<div class="card notice"><b>Hosted preview.</b> Browsers block https pages from reaching devices on your network, and there is no local helper here. Use this page to edit and simulate. For download, online monitoring and firmware build, run the local app at http://localhost:9091.</div>' : ''}
+    <div class="card"><h3>ESP32 over WiFi</h3>
+      <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+      <div class="btngrid"><button data-act="devinfo">Check connection</button></div>
+      <pre id="devinfo" class="console small">${esc(devInfoText)}</pre>
+</div>
+    <div class="card"><h3>Network</h3>
+      <p class="muted small">How the board gets on a network. It can join your WiFi, make a hotspot of its own for a phone to join, or both. A board that has not joined any WiFi always makes its hotspot, so that is how you reach a brand new one: join <code>espLadder-xxxx</code> (password ladder123), set the device address (Connection) to 192.168.4.1, then fill this in. One Send writes both halves and restarts the board once.</p>
+      ${(() => { const nt = project.net || {}; return `
+      <h4 class="sub">Join your WiFi</h4>
+      <p class="muted small">Leave the SSID empty to keep the WiFi the board already has.</p>
+      <div class="fg">
+        <label for="wifiSsid">SSID</label><input id="wifiSsid" value="${esc(nt.wssid || '')}" spellcheck="false" autocomplete="off">
+        <label for="wifiPass">Password</label><input id="wifiPass" type="password" value="${esc(nt.wpass || '')}" placeholder="${!nt.wpass && nt.wpassFor && nt.wpassFor === nt.wssid ? 'Kept as the board has it' : ''}" autocomplete="new-password">
+        <label for="wnHost">Web name</label><input id="wnHost" value="${esc(nt.host || '')}" placeholder="espladder-xxxxxx (default)" spellcheck="false"></div>
+      <div class="inl"><input type="checkbox" id="wnFixed" ${nt.fixed ? 'checked' : ''}><label for="wnFixed">Use a fixed address</label></div>
+      <div id="wnFixRest" class="fg" ${nt.fixed ? '' : 'hidden'}>
+        <label for="wnIp">Fixed address</label><input id="wnIp" value="${esc(nt.fip || '')}" placeholder="192.168.1.50" spellcheck="false">
+        <label for="wnGw">Gateway (router)</label><input id="wnGw" value="${esc(nt.fgw || '')}" placeholder="192.168.1.1" spellcheck="false">
+        <label for="wnMask">Subnet mask</label><input id="wnMask" value="${esc(nt.fmask || '')}" placeholder="255.255.255.0 (default)" spellcheck="false">
+        <label for="wnDns">DNS</label><input id="wnDns" value="${esc(nt.fdns || '')}" placeholder="same as gateway (default)" spellcheck="false"></div>
+      <p id="wnReach" class="small muted"></p>
+      <p class="muted small">Pick an address your router does not hand out to something else (or reserve it in the router). The web name (<code>mypump.local</code>) works from computers and iPhones on the same WiFi, often not on Android, so a fixed address is the sure way. The address settings are never built into a .bin, because another network needs other numbers.</p>
+      <h4 class="sub">Device hotspot</h4>
+      <p class="muted small">The board makes its own WiFi network, for standalone use with a phone or where there is no WiFi. Join it with the phone and open one of the addresses below. While the hotspot is up the board answers the phone's internet check, so the phone stays connected instead of jumping to mobile data. On the hotspot any name opens the board's page, so a phone can type a short name like <code>http://pump</code> as well as the address.</p>
+      <div class="fg">
+        <label for="apMode">When</label><select id="apMode">${NET_MODES.map((m, i) => `<option value="${i}" ${+(nt.mode ?? 0) === i ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+        <label for="apSsid">Hotspot name</label><input id="apSsid" value="${esc(nt.ssid || '')}" placeholder="espLadder-xxxx (default)" maxlength="32" spellcheck="false">
+        <label for="apPass">Hotspot password</label><input id="apPass" type="password" value="${esc(nt.pass || '')}" placeholder="${!nt.pass && nt.passKept ? 'Kept as the board has it' : '8 to 63 characters (default ladder123)'}" autocomplete="new-password">
+        <label for="apIp">Board address</label><input id="apIp" value="${esc(nt.ip || '')}" placeholder="192.168.4.1 (default)" spellcheck="false"></div>
+      <p id="apReach" class="small muted"></p>
+      <div class="inl"><input type="checkbox" id="apBake" ${nt.bake ? 'checked' : ''}><label for="apBake">Build the hotspot settings into the firmware .bin</label></div>`; })()}
+      <div class="btngrid"><button data-act="netread">Read from device</button><button class="primary" data-act="netsend">Send to device</button></div>
+      <div id="netStatus" class="small"></div>
+      <p class="muted small">Leave a box empty for its default. Send writes everything on this card, so read from the device first if you are not sure what it already has. Passwords are saved in the project file in plain text, and in a .bin built with the box ticked. When a board with hotspot settings baked in boots that .bin for the first time it adopts them; a later change from this card sticks until you load a .bin with different settings.</p></div>
+    <div class="card"><h3>MQTT</h3>
+      <p class="muted small">Broker settings are stored on the device, so changing them needs no firmware build. Mark tags to publish or subscribe in the Tags tab (MQTT column), or use the MQTT instructions from the Library menu.</p>
+      <div class="fg"><label for="mqEn">Enabled</label><span class="inl"><input type="checkbox" id="mqEn" ${mq.cfg?.enabled ? 'checked' : ''}></span></div>
+      <div id="mqRest" ${mq.cfg?.enabled ? '' : 'hidden'}>
+      <div class="fg"><label for="mqHost">Broker</label><input id="mqHost" value="${esc(mq.cfg?.host || '')}" placeholder="192.168.1.10 or host name" spellcheck="false">
+        <label for="mqPort">Port</label><input id="mqPort" type="number" value="${esc(mq.cfg?.port ?? 1883)}">
+        <label for="mqUser">User</label><input id="mqUser" value="${esc(mq.cfg?.user || '')}" autocomplete="off">
+        <label for="mqPass">Password</label><input id="mqPass" type="password" placeholder="${mq.cfg?.hasPass ? '(unchanged)' : ''}" autocomplete="new-password">
+        <label for="mqBase" id="mqBaseL" class="${mqBaseUnused(mq.cfg?.plain !== false, mq.cfg?.announce) ? 'hidden' : ''}">Base topic</label><input id="mqBase" class="${mqBaseUnused(mq.cfg?.plain !== false, mq.cfg?.announce) ? 'hidden' : ''}" value="${esc(mq.cfg?.base || '')}" placeholder="${esc(mq.cfg?.baseeff && !mq.cfg?.base ? mq.cfg.baseeff : 'espLadder/xxxxxx')}" spellcheck="false"></div>
+      </div>
+      <div class="inl"><input type="checkbox" id="mqAnn" ${mq.cfg?.announce ? 'checked' : ''}><label for="mqAnn">Also publish a tag list (your own template)</label></div>
+      <div id="mqAnnRest" ${mq.cfg?.announce ? '' : 'hidden'}>
+        <div class="fg"><label for="mqATopic">Tag announce topic</label><input id="mqATopic" value="${esc(mq.cfg?.atopic || '')}" placeholder="{base}/announce (default)" spellcheck="false">
+          <label for="mqARet">Retain it</label><span class="inl"><input type="checkbox" id="mqARet" ${mq.cfg?.aretain === false ? '' : 'checked'}></span>
+          <label for="mqTpl">Template</label><textarea id="mqTpl" rows="6" spellcheck="false" placeholder="${esc(MQ_TPL_EXAMPLE)}">${esc(mq.tpl || '')}</textarea></div>
+        <div class="btngrid"><button data-act="mqtplex">Insert example</button><button data-act="mqtplai" title="Copy instructions that teach your AI to write the topic and template for you">Instructions for your AI</button></div>
+</div>
+      <div id="mqSpBox" ${mq.cfg?.enabled ? '' : 'hidden'}>
+      <div class="inl"><input type="checkbox" id="mqPlain" ${mq.cfg?.plain === false ? '' : 'checked'}><label for="mqPlain">Publish with simple topics</label></div>
+      <div id="mqPlainRest" ${mq.cfg?.plain === false ? 'hidden' : ''}>
+        <div class="fg"><label for="mqRet">Retain tag values</label><span class="inl"><input type="checkbox" id="mqRet" ${mq.cfg?.retain ? 'checked' : ''}></span>
+          <label for="mqInt">Republish every</label><span class="inl"><input id="mqInt" type="number" min="0" value="${esc(mq.cfg?.interval ?? 60)}"> s (0 = only on change)</span></div>
+      </div>
+      <div class="inl"><input type="checkbox" id="mqSp" ${mq.cfg?.sp ? 'checked' : ''}><label for="mqSp">Publish with Sparkplug B</label></div>
+      <div id="mqSpRest" ${mq.cfg?.sp ? '' : 'hidden'}>
+        <div class="fg"><label for="mqSpGroup">Group id</label><input id="mqSpGroup" value="${esc(mq.cfg?.spgroup || '')}" placeholder="${esc(mq.cfg?.spdefgroup || 'espLadder')}" spellcheck="false">
+          <label for="mqSpNode">Edge node id</label><input id="mqSpNode" value="${esc(mq.cfg?.spnode || '')}" placeholder="${esc(mq.cfg?.spdefnode || 'espLadder-xxxxxx')}" spellcheck="false">
+          <label for="mqSpDev">Device id</label><input id="mqSpDev" value="${esc(mq.cfg?.spdevice || '')}" placeholder="(empty: tags belong to the edge node)" spellcheck="false">
+          <label for="mqSpNtp">Time server</label><input id="mqSpNtp" value="${esc(mq.cfg?.spntp ?? SP_DEF_NTP)}" placeholder="(empty: no timestamps)" spellcheck="false"></div>
+        <p class="muted small"><span id="mqSpSum">${esc(spSummary({ group: mq.cfg?.spgroup, node: mq.cfg?.spnode, device: mq.cfg?.spdevice }, { group: mq.cfg?.spdefgroup, node: mq.cfg?.spdefnode }, mqWords()))}</span></p></div></div>
+      <div class="btngrid"><button data-act="mqttread">Read from device</button><button class="primary" data-act="mqttsend">Send to device</button><button data-act="mqhelp">Explain this &#9662;</button></div>
+      <div id="mqStatus" class="small">${esc(mq.msg)}</div>
+      <div id="mqHelp" ${mq.cfg?.enabled ? '' : 'hidden'}>
+      <p class="muted small"><span id="mqHelpTxt">${mqHelpLine(mq.cfg?.plain !== false, !!mq.cfg?.sp)}</span></p></div></div>
+    <div class="card"><h3>Export</h3>
+      <p class="muted small">Needs the local app. Uses the program as compiled now. Errors stop the export.</p>
+      <div class="btngrid"><button data-act="expbin">Build firmware .bin</button></div>
+      <p class="muted small"><b>.bin</b>: the full espLadder firmware with your program built in, so it runs on first boot with no download. Build it for the board type chosen under Board; a different chip will not boot it. Send it to someone with an OTA tool, esptool or a web flasher, or use the WiFi update card below to send it to your own board. Online edit and Download still work after that.</p></div>
+    <div class="card" id="cardOta"><h3>WiFi update options</h3>
+      <p class="muted small">Used when Upload via in the Firmware card is a WiFi device, or to send your own .bin file to the device address.</p>
+      <div class="fg"><label for="otaPw">OTA password</label><input id="otaPw" type="password" placeholder="only if one is set">
+        <label for="otaFile">Upload a .bin file</label><input id="otaFile" type="file" accept=".bin">
+        <label for="otaNew">Set or change password</label><input id="otaNew" type="password" placeholder="new password, empty clears"></div>
+      <div class="btngrid"><button data-act="otapass">Save password</button></div>
+      <p class="muted small">Without a password, anyone on your network can flash the board. Set one on a shared network. The password travels unencrypted (plain HTTP).</p></div>
+    <div class="card" id="cardFirmware"><h3>Firmware (build and flash)</h3>
+      <p id="helperState" class="muted small">Checking local helper...</p>
+      <div class="fg"><span class="lbl">Board</span><span><b>${esc(b.name)}</b></span>
+        <span class="lbl">PlatformIO env</span><span><code>${esc(b.pioEnv)}</code></span>
+        <span class="lbl">Upload via</span><select id="fwPort"><option value="">USB: auto</option></select></div>
+      <div class="btngrid"><button data-act="fwbuild">Build</button><button class="primary" data-act="fwupload">Build and upload</button></div>
+      <pre id="fwlog" class="console">${esc(fwLog)}</pre>
+      <p class="muted small">Pick USB or a WiFi device in Upload via. Over WiFi the board flashes itself and restarts, then runs the program that was built in; it needs firmware with WiFi update already on the board (flash it once by USB). You only need this to install the runtime the first time, or when library blocks change the firmware. Ladder changes download over WiFi without it.</p></div>`;
+  propLayout();
+  netReach();
+  refreshHelper();
+}
+
+let portKeep = '';
+async function refreshHelper() {
+  helper = await helperEnv();
+  const el = $('#helperState');
+  if (el) {
+    if (!helper) el.textContent = 'Local helper not detected. Start it with: node helper/serve.js and open http://localhost:9091. Firmware build and flash need it.';
+    else if (!helper.pio) el.textContent = 'Helper is running but PlatformIO was not found. Install the PlatformIO extension in VS Code, or pip install platformio.';
+    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 6 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
+  }
+  usbPorts = helper ? await helperPorts() : [];
+  drawPortList();
+  fillFwPort();
+  if (helper) discoverDevices();
+}
+
+// The top bar list: USB ports, then espLadder boards found on the network (WiFi), then actions.
+let usbPorts = [], wifiDevs = [], fwPortSel = '', discovering = false;
+// Boards that already run some other firmware with Arduino OTA: the first install of espLadder goes through it.
+const AOTA_KEY = 'esp32-ladder-aota';
+let aotaPw = '';
+const aotaIps = () => { try { const v = JSON.parse(localStorage.getItem(AOTA_KEY) || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []; } catch { return []; } };
+const aotaAdd = (ip) => { try { localStorage.setItem(AOTA_KEY, JSON.stringify([ip, ...aotaIps().filter((x) => x !== ip)].slice(0, 8))); } catch { /* storage may be blocked */ } };
+const aotaOptions = () => aotaIps().map((ip) => `<option value="aota:${esc(ip)}">Arduino OTA: ${esc(ip)} (first install)</option>`).join('');
+function askAota(ip0 = '') {
+  return new Promise((resolve) => {
+    const m = $('#fwModal');
+    m.innerHTML = `<div class="dlbox" style="max-width:460px;width:92vw"><h3>Install over Arduino OTA</h3>
+      <p class="muted small">For a board that already runs other firmware with Arduino OTA. espLadder is built and sent to it. The board restarts as an espLadder board. Keep a USB cable handy in case it does not come back.</p>
+      <div class="fg"><label for="aoIp">Address</label><input id="aoIp" value="${esc(ip0)}" placeholder="192.168.1.50 or name.local" spellcheck="false" autocomplete="off">
+      <label for="aoPw">OTA password</label><input id="aoPw" type="password" value="${esc(aotaPw)}" placeholder="(none)" autocomplete="new-password"></div>
+      <div id="aoErr" class="small" style="color:var(--bad);min-height:1.2em"></div>
+      <div class="row"><button class="primary" id="aoOk">Use this board</button><button id="aoNo">Cancel</button></div></div>`;
+    m.classList.remove('hidden');
+    const close = (v) => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); resolve(v); };
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(null); } else if (e.key === 'Enter') { e.preventDefault(); go(); } };
+    const go = () => {
+      const ip = $('#aoIp').value.trim();
+      if (!/^[A-Za-z0-9.\-]{1,100}$/.test(ip)) { $('#aoErr').textContent = 'Type an IP address or a host name.'; return; }
+      aotaPw = $('#aoPw').value; close(ip);
+    };
+    document.addEventListener('keydown', key, true);
+    m.onmousedown = (e) => { if (e.target === m) close(null); };
+    $('#aoOk').onclick = go; $('#aoNo').onclick = () => close(null);
+    $('#aoIp').focus();
+  });
+}
+// Build espLadder, send it through Arduino OTA, wait for it to answer as an espLadder board.
+async function installViaAota(ip) {
+  helper = helper || await helperEnv();
+  if (!helper || !helper.pio) { fail('Installing needs the local helper with PlatformIO (node helper/serve.js).'); return false; }
+  if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Install stopped: the program has errors'); return false; }
+  if (!confirm(`Install espLadder on ${ip} through its Arduino OTA?\n\nThe board will restart as an espLadder board. Its old firmware is replaced. If it does not come back, flash it by USB.`)) return false;
+  let glue; try { glue = generateGlue(project); } catch (e) { fail('Library glue: ' + e.message); return false; }
+  fwLog = '';
+  busyShow('Building the firmware (this can take a minute or two)');
+  try {
+    const r = await buildBin(compileResult.bytes, buildMqttMap(project).text, glue);
+    if (!r) return false;
+    busyShow(`Sending the firmware to ${ip} over Arduino OTA`);
+    cons('info', `Sending ${r.blob.size} bytes to ${ip} over Arduino OTA...`);
+    const q = new URLSearchParams({ env: r.env, host: ip, pw: aotaPw });
+    const code = await helperStream(`/api/arduinoota?${q}`, logFw);
+    if (code !== 0) { fail(`Arduino OTA upload failed. ${fwLog.trim().split('\n').map((x) => x.trim()).filter((x) => x && !/^\[exit code/.test(x)).pop() || ''}`); return false; }
+    aotaAdd(ip);
+    busyShow('Waiting for the board to restart as an espLadder board');
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r2) => setTimeout(r2, 2000));
+      try { const info = await dev.getInfo(ip); if (info && info.app) { cons('info', `${ip} now runs espLadder ${info.fw}.`); project.deviceHost = ip; portKeep = 'wifi:' + ip; fwPortSel = portKeep; persist(); await refreshHelper(); toast('espLadder installed'); return true; } } catch { /* still restarting */ }
+    }
+    fail(`${ip} did not answer as an espLadder board. It may have a different address now: use Refresh list, or check it by USB.`);
+    return false;
+  } catch (e) { fail('Install failed: ' + e.message); return false; }
+  finally { busyHide(); }
+}
+
+// What the picker beside Download currently points at. Its last three entries are actions
+// (Arduino OTA board..., Enter address..., Refresh list), so those fall back to the remembered route.
+function topRoute() {
+  const v = $('#portSel')?.value || '';
+  return v === '__refresh' || v === '__addr' || v === '__aota' ? portKeep : v;
+}
+function fillFwPort() {
+  const f = $('#fwPort');
+  if (!f) return;
+  const devs = wifiDevs.slice();
+  if (isIp(project.deviceHost) && !devs.some((d) => d.ip === project.deviceHost)) devs.push({ ip: project.deviceHost });
+  f.innerHTML = '<option value="">USB: auto</option>' + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
+    + devs.map((d) => `<option value="wifi:${esc(d.ip)}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}</option>`).join('') + aotaOptions();
+  // Upload via follows the picker beside Download, so the two never disagree about which board
+  // is being talked to. Picking something here instead (fwPortSel) sticks until the top bar changes.
+  const want = fwPortSel || topRoute();
+  f.value = [...f.options].some((o) => o.value === want) ? want : '';
+}
+// The board does not know the name of the project on it, so this computer remembers what it last sent to each address.
+const PROGNAMES_KEY = 'esp32-ladder-prog-names';
+function progNames() { try { const v = JSON.parse(localStorage.getItem(PROGNAMES_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } }
+function rememberProg(host) {
+  const ip = String(host || '').replace(/:\d+$/, '');
+  if (!ip) return;
+  const m = progNames(); m[ip] = project.name || 'Untitled';
+  try { localStorage.setItem(PROGNAMES_KEY, JSON.stringify(m)); } catch { /* storage may be blocked */ }
+}
+const devProgLabel = (ip) => { const d = wifiDevs.find((x) => x.ip === ip); const n = (d && d.prog) || progNames()[ip]; return n ? '  \u00b7  ' + (n.length > 28 ? n.slice(0, 27) + '\u2026' : n) : ''; };
+function drawPortList() {
+  const sel_ = $('#portSel');
+  if (!sel_) return;
+  const keep = sel_.value === '__refresh' || sel_.value === '__addr' || sel_.value === '__aota' ? portKeep : sel_.value;
+  const cur = project.deviceHost;
+  const devs = wifiDevs.slice();
+  if (cur && !devs.some((d) => d.ip === cur) && /^\d+\.\d+\.\d+\.\d+$/.test(cur)) devs.push({ ip: cur, name: '', fw: '', saved: true });
+  sel_.innerHTML = '<option value="">USB: auto</option>'
+    + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
+    + (devs.length ? '<optgroup label="WiFi devices">' + devs.map((d) => `<option value="wifi:${esc(d.ip)}" title="${esc((d.name || 'espLadder') + (d.prog || progNames()[d.ip] ? ' running ' + (d.prog || progNames()[d.ip]) : ''))}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}${d.fw && fwOutdated(d) ? '  (old firmware)' : ''}</option>`).join('') + '</optgroup>' : '')
+    + aotaOptions() + `<option value="__aota">Arduino OTA board...</option><option value="__addr">Enter address...</option><option value="__refresh">${discovering ? 'Searching the network...' : '\u21bb Refresh list'}</option>`;
+  const want = keep || (devs.some((d) => d.ip === cur) ? 'wifi:' + cur : '');
+  if ([...sel_.options].some((o) => o.value === want)) sel_.value = want;
+}
+// older than this editor expects, or too old to report a name
+const verNum = (v) => String(v || '0').split('.').reduce((a, x) => a * 1000 + (parseInt(x, 10) || 0), 0);
+const fwOutdated = (d) => !d.app || verNum(d.fw) < verNum(EDITOR_FW);
+async function discoverDevices() {
+  if (!helper || discovering) return;
+  discovering = true; drawPortList();
+  try { wifiDevs = await helperDiscover(project.deviceHost && /^\d+\.\d+\.\d+\.\d+$/.test(project.deviceHost) ? project.deviceHost : ''); } finally { discovering = false; drawPortList(); fillFwPort(); }
+  // the saved address is a name (like espladder.local) and a board with a known IP was found: use the IP
+  if (!isIp(project.deviceHost)) {
+    const h = String(project.deviceHost || '').toLowerCase().replace(/\.local$/, '');
+    const d = wifiDevs.find((x) => x.name && x.name.toLowerCase() === h) || (wifiDevs.length === 1 ? wifiDevs[0] : null);
+    if (d && d.ip) useIp(d.ip);
+  }
+}
+const isIp = (h) => /^\d+\.\d+\.\d+\.\d+(:\d+)?$/.test(String(h || ''));
+// Prefer the IP address over a .local name (mDNS does not work on some networks).
+function useIp(ip) {
+  // Only a plain name is swapped for the discovered address (.local does not resolve everywhere).
+  // An address that was typed with a port is left alone, so the mock board on localhost:9092 is not
+  // replaced by a real board that happens to be on the network.
+  if (!ip || isIp(project.deviceHost) || /:\d+$/.test(String(project.deviceHost || ''))) return;
+  project.deviceHost = ip; persist(); drawPortList();
+  const f = $('#devHost'); if (f) f.value = ip;
+}
+// A WiFi device was picked: make it the target and offer the firmware update when it is out of date.
+async function pickDevice(ip) {
+  project.deviceHost = ip; persist(); devInfoText = ''; checkDevice();
+  const d = wifiDevs.find((x) => x.ip === ip);
+  let info = d;
+  if (!info || !info.fw) { try { info = { ip, ...(await dev.getInfo(ip)) }; } catch { toast(`Could not reach ${ip}`); return; } }
+  toast(`Device: ${info.name || ip}`);
+  if (fwOutdated(info)) fwUpdatePrompt(info);
+}
+function fwUpdatePrompt(info) {
+  const m = $('#fwModal');
+  m.innerHTML = `<div class="dlbox"><h3>Firmware update needed</h3>
+    <p>${esc(info.name || info.ip)} (${esc(info.ip)}) runs firmware ${esc(info.fw || 'unknown')}. This editor expects ${esc(EDITOR_FW)}. Downloads may be rejected until it is updated.</p>
+    <p class="muted small">Step 1 saves the program that is on the board to a file as a backup (the editor cannot turn it back into rungs; keep your project file). The board keeps its program through an update. Step 2 builds the current firmware and sends it over WiFi. Boards from before OTA existed need one USB flash instead (Controller Properties, Firmware card).</p>
+    <div class="btngrid"><button id="fuSave">1. Save program from device</button><button id="fuUpd" class="primary">2. Update firmware over WiFi</button></div>
+    <div class="row"><button id="fuLater">Later</button></div></div>`;
+  m.classList.remove('hidden');
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; };
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#fuLater').onclick = close;
+  $('#fuSave').onclick = async () => {
+    try {
+      const r = await fetch(`http://${info.ip}/api/program`).then((x) => x.json());
+      const hex = r.program || r.hex || r.data || '';
+      if (!hex) return toast('The board has no program to save');
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([hex], { type: 'text/plain' })); a.download = `${info.name || 'espLadder'}-program.ldr3.txt`; a.click();
+      toast('Program saved');
+    } catch { toast('Could not read the program from the board'); }
+  };
+  $('#fuUpd').onclick = async () => {
+    close();
+    if (HOSTED) return fail('Firmware update needs the local app at http://localhost:9091');
+    if (!project.deviceHost || project.deviceHost !== info.ip) project.deviceHost = info.ip;
+    await otaAct('otabuild');
+  };
+}
+
+// Busy panel: a spinner, the current step, the last build output line and the seconds so far (builds can take a minute)
+let busyEl = null, busyTimer = null, busyAt = 0;
+function busyShow(msg) {
+  if (!busyEl) {
+    busyEl = document.createElement('div');
+    busyEl.className = 'busy';
+    busyEl.innerHTML = '<div class="busyrow"><span class="spin"></span><b></b><i></i></div><div class="busybar"><span></span></div><small></small>';
+    document.body.appendChild(busyEl);
+    busyAt = Date.now();
+    busyTimer = setInterval(() => { const t = busyEl && busyEl.querySelector('i'); if (t) t.textContent = `${Math.floor((Date.now() - busyAt) / 1000)} s`; }, 500);
+  }
+  busyEl.querySelector('b').textContent = msg;
+  busyEl.querySelector('small').textContent = '';
+  const btn = $('#btnDownload'); if (btn) btn.disabled = true;
+}
+function busyHide() {
+  clearInterval(busyTimer); busyTimer = null;
+  if (busyEl) busyEl.remove();
+  busyEl = null;
+  const btn = $('#btnDownload'); if (btn) btn.disabled = false;
+}
+function logFw(s) { fwLog += s; if (busyEl) { const ln = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop(); if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240); } const el = $('#fwlog'); if (el) { el.textContent = fwLog; el.scrollTop = el.scrollHeight; } }
+
+async function fw(action) {
+  if (!helper || !helper.pio) return fail('Firmware build needs the local helper with PlatformIO (node helper/serve.js)');
+  fwLog = '';
+  logFw(`Starting ${action} for ${board().pioEnv}...\n`);
+  const via = $('#fwPort')?.value || '';
+  if (action === 'upload' && via.startsWith('aota:')) { const ok = await installViaAota(via.slice(5)); if (ok) drawPortList(); return; }
+  if (action === 'upload' && via.startsWith('wifi:')) { project.deviceHost = via.slice(5); persist(); drawPortList(); await otaAct('otabuild'); return; }
+  const code = await helperRun(action, board().pioEnv, via, logFw);
+  if (code === 0) toast(`${action} finished`); else fail(`Firmware ${action} failed (exit ${code}). See the log in the Firmware card.`);
+}
+
+async function checkDevice() {
+  const host = project.deviceHost;
+  try {
+    const i = await dev.getInfo(host);
+    if (i.ip && !i.ap && /^\d+\.\d+\.\d+\.\d+$/.test(i.ip) && host === project.deviceHost) useIp(i.ip);
+    const r = compileResult && compileResult.ok ? compileResult.bytes : null;
+    const same = r ? crc32(r.subarray(0, r.length - 4)) === i.crc : null;
+    devInfoText = `Connected to ${i.board} (${i.chip}), firmware ${i.fw}\nAddress ${i.ip}${i.ap ? ' (setup network)' : ''}   MAC ${i.mac}\n${i.hasProgram ? (i.run ? 'RUNNING' : 'STOPPED') + `, scan ${i.scanMs} ms` : 'No program loaded'}\nFree heap ${i.freeHeap} bytes` + (i.maxAlloc ? `, largest block ${i.maxAlloc}, lowest ever ${i.minHeap}` : '') + (i.reset ? `\nUp ${i.uptime} s, last restart: ${i.reset}` : '') +
+      (same === null ? '' : same ? '\nDevice program matches the editor.' : '\nDevice program differs from the editor. Download to update it.');
+    if (i.libs) {
+      try {
+        const need = generateGlue(project).hashes || {};
+        const bad = Object.keys(need).filter((id) => String(i.libs[id]) !== String(need[id]));
+        if (bad.length) devInfoText += `\nLibraries missing or outdated on the device: ${bad.join(', ')}. Press Download and it will offer to update the firmware.`;
+      } catch { /* ignore */ }
+    }
+    live.run = i.run;
+  } catch {
+    devInfoText = `Could not reach ${host}. Check power, that this computer is on the same network, or try the IP shown on the OLED.`;
+  }
+  const el = $('#devinfo');
+  if (el) el.textContent = devInfoText;
+}
+
+async function runStop(on) {
+  if (HOSTED) return fail('Run and Stop need the local app at http://localhost:9091 to reach the ESP32');
+  try { await dev.setRun(project.deviceHost, on); toast(on ? 'Running' : 'Stopped'); } catch { fail(`Could not reach ${project.deviceHost}`); }
+  checkDevice();
+}
+
+// ---------- download and online edit ----------
+// The data table layout is the tag list in order. A bumpless push is only safe when the tags the device already has did
+// not move, that is when the device's layout is a prefix of the new one (new tags were only added at the end).
+const layoutSig = () => project.tags.map((t) => `${t.name}:${t.type || 'BOOL'}`).join('|') + '|';
+let deviceSig = null, devicePushedCrc = null, pushTimer = null, pushBusy = false, pushState = '';
+const progCrc = () => (compileResult && compileResult.ok ? crc32(compileResult.bytes.subarray(0, compileResult.bytes.length - 4)) : null);
+// After "could not reach" during a download: ask again a few seconds later and say whether the board restarted and why.
+function explainReset(host) {
+  setTimeout(async () => {
+    try {
+      const i = await dev.getInfo(host);
+      if (i.uptime !== undefined && i.uptime < 40) fail(`The board restarted while receiving the program. Last restart reason: ${i.reset || 'unknown'}. Free memory ${i.freeHeap} bytes, largest free block ${i.maxAlloc || '?'} bytes. A program this size may not fit; try a smaller one.`);
+      else cons('info', `The board is reachable again (up ${i.uptime ?? '?'} s, last restart: ${i.reset || 'unknown'}), so it did not restart during the download.`);
+    } catch { cons('warn', `The board still does not answer at ${host}.`); }
+  }, 6000);
+}
+const errText = (err) => err === 9 ? 'The device firmware lacks a library this program uses. Libraries tab, build and upload.'
+  : err === 10 ? 'A library on the device is an older version. Libraries tab, build and upload.' : `Device rejected the program (error ${err})`;
+
+let deviceMap = null;  // MQTT tag map last sent to the device
+const mapDirty = () => buildMqttMap(project).text !== deviceMap;
+async function sendMqttMap() {
+  const m = buildMqttMap(project);
+  try { const r = await dev.setMqttMap(project.deviceHost, m.text); if (r.ok) deviceMap = m.text; } catch { /* older firmware without MQTT */ }
+}
+
+// Sends the compiled program. keep = bumpless. Returns true when the device accepted it.
+async function pushProgram(keep) {
+  const res = await dev.sendProgram(project.deviceHost, compileResult.bytes, keep, project.name);
+  if (!res.ok) { fail(errText(res.err)); return false; }
+  cons('info', `Sent ${compileResult.bytes.length} bytes to ${project.deviceHost}${keep ? ' (kept values)' : ''}`);
+  deviceSig = layoutSig(); devicePushedCrc = progCrc();
+  rememberProg(project.deviceHost); drawPortList(); fillFwPort();
+  await sendMqttMap();
+  await sendForces(true);  // the board keeps forces of its own, so a download re-states the editor's list
+  await storeProject(project.deviceHost, res.crc);
+  warnDevTags(project.deviceHost);
+  return true;
+}
+// Device tags are filled in by firmware 0.2.4 and newer; older firmware leaves them at 0.
+async function warnDevTags(host) {
+  if (!project.tags.some((t) => t.kind === 'device')) return;
+  try {
+    const i = await dev.getInfo(host);
+    if (verNum(i.fw) < verNum('0.2.4')) cons('warn', `This program has device tags. They need firmware 0.2.4 or newer and stay at 0 on firmware ${i.fw}. Update the firmware in Controller Properties, Firmware.`);
+    // Library core busy came later than the rest, so it gets its own line instead of pushing the whole feature's minimum up.
+    else if (verNum(i.fw) < verNum(CORE_LOAD_FW) && project.tags.some((t) => t.kind === 'device' && t.src === 13)) cons('warn', `Library core busy needs firmware ${CORE_LOAD_FW} or newer. On firmware ${i.fw} it reads 0, or close to 100 whatever the board is doing, so do not trust it. The other device tags work. Update the firmware in Controller Properties, Firmware.`);
+  } catch { /* the download itself reports connection problems */ }
+}
+
+// ---------- project copy on the board (editor/js/projstore.js) ----------
+// A board only holds compiled bytecode, so every Download is followed by a copy of the project file. Reading it back
+// (Controller > Read program from controller) is how a lost project file is recovered. Never blocks a download: the
+// program is already running when this starts.
+const copyWarned = new Set();  // boards already told that their firmware cannot keep a copy
+let copyNote = '';             // added to the Downloaded toast when the copy was not kept, so the success toast does not hide the failure
+async function storeProject(host, crc) {
+  copyNote = '';
+  let info;
+  try { info = await dev.getInfo(host); } catch { return; }  // pushProgram has already reported a connection problem
+  if (info.proj === undefined) {
+    if (!copyWarned.has(host)) { copyWarned.add(host); cons('warn', `This board's firmware (${info.fw || 'old'}) cannot keep a copy of the project, so the program cannot be read back from it. Update to ${PROJECT_FW} or newer (Controller > Firmware).`); }
+    return;
+  }
+  try {
+    const bytes = await packProject(project, crc);
+    const r = await dev.sendProject(host, bytes);
+    if (r && r.ok !== false) cons('info', `Kept a copy of the project on the board (${bytes.length} bytes, about ${Math.round((r.fsFree || 0) / 1024)} KB of storage left).`);
+    else { const m = `The board runs your program but did not keep a copy of the project (${(r && r.err) || 'rejected'}). You cannot read the project back from this board until a Download succeeds.`; cons('warn', m); copyNote = ' The project copy was NOT kept on the board (see the Console).'; toast(m); }
+  } catch (e) {
+    const m = `The board runs your program but did not keep a copy of the project (${e.message || 'no answer'}). You cannot read the project back from this board until a Download succeeds.`;
+    cons('warn', m); copyNote = ' The project copy was NOT kept on the board (see the Console).'; toast(m);
+  }
+}
+
+const nameOnly = (n) => String(n || 'project').replace(/[^\w.-]+/g, '_') || 'project';
+// What Read program from controller found: { host, info, crc, savedAt, project }
+const recSummary = (r) => {
+  const p = r.project;
+  const progs = (p.programs || [{ rungs: p.rungs || [] }]);
+  const rungs = progs.reduce((n, q) => n + (q.rungs || []).length, 0);
+  const when = r.savedAt ? new Date(r.savedAt).toLocaleString() : 'an unknown time';
+  const nt = (p.tags || []).length;
+  return `<b>${esc(p.name || 'Project')}</b>, stored ${esc(when)}: ${progs.length} program${progs.length === 1 ? '' : 's'}, ${rungs} rung${rungs === 1 ? '' : 's'}, ${nt} tag${nt === 1 ? '' : 's'}.`;
+};
+function readFromController() {
+  if (HOSTED) { toast('Reading from a controller needs the local app at http://localhost:9091'); return; }
+  const m = $('#dlModal');
+  let rec = null;
+  m.innerHTML = `<div class="dlbox"><h3>Read program from controller</h3>
+    <p class="small">Reads the copy of the project the board stored at its last Download. Nothing in the editor changes until you choose Open.</p>
+    <div class="fg"><label for="rdHost">Device address</label><input id="rdHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+    <p id="rdMsg" class="small" aria-live="polite"></p>
+    <div class="row"><button id="rdGo" class="primary">Read</button><button id="rdOpen" hidden>Open in the editor</button><button id="rdSave" hidden>Save as a file...</button><button id="rdNo">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const say = (html) => { $('#rdMsg').innerHTML = html; };
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onclick = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onclick = (e) => { if (e.target === m) close(); };
+  $('#rdNo').onclick = close;
+  $('#rdGo').onclick = async () => {
+    const host = $('#rdHost').value.trim() || project.deviceHost;
+    rec = null; $('#rdOpen').hidden = true; $('#rdSave').hidden = true;
+    say('Reading from ' + esc(host) + '...');
+    try {
+      const info = await dev.getInfo(host);
+      const st = storedState(info);
+      if (st.state !== 'ok') return say(esc(st.text));
+      const bytes = await dev.getProject(host);
+      if (!bytes) return say(esc(storedState({ ...info, proj: 0 }).text));
+      const u = await unpackProject(bytes);
+      rec = { host, info, crc: u.crc, savedAt: u.savedAt, project: u.project };
+      const same = u.crc === (info.crc >>> 0);
+      say(recSummary(rec) + (same ? ' It is the copy that belongs to the program running on the board.' : ' <b>It does not match the program running on the board now</b> (the board was loaded again after this copy was stored), so treat it as an older version.')
+        + '<br>Open replaces the project in the editor (Undo brings yours back) and marks it as recovered until you dismiss that. Or save it as a file and leave the editor alone.');
+      $('#rdOpen').hidden = false; $('#rdSave').hidden = false;
+    } catch (e) { say('Could not read from ' + esc(host) + ': ' + esc(e.message || 'no answer') + '. Check power and that this computer is on the same network.'); }
+  };
+  $('#rdOpen').onclick = () => { const r = rec; close(); if (r) openRecovered(r); };
+  $('#rdSave').onclick = () => { const r = rec; if (r) saveRecoveredFile(r); };
+  $('#rdHost').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#rdGo').click(); });
+  $('#rdGo').focus();
+}
+function recoveredMark(r) {
+  return { host: r.host, at: new Date().toISOString(), savedAt: r.savedAt, matches: r.crc === (r.info.crc >>> 0), verified: null };
+}
+function openRecovered(r) {
+  const p = adopt(r.project);
+  p.libs = p.libs || [];
+  p.deviceHost = r.host;
+  p.recovered = recoveredMark(r);
+  snap(); project = p; sel = null; tab = 'program';
+  changed();
+  // Proof it is the same program: compile the recovered project and compare with what the board reports it is running.
+  project.recovered.verified = !!compileResult.ok && progCrc() === (r.info.crc >>> 0);
+  persist(); renderAll();
+  toast('Opened the recovered project. Undo brings back the one you had.');
+}
+async function saveRecoveredFile(r) {
+  const p = adopt(JSON.parse(JSON.stringify(r.project)));
+  p.deviceHost = r.host; p.recovered = recoveredMark(r);
+  const name = nameOnly(p.name) + '-recovered.ladder.json';
+  const text = JSON.stringify(p, null, 2);
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'Ladder project', accept: { 'application/json': ['.json'] } }] });
+      const w = await h.createWritable(); await w.write(text); await w.close();
+      toast('Saved ' + h.name);
+    } catch (e) { if (e.name !== 'AbortError') toast('Could not save: ' + e.message); }
+    return;
+  }
+  saveBlob(new Blob([text], { type: 'application/json' }), name);
+  toast('Saved ' + name);
+}
+// The strip under the toolbar for a project that came back from a board, so it is never mistaken for the original file.
+function renderRecBanner() {
+  const el = $('#recBanner');
+  if (!el) return;
+  const r = project.recovered;
+  el.classList.toggle('hidden', !r);
+  if (!r) { el.innerHTML = ''; syncTopH(); return; }
+  const when = r.at ? new Date(r.at).toLocaleString() : '';
+  const proof = r.matches === false ? ' <b>It does not match the program the board was running when it was read</b>, so it may be an older version.'
+    : r.verified === true ? ' It compiles to exactly the program the board is running.'
+    : r.verified === false ? ' It does not compile to exactly the program the board is running (different editor version, or edited since), so check it before you trust it.' : '';
+  el.innerHTML = `<span><b>Recovered project.</b> Read back from the controller at ${esc(r.host || '')}${when ? ' on ' + esc(when) : ''}. It is the copy the board kept, not your original file. Use File > Save As to keep it under a new name.${proof}</span><button id="recOk" class="mini" title="Remove this mark">Dismiss</button>`;
+  syncTopH();
+}
+
+// Online edits are NOT sent automatically: this only updates the status. The Download button (doPush) compiles and loads.
+function schedulePush() {
+  clearTimeout(pushTimer);
+  if (!compileResult.ok) { pushState = 'errors'; updatePill(); return; }
+  if (progCrc() === devicePushedCrc && !mapDirty()) { pushState = ''; updatePill(); return; }
+  pushState = deviceSig === null || !layoutSig().startsWith(deviceSig) ? 'layout' : 'pending';
+  updatePill();
+}
+
+async function doPush(manual) {
+  clearTimeout(pushTimer);
+  if (pushBusy) { pushTimer = setTimeout(() => doPush(manual), 300); return; }
+  if (!compileResult.ok) { pushState = 'errors'; updatePill(); if (manual) consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); return; }
+  const bumpless = deviceSig !== null && layoutSig().startsWith(deviceSig);
+  if (!bumpless) {
+    if (!manual) { pushState = 'layout'; updatePill(); return; }
+    if (!confirm(deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
+      : 'Tags were removed, renamed or reordered, so the running values cannot be kept. Download resets all tag values and restarts timers. Continue?')) return;
+  }
+  pushBusy = true; pushState = 'pushing'; updatePill();
+  try {
+    const ok = await pushProgram(bumpless);
+    pushState = ok ? '' : 'failed';
+    if (ok && manual) toast((bumpless ? 'Loaded into the running device, values kept' : 'Downloaded, values were reset') + copyNote);
+  } catch { pushState = 'failed'; fail(`Could not reach ${project.deviceHost}. Check power and that this computer is on the same network.`); explainReset(project.deviceHost); }
+  pushBusy = false;
+  updatePill();
+  if (compileResult.ok && progCrc() !== devicePushedCrc && pushState === '' ) schedulePush();
+}
+
+
+// ---------- device popup and download confirmation ----------
+const devModal = () => $('#devModal');
+// The MQTT settings live on the board, so the card reads them when Properties opens (quietly: no board or older firmware just leaves it empty).
+async function loadMqttOnOpen() {
+  const host = project.deviceHost;
+  try {
+    const c = await dev.getMqtt(host);
+    if (!c || c.ok === false || devModal().classList.contains('hidden') || host !== project.deviceHost) return;
+    mq.cfg = c;
+    try { mq.tpl = await dev.getMqttTpl(host); } catch { /* older firmware */ }
+    mq.msg = `Read from the board. ${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${spStatus(c)}`;
+    renderDevice();
+  } catch { /* not reachable or no MQTT in this firmware */ }
+}
+function openDevice() { devModal().classList.remove('hidden'); renderDevice(); checkDevice(); loadMqttOnOpen(); }
+function closeDevice() { devModal().classList.add('hidden'); }
+// One reminder per kind of download: a full download in Edit mode and an Online mode download are remembered separately.
+const dlKey = (m) => `esp32-ladder-dl-skip-${m === 'live' ? 'live' : 'edit'}`;
+const dlSkipped = (m = mode) => { try { return localStorage.getItem(dlKey(m)) === '1'; } catch { return false; } };
+const dlSetSkip = (on, m = mode) => { try { if (on) localStorage.setItem(dlKey(m), '1'); else localStorage.removeItem(dlKey(m)); } catch { /* storage not available */ } };
+// Every Download asks first (the program on the device may be replaced while it runs), unless "Don't remind me again" was ticked.
+// Preferences can turn the reminder back on.
+function confirmDownload() {
+  return new Promise((resolve) => {
+    const m = $('#dlModal');
+    const bytes = compileResult?.bytes?.length || 0;
+    const how = mode === 'live' ? 'Online mode: if you only added tags at the end, the running values are kept; otherwise the device is reset. Changes can interrupt what is running.' : 'This replaces the program on the device and resets its values. If it is running a process, that process will be interrupted.';
+    m.innerHTML = `<div class="dlbox"><h3>Download to the ESP32</h3>
+      <p class="small">${bytes} bytes, scan every ${esc(project.scanMs || 10)} ms. ${esc(how)}</p>
+      <div class="fg"><label for="dlHost">Device address</label><input id="dlHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+      <label class="chk"><input type="checkbox" id="dlSkip"> Don't remind me again for ${mode === 'live' ? 'Online mode' : 'Edit mode'} downloads</label>
+      <div class="row"><button id="dlGo" class="primary">Download</button><button id="dlNo">Cancel</button></div></div>`;
+    m.classList.remove('hidden');
+    const done = (ok, host) => {
+      m.classList.add('hidden'); m.innerHTML = ''; m.onclick = null; document.removeEventListener('keydown', key, true);
+      if (ok) { project.deviceHost = host || project.deviceHost; persist(); }
+      resolve(ok);
+    };
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
+    const go = () => { const h = $('#dlHost').value.trim() || project.deviceHost; if ($('#dlSkip').checked) dlSetSkip(true, mode); done(true, h); };
+    document.addEventListener('keydown', key, true);
+    $('#dlGo').onclick = go; $('#dlNo').onclick = () => done(false);
+    m.onclick = (e) => { if (e.target === m) done(false); };
+    $('#dlGo').focus();
+  });
+}
+
+// Library code lives in the firmware. When the project uses libraries the board does not have yet (or has an older version of),
+// Download offers to write the glue, build and upload the firmware (over the port or WiFi device chosen beside Download), then carries on.
+async function libsMissingOnDevice() {
+  let glue;
+  try { glue = generateGlue(project); } catch { return null; }
+  const ids = glue.ids || [];
+  if (!ids.length) return null;
+  let info;
+  try { info = await dev.getInfo(project.deviceHost); } catch { return null; } // unreachable: the normal download reports it
+  const need = glue.hashes || {};
+  const bad = ids.filter((id) => String(info.libs?.[id]) !== String(need[id]));
+  return bad.length ? { bad, glue } : null;
+}
+function confirmLibFirmware(bad, glue, via) {
+  return new Promise((resolve) => {
+    const m = $('#fwModal');
+    const names = bad.map((id) => (project.libs || []).filter((l) => l.id === id).map((l) => l.name).join(', ') || id).join('; ');
+    const route = via.startsWith('wifi:') ? `over WiFi to ${via.slice(5)}` : via ? `over USB (${via})` : 'over USB (port picked automatically)';
+    m.innerHTML = `<div class="dlbox"><h3>The board needs new firmware</h3>
+      <p>This project uses library code the board does not have yet: <b>${esc(names)}</b>.</p>
+      <p class="muted small">The editor will write the library glue${glue.deps.length ? ` (packages: ${esc(glue.deps.join(', '))})` : ''}, build the firmware, send it ${esc(route)}, wait for the board to restart, then download the program. This takes a minute or two and interrupts anything the board is running. The route is the one chosen beside Download.</p>
+      <div class="row"><button id="lfGo" class="primary">Build, upload and download</button><button id="lfNo">Cancel</button></div></div>`;
+    m.classList.remove('hidden');
+    const done = (ok) => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; resolve(ok); };
+    $('#lfGo').onclick = () => done(true); $('#lfNo').onclick = () => done(false);
+    m.onmousedown = (e) => { if (e.target === m) done(false); };
+    $('#lfGo').focus();
+  });
+}
+async function ensureLibFirmware() {
+  const miss = await libsMissingOnDevice();
+  if (!miss) return true;
+  helper = helper || await helperEnv();
+  if (!helper || !helper.pio) { fail('This project needs library firmware on the board. Building needs the local helper with PlatformIO (node helper/serve.js).'); return false; }
+  const route = topRoute();
+  if (!(await confirmLibFirmware(miss.bad, miss.glue, route))) return false;
+  fwLog = '';
+  busyShow('Building the library firmware (this can take a minute or two)');
+  try {
+    if (route.startsWith('wifi:')) {
+      project.deviceHost = route.slice(5); persist();
+      const r = await buildBin(compileResult.bytes, buildMqttMap(project).text, miss.glue);
+      if (!r) { busyHide(); return false; }
+      busyShow('Sending the firmware over WiFi');
+      await otaSend(r.blob);
+    } else {
+      cons('info', 'Writing the library glue and building the firmware (see the Firmware log)...');
+      await libApply(miss.glue);
+      busyShow('Building and uploading the firmware over USB');
+      const code = await helperRun('upload', board().pioEnv, route, logFw);
+      if (code !== 0) { busyHide(); fail(`Firmware upload failed (exit ${code}). See the Firmware log in Controller Properties.`); return false; }
+      cons('info', 'Firmware uploaded over USB. Waiting for the board to restart...');
+    }
+  } catch (e) { busyHide(); fail('Firmware update failed: ' + e.message); return false; }
+  // wait for the board to come back with the libraries
+  busyShow('Waiting for the board to restart');
+  for (let i = 0; i < 25; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const info = await dev.getInfo(project.deviceHost);
+      const need = miss.glue.hashes || {};
+      if (miss.bad.every((id) => String(info.libs?.[id]) === String(need[id]))) { busyHide(); cons('info', 'The board is back with the library firmware.'); return true; }
+      break;
+    } catch { /* still restarting */ }
+  }
+  busyHide();
+  fail(`The board did not come back with the library firmware at ${project.deviceHost}. Check power and WiFi, then press Download again.`);
+  return false;
+}
+
+async function download() {
+  if (HOSTED) return fail('Download needs the local app at http://localhost:9091 to reach the ESP32');
+  if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); tab = 'program'; return renderAll(); }
+  { const rt = topRoute(); if (rt.startsWith('aota:')) { if (!(await installViaAota(rt.slice(5)))) return; } }
+  if (!(await ensureLibFirmware())) return;
+  if (!dlSkipped() && !(await confirmDownload())) return;
+  busyShow(mode === 'live' ? 'Loading your changes into the running board' : 'Sending the program to the board');
+  try {
+    if (mode === 'live') return await doPush(true);
+    try {
+      if (await pushProgram(false)) toast(`Downloaded ${compileResult.bytes.length} bytes to the device${copyNote ? '.' + copyNote : ''}`);
+    } catch { fail(`Could not reach ${project.deviceHost}. Check power and that this computer is on the same network.`); explainReset(project.deviceHost); }
+  } finally { busyHide(); }
+  checkDevice();
+}
+
+// On entering Online mode: if the device runs what the editor has compiled, the layout is known and edits can be bumpless.
+async function syncDeviceState() {
+  deviceSig = null; devicePushedCrc = null; pushState = ''; deviceMap = null;
+  readDeviceForces();
+  try {
+    const i = await dev.getInfo(project.deviceHost);
+    if (compileResult.ok && i.hasProgram && i.crc === progCrc()) { deviceSig = layoutSig(); devicePushedCrc = i.crc; }
+    else if (compileResult.ok && i.hasProgram) pushState = 'layout';
+  } catch { /* offline, the pill shows it */ }
+  updatePill();
+}
+
+async function mqttAct(a) {
+  let warn = '';
+  const show = (m) => { mq.msg = m; const el = $('#mqStatus'); if (el) el.textContent = m; };
+  try {
+    if (a === 'mqttsend') {
+      const v = (id) => $(id).value.replace(/[\r\n]/g, '').trim();
+      let text = `enabled=${$('#mqEn').checked ? 1 : 0}\nhost=${v('#mqHost')}\nport=${v('#mqPort') || 1883}\nuser=${v('#mqUser')}\nbase=${v('#mqBase')}\nretain=${$('#mqRet').checked ? 1 : 0}\nplain=${$('#mqPlain').checked ? 1 : 0}\nannounce=${$('#mqAnn').checked ? 1 : 0}\natopic=${v('#mqATopic')}\naretain=${$('#mqARet').checked ? 1 : 0}\ninterval=${v('#mqInt') || 0}\n`;
+      if ($('#mqPass').value) text += `pass=${$('#mqPass').value.replace(/[\r\n]/g, '')}\n`;
+      const sp = { on: $('#mqSp').checked, group: v('#mqSpGroup'), node: v('#mqSpNode'), device: v('#mqSpDev'), ntp: v('#mqSpNtp') };
+      const spBad = spCheck(sp);
+      if (spBad.length) return show(spBad.join(' '));
+      text += spText(sp);
+      if (!$('#mqPlain').checked && !sp.on) warn += ' Warning: simple topics and Sparkplug B are both off, so no tag values are sent.';
+      const sb = strayBraces(v('#mqATopic')), bb = strayBraces(v('#mqBase'), false);
+      if (sb.length) warn += ` Warning: the Tag announce topic has ${sb.join(' ')}, only {base}, {name} and {client} are understood in a topic.`;
+      if (bb.length) warn += ` Warning: the Base topic has ${bb.join(' ')}, only {name} and {client} are understood there ({base} would loop).`;
+      const sbi = [['Group id', sp.group], ['Edge node id', sp.node], ['Device id', sp.device]].filter(([, t]) => strayBraces(t).length).map(([n, t]) => `${n} has ${strayBraces(t).join(' ')}`);
+      if (sbi.length) warn += ` Warning: ${sbi.join(', ')}; only {base}, {name} and {client} are understood in a Sparkplug B id.`;
+      mq.cfg = await dev.setMqtt(project.deviceHost, text);
+      if (mq.cfg.ok === false) { mq.cfg = null; return show('The device rejected the settings (check lengths and characters).'); }
+      // A board with older firmware ignores settings it does not know and sends back a list without them. Say so, and keep what was typed in the
+      // card (otherwise the card redraws without Sparkplug B and the typed ids, and it looks as if the settings were lost).
+      { const miss = [];
+        if (sp.on && mq.cfg.sp === undefined) { miss.push('Sparkplug B'); Object.assign(mq.cfg, { sp: true, spgroup: sp.group, spnode: sp.node, spdevice: sp.device, spntp: sp.ntp }); }
+        if (!$('#mqPlain').checked && mq.cfg.plain === undefined) { miss.push('the simple topics switch'); mq.cfg.plain = false; }
+        if (miss.length) warn += ` Warning: the board accepted the other settings, but its firmware has no ${miss.join(' or ')} yet, so that part was NOT saved on the board. Update the firmware (Properties > Firmware, Build and upload) and send again.`; }
+      const tpl = $('#mqTpl').value.replace(/\r/g, '');
+      if (tpl !== (mq.tpl || '')) {
+        const r = await dev.setMqttTpl(project.deviceHost, tpl);
+        if (r.ok === false) return show('The template was not saved: ' + (r.err || 'rejected') + '.');
+        mq.tpl = tpl;
+      }
+      await sendMqttMap();
+    } else { mq.cfg = await dev.getMqtt(project.deviceHost); try { mq.tpl = await dev.getMqttTpl(project.deviceHost); } catch { /* older firmware */ } }
+    const c = mq.cfg;
+    mq.msg = `${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${warn}${spStatus(c)}`;
+    renderDevice();
+  } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT (build and upload from this tab).`); }
+}
+
+// ---------- export ----------
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const slugName = () => (project.name || 'ladder').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'ladder';
+
+async function buildBin(bytes, map, glue) {
+  if (!helper.pio) { fail('Building a .bin needs PlatformIO (the helper did not find it)'); return null; }
+  const env = board().pioEnv;
+  fwLog = ''; cons('info', `Building firmware.bin for ${env} with the program embedded (see the Firmware log)...`);
+  logFw(`Building ${env} with the program embedded...\n`);
+  await libApply(glue);  // installs the library glue and package list for this build
+  let apText = '';
+  if (project.net && project.net.bake) {
+    const bad = checkNet(project.net);
+    if (bad.length) { fail('Network settings: ' + bad[0]); return null; }
+    apText = netText(project.net);
+  }
+  const code = await exportBin(env, { 'src/embedded_program.h': embedHeader(bytes, map, project.name, apText) }, logFw);
+  if (code !== 0) { fail(`Firmware build failed (exit ${code}). See the Firmware log.`); return null; }
+  return { blob: await exportBinFile(env), env };
+}
+
+async function otaSend(blob) {
+  const host = project.deviceHost, pw = $('#otaPw')?.value || '';
+  cons('info', `Uploading ${blob.size} bytes to ${host}...`);
+  devInfoText = 'Uploading firmware...'; { const el = $('#devinfo'); if (el) el.textContent = devInfoText; }
+  try {
+    await dev.sendFirmware(host, blob, pw);
+    cons('info', 'Firmware accepted. The board is restarting; it will be back in a few seconds.');
+    toast('Firmware sent, board restarting');
+  } catch (e) { fail('OTA upload failed: ' + e.message); }
+}
+
+async function otaAct(a) {
+  const host = project.deviceHost;
+  if (a === 'otapass') {
+    try {
+      const r = await dev.setOtaPass(host, $('#otaPw').value, $('#otaNew').value);
+      toast(r.ok ? (r.otaPass ? 'OTA password set' : 'OTA password cleared') : 'Rejected: ' + (r.err || ''));
+      if (r.ok) $('#otaPw').value = $('#otaNew').value;
+    } catch { fail('Could not reach the device to set the password'); }
+    return;
+  }
+  if (a === 'otabuild') {
+    if (HOSTED) return fail('Upload over WiFi needs the local app at http://localhost:9091');
+    if (!compileResult.ok) return consoleErrors(compileResult.errors, 'Upload stopped: the program has errors');
+    helper = helper || await helperEnv();
+    if (!helper) return fail('Build needs the local helper (node helper/serve.js)');
+    let glue;
+    try { glue = generateGlue(project); } catch (e) { return fail('Library glue: ' + e.message); }
+    busyShow('Building the firmware (this can take a minute or two)');
+    try {
+      const r = await buildBin(compileResult.bytes, buildMqttMap(project).text, glue);
+      if (r) { busyShow('Sending the firmware over WiFi'); await otaSend(r.blob); }
+    } catch (e) { fail('Build failed: ' + e.message); }
+    finally { busyHide(); }
+  }
+}
+
+async function runExport() {
+  if (HOSTED) return fail('Export needs the local app at http://localhost:9091');
+  if (!compileResult.ok) return consoleErrors(compileResult.errors, 'Export stopped: the program has errors');
+  helper = helper || await helperEnv();
+  if (!helper) return fail('Export needs the local helper (node helper/serve.js)');
+  let glue;
+  try { glue = generateGlue(project); } catch (e) { return fail('Library glue: ' + e.message); }
+  try {
+    const r = await buildBin(compileResult.bytes, buildMqttMap(project).text, glue);
+    if (!r) return;
+    saveBlob(r.blob, `${slugName()}-${r.env}.bin`);
+    cons('info', `Saved ${slugName()}-${r.env}.bin (${r.blob.size} bytes). Send it with an OTA tool, esptool or a web flasher, or use the WiFi update card to send it to your board.`);
+  } catch (e) { fail('Export failed: ' + e.message); }
+}
+
+function readNetFields() {
+  const g = (id) => ($(id) ? $(id).value : '');
+  if (!$('#apMode')) return null;
+  const o = project.net || {};
+  const t = (id, k) => ($(id) ? g(id).trim() : (o[k] || ''));
+  project.net = { mode: +g('#apMode') || 0, ssid: g('#apSsid').trim(), pass: g('#apPass'), ip: g('#apIp').trim(), host: t('#wnHost', 'host').toLowerCase(), bake: !!$('#apBake')?.checked,
+    wssid: t('#wifiSsid', 'wssid'), wpass: $('#wifiPass') ? g('#wifiPass') : (o.wpass || ''),
+    fixed: $('#wnFixed') ? $('#wnFixed').checked : !!o.fixed, fip: t('#wnIp', 'fip'), fgw: t('#wnGw', 'fgw'), fmask: t('#wnMask', 'fmask'), fdns: t('#wnDns', 'fdns'),
+    passKept: o.passKept, wpassFor: o.wpassFor };
+  persist();
+  return project.net;
+}
+function netReach() {
+  const el = $('#apReach'); if (!el) return;
+  const nt = project.net || {};
+  el.textContent = `Open http://${nt.ip || '192.168.4.1'} or http://${nt.host || 'espladder-xxxxxx'}.local on the phone once it has joined the network.`;
+  const w = $('#wnReach');
+  if (w) w.textContent = `Open ${nt.fixed && nt.fip ? `http://${nt.fip} or ` : ''}http://${nt.host || 'espladder-xxxxxx'}.local from a device on the same WiFi.`;
+}
+async function apAct(a) {
+  const say = (m) => { const st = $('#netStatus'); if (st) st.textContent = m; };
+  const host = project.deviceHost;
+  if (a === 'netread') {
+    try {
+      const r = await dev.getAp(host);
+      project.net = { ...(project.net || {}), mode: r.mode, ssid: r.ssid || '', ip: r.ip || '', host: r.host || '',
+        fixed: !!r.fixed, fip: r.fip || '', fgw: r.fgw || '', fmask: r.fmask || '', fdns: r.fdns || '' };
+      persist(); renderDevice();
+      // the board never gives a password back, so say which ones it is keeping
+      const st = $('#netStatus');
+      if (st) st.textContent = `Read from the board.${r.joined ? ` It is on your WiFi at ${r.activeIp}.` : ' It is not on a WiFi right now.'}`
+        + ` Its hotspot is ${r.ssid || r.defaultSsid}, ${r.hasPass ? 'with a password of its own (not shown).' : 'with the default password.'}`
+        + ' Passwords are never read back: leave a password box empty to keep the one the board has.';
+    } catch { say('Could not read this from the board. Older firmware has no network settings, update it first.'); }
+    return;
+  }
+  const nt = readNetFields();
+  const bad = checkNet(nt);
+  if (bad.length) return say(bad[0]);
+  try {
+    // One Send for the whole card: hotspot keys, address keys, then the router login.
+    // netText and addrText both carry host, with the same value, and the firmware takes the last one.
+    await dev.setAp(host, netText(nt) + addrText(nt) + wifiText(nt));
+    say('Sent. The board is restarting'
+      + (+nt.mode === 1 ? ' and will only make its hotspot. Join it to reach the board again.'
+        : nt.fixed ? ` and will use ${nt.fip}. If it cannot join, it makes its hotspot instead.` : '.'));
+    toast('Network settings sent');
+  } catch (e) { say('Not sent: ' + (e && e.message ? e.message : 'could not reach the board')); }
+}
+
+async function onDeviceClick(e) {
+  const t = e.target.closest('[data-act]');
+  if (!t) return;
+  const host = $('#devHost');
+  if (host) { project.deviceHost = host.value.trim() || 'espladder.local'; persist(); }
+  const a = t.dataset.act;
+  if (a === 'devinfo') checkDevice();
+  else if (a === 'download') download();
+  else if (a === 'devrun' || a === 'devstop') {
+    try { await dev.setRun(project.deviceHost, a === 'devrun'); toast(a === 'devrun' ? 'Running' : 'Stopped'); } catch { toast('Could not reach the device'); }
+    checkDevice();
+  } else if (a === 'wifi') {
+    try { await dev.setWifi(project.deviceHost, $('#wifiSsid').value, $('#wifiPass').value); toast('Sent. The board is restarting.'); } catch { toast('Could not reach the device'); }
+  } else if (a === 'mqhelp') {
+    // one menu instead of three About buttons scattered through the card's sub-sections
+    menuUnder(t, [
+      { label: 'About topics and {base}', fn: () => openHelp('mqtt-topics') },
+      { label: 'About the tag list', fn: () => openHelp('ann-what') },
+      { label: 'About Sparkplug B', fn: () => openHelp('sp-what') },
+      { sep: true },
+      { label: 'Instructions for your AI...', fn: () => openSkillPopup('espladder-mqtt-template', mqttSkillExtra()) },
+    ]);
+  } else if (a === 'sphelp') openHelp('sp-what');
+  else if (a === 'annhelp') openHelp('ann-what');
+  else if (a === 'topichelp') openHelp('mqtt-topics');
+  else if (a === 'mqtplai') openSkillPopup('espladder-mqtt-template', mqttSkillExtra());
+  else if (a === 'mqtplex') { const t = $('#mqTpl'); if (t) t.value = MQ_TPL_EXAMPLE; }
+  else if (a === 'mqttread' || a === 'mqttsend') await mqttAct(a);
+  else if (a === 'netread' || a === 'netsend') await apAct(a);
+  else if (a === 'expbin') await runExport();
+  else if (a === 'otabuild' || a === 'otapass') await otaAct(a);
+  else if (a === 'fwbuild') fw('build');
+  else if (a === 'fwupload') fw('upload');
+}
+
+// ---------- libraries tab ----------
+
+const renameLibInstance = (from, to) => {
+  const walk = (els) => els.forEach((e) => { if (e.t === 'LIB' && e.lib === from) e.lib = to; if (Array.isArray(e.legs)) e.legs.forEach(walk); if (Array.isArray(e.elements)) walk(e.elements); });
+  project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
+};
+
+function renderLibs() {
+  const inst = project.libs || [];
+  const rows = inst.map((l, i) => {
+    const man = getManifest(project, l.id);
+    const nset = man ? (man.settings || []).length : 0;
+    return `<tr><td><input data-iname="${i}" value="${esc(l.name)}" style="width:110px"></td><td>${esc(man ? manName(man) : l.id + ' (no manifest)')}</td><td class="small">${nset ? `${nset} setting${nset === 1 ? '' : 's'}` : '<span class="muted">none</span>'}</td>
+      <td class="small">${man ? man.functions.length : 0} functions</td><td class="c"><button class="mini rowmenu" data-lact="rowmenu" data-i="${i}" title="What you can do with this library">⋯</button></td></tr>`;
+  }).join('');
+  $('#tab-libs').innerHTML = `
+    <div class="card"><h3>Libraries in this project</h3>
+      <p class="muted small">Each library gets an instance name. To add a new Arduino or PlatformIO library, ask your AI to write a manifest with the espladder-library-manifest skill, then use Paste a manifest. Its functions appear under Library in the insert bar. Settings are sent with the program, no firmware change needed for those. A new library (or new functions) needs one firmware build: Download notices when the board does not have it yet and offers to build and upload it for you.</p>
+      ${inst.length ? `<table class="libtab"><tr><th>Instance</th><th>Library</th><th>Settings</th><th></th><th></th></tr>${rows}</table>` : '<p class="muted">No libraries added yet.</p>'}
+      <div class="row"><button class="primary" data-lact="addlib">+ Add library...</button></div>
+      <div id="manbox" class="hidden"><p class="muted small">Paste a manifest your AI wrote. It describes the library's settings and the instructions it adds to the insert bar.</p>
+        <textarea id="manText" spellcheck="false" style="width:100%;height:160px;font:12px ui-monospace,Consolas,monospace"></textarea>
+        <div class="row"><button class="primary" data-lact="manok">Add from this manifest</button><button data-lact="manskill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button><button data-lact="manclose">Close</button></div></div></div>`;
+}
+
+async function libEnvOk() {
+  if (HOSTED) { toast('Needs the local app at http://localhost:9091'); return false; }
+  helper = helper || await helperEnv();
+  if (!helper) { toast('Local helper not detected'); return false; }
+  return true;
+}
+const pioEnv = () => board().pioEnv;
+
+function addInstance(man, settings) {
+  snap();
+  project.manifests = project.manifests || {};
+  if (!BUILTIN[man.id]) project.manifests[man.id] = man;
+  const i = newLibInstance(project, man);
+  if (settings) Object.assign(i.settings, settings);
+  project.libs.push(i);
+  changed();
+  toast(`Added ${i.name}. Its functions are under Library in the insert bar.`);
+}
+
+// "Add board" popup: paste a board definition written by an AI (skill espladder-board-definition).
+// "Need the skill?": the instructions for the AI skills, to copy into any AI (they are part of the editor, so they always match it).
+// The tags that use MQTT in this project, appended to the template instructions so the AI knows what it is describing.
+// The Base topic box is only needed when something uses it: simple topics or the tag list announce topic.
+// A saved value is kept while the box is hidden.
+function mqBaseUnused(plain, ann) { return !plain && !ann; }
+function mqHelpLine(plain, sp) {
+  const a = plain ? 'A published tag goes to <code>{base}/{tag}</code> and a subscribed tag listens on <code>{base}/{tag}/set</code>.' : '';
+  const b = sp ? (plain ? 'With Sparkplug B, tags also go to ' : 'Tags go out as Sparkplug B, to ') + '<code>spBv1.0/{group}/DDATA/{node}/{device}</code>, and commands arrive on the matching DCMD topic.' : '';
+  return (a + ' ' + b).trim() || 'Both switches are off, so no tag values are sent.';
+}
+function mqHelpShow() { const t = $('#mqHelpTxt'); if (t) t.innerHTML = mqHelpLine($('#mqPlain').checked, $('#mqSp').checked); }
+function mqBaseShow() { const h = mqBaseUnused($('#mqPlain')?.checked, $('#mqAnn')?.checked); const a = $('#mqBase'), b = $('#mqBaseL'); a?.classList.toggle('hidden', h); b?.classList.toggle('hidden', h); }  // the hidden class, a plain hidden attribute loses to label and input display rules
+// The values the board gives {base}, {name} and {client} (only the ones known so far, the rest stay as typed).
+function mqWords() { return { base: mq.cfg?.baseeff, name: project.name || 'espLadder', client: mq.cfg?.clientId }; }
+function mqttSkillExtra() {
+  const rows = project.tags.filter((t) => t.mqtt).map((t) => `- ${mqttTopicOf(t)}: ${t.type || 'BOOL'}, ${t.mqtt === 'both' ? 'publishes and accepts writes' : t.mqtt === 'sub' ? 'accepts writes' : 'publishes'}`);
+  return `\n\n## This project (added by the editor)\nProgram name: ${project.name || 'espLadder'}\nBase topic: ${mq.cfg?.baseeff || mq.cfg?.base || '(not read from the board yet, use {base})'}\nTags that use MQTT (${rows.length}):\n${rows.join('\n') || '(none yet)'}\n`;
+}
+function openSkillPopup(startId, extra) {
+  const m = $('#fwModal');
+  const opts = SKILLS.map((s) => `<option value="${s.id}" ${s.id === startId ? 'selected' : ''}>${esc(s.title)}</option>`).join('');
+  m.innerHTML = `<div class="dlbox" style="max-width:700px;width:92vw"><h3>Skills for your AI</h3>
+    <p class="muted small">Each skill is a set of instructions that teaches an AI how to write something espLadder understands. Copy one into your AI's chat (or save it as a skill if your AI supports skills), then describe what you need. Skills work with any AI that can follow written instructions.</p>
+    <div class="fg"><label for="skSel">Skill</label><select id="skSel">${opts}</select></div>
+    <p id="skUse" class="small"></p>
+    <textarea id="skText" readonly spellcheck="false" style="width:100%;height:260px;font:12px ui-monospace,Menlo,Consolas,monospace"></textarea>
+    <div class="row"><button class="primary" id="skCopy">Copy</button><button id="skClose">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const show = () => { const s = SKILLS.find((x) => x.id === $('#skSel').value) || SKILLS[0]; $('#skUse').textContent = s.use; $('#skText').value = s.text + (extra && s.id === startId ? extra : ''); $('#skCopy').textContent = 'Copy'; };
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#skClose').onclick = close;
+  $('#skSel').onchange = show;
+  $('#skCopy').onclick = async () => {
+    const t = $('#skText');
+    try { await navigator.clipboard.writeText(t.value); $('#skCopy').textContent = 'Copied'; } catch { t.focus(); t.select(); toast('Press Ctrl+C to copy'); }
+  };
+  show();
+}
+function openAddBoard() {
+  const m = $('#fwModal');
+  m.innerHTML = `<div class="dlbox" style="max-width:640px;width:92vw"><h3>Add a board</h3>
+    <p class="muted small">Ask your AI to write a board definition with the espladder-board-definition skill (give it the board's name or a link to its pinout), then paste the result here. <a href="#" id="abSkill">Need the skill?</a></p>
+    <textarea id="abText" spellcheck="false" placeholder='{ "format": "espladder-board", ... }' style="width:100%;height:230px;font:12px ui-monospace,Menlo,Consolas,monospace"></textarea>
+    <div id="abErr" class="small" style="color:var(--bad);white-space:pre-wrap;margin-top:6px"></div>
+    <div class="row"><button class="primary" id="abAdd">Add board</button><button id="abClose">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#abClose').onclick = close;
+  $('#abSkill').onclick = (e) => { e.preventDefault(); close(); openSkillPopup('espladder-board-definition'); };
+  $('#abAdd').onclick = () => {
+    let def;
+    try { def = JSON.parse($('#abText').value.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch (er) { $('#abErr').textContent = `That is not valid JSON: ${er.message}`; return; }
+    const r = checkBoard(def, boards);
+    if (r.errors.length) { $('#abErr').textContent = r.errors.map((x) => '- ' + x).join('\n'); return; }
+    const mine = savedBoards().filter((b) => b.id !== r.board.id); mine.push(def);
+    try { localStorage.setItem(BOARDS_KEY, JSON.stringify(mine)); } catch { /* storage may be blocked, the project keeps its own copy */ }
+    snap();
+    project.customBoards = (project.customBoards || []).filter((b) => b.id !== r.board.id); project.customBoards.push(def);
+    project.board = r.board.id;
+    close(); changed(); toast(`Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
+  };
+  $('#abText').focus();
+}
+
+// "Add library" popup: a searchable list of the libraries that can be added, each with an Add button.
+function openAddLibrary() {
+  const m = $('#fwModal');
+  const mine = Object.values(project.manifests || {}).filter((x) => !BUILTIN[x.id]);
+  const rows = [
+    ...(board().oled ? [{ man: OLED_MANIFEST, once: true, desc: '128x64 OLED screen: clear, text, numbers, lines, boxes, progress bars, brightness' }] : []),
+    { man: MQTT_MANIFEST, once: true, desc: 'Publish numbers and text to an MQTT broker and read values back (broker set in Controller Properties)' },
+    { man: PULSE_MANIFEST, desc: 'Count pulses and measure frequency, pulse width and period on a GPIO pin (one per signal)' },
+    { man: AIN_MANIFEST, desc: 'Analog input: raw reading, millivolts and scaling to engineering units (one per signal)' },
+    { man: AOUT_MANIFEST, desc: 'PWM or DAC analog output set as a percentage (one per output)' },
+    ...mine.map((man) => ({ man, desc: `From a manifest in this project (${(man.functions || []).length} instructions)` })),
+  ];
+  const has = (id) => (project.libs || []).some((l) => l.id === id);
+  const draw = (q) => {
+    const k = (q || '').trim().toLowerCase();
+    const list = rows.filter((r) => !k || `${r.man.name} ${r.man.id} ${r.desc} ${(r.man.functions || []).map((f) => f.name).join(' ')}`.toLowerCase().includes(k));
+    $('#alRows').innerHTML = list.map((r) => {
+      const added = r.once && has(r.man.id);
+      return `<tr><td><b>${esc(manName(r.man))}</b><div class="muted small">${(r.man.functions || []).length} instructions</div></td><td class="small">${esc(r.desc)}</td><td>${added ? '<span class="muted small">Added</span>' : `<button class="primary" data-al="${esc(r.man.id)}">Add</button>`}</td></tr>`;
+    }).join('') + `<tr><td><b>Your own library</b><div class="muted small">Arduino or PlatformIO</div></td><td class="small">Ask your AI to write a manifest with the espladder-library-manifest skill, then paste it here.</td><td><button data-al="__paste">Paste a manifest...</button> <button data-al="__skill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button></td></tr>`;
+  };
+  m.innerHTML = `<div class="dlbox" style="max-width:720px;width:92vw"><h3>Add a library</h3>
+    <div class="row"><input id="alSearch" placeholder="Search libraries" spellcheck="false" autocomplete="off" style="width:100%"></div>
+    <div style="max-height:52vh;overflow:auto"><table class="libtab" style="width:100%"><tr><th>Library</th><th>What it does</th><th></th></tr><tbody id="alRows"></tbody></table></div>
+    <div class="row"><button id="alClose">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  draw('');
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; m.onclick = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#alClose').onclick = close;
+  $('#alSearch').addEventListener('input', (e) => draw(e.target.value));
+  m.onclick = (e) => {
+    const b = e.target.closest('[data-al]'); if (!b) return;
+    const id = b.dataset.al;
+    if (id === '__paste') { close(); $('#manbox')?.classList.remove('hidden'); if ($('#manText')) { $('#manText').value = ''; $('#manText').focus(); } return; }
+    if (id === '__skill') { close(); openSkillPopup('espladder-library-manifest'); return; }
+    const r = rows.find((x) => x.man.id === id); if (!r) return;
+    addInstance(r.man);
+    draw($('#alSearch').value);
+  };
+  $('#alSearch').focus();
+}
+
+function libOpenPage(i) { tab = 'libview'; libViewIx = i; renderAll(); }
+function libShowManifest(i) {
+  const man = getManifest(project, project.libs[i].id);
+  $('#manbox').classList.remove('hidden'); $('#manText').value = JSON.stringify(man, null, 2);
+}
+function libRemove(i) {
+  const name = project.libs[i].name;
+  const used = []; const walk = (els) => els.forEach((x) => { if (x.t === 'LIB' && x.lib === name) used.push(1); if (Array.isArray(x.legs)) x.legs.forEach(walk); if (Array.isArray(x.elements)) walk(x.elements); });
+  project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
+  if (used.length && !confirm(`${name} is used by ${used.length} instruction(s). Remove anyway? They will show errors.`)) return;
+  snap(); project.libs.splice(i, 1); changed();
+}
+
+async function onLibsClick(e) {
+  const t = e.target.closest('[data-lact]');
+  if (!t) return;
+  const a = t.dataset.lact, i = +t.dataset.i;
+  if (a === 'rowmenu') {
+    const man = getManifest(project, project.libs[i].id), nset = man ? (man.settings || []).length : 0;
+    return menuUnder(t, [
+      { label: 'Open the library page', fn: () => libOpenPage(i) },
+      { label: `Settings (${nset})...`, fn: () => libOpenPage(i), disabled: !nset },
+      { sep: true },
+      { label: 'Show the manifest', fn: () => libShowManifest(i) },
+      { sep: true },
+      { label: 'Remove from this project', danger: true, fn: () => libRemove(i) },
+    ]);
+  }
+  if (a === 'addlib') openAddLibrary();
+  else if (a === 'view') libOpenPage(i);
+  else if (a === 'remove') libRemove(i);
+  else if (a === 'export') libShowManifest(i);
+  else if (a === 'paste') { $('#manbox').classList.remove('hidden'); $('#manText').value = ''; }
+  else if (a === 'manclose') $('#manbox').classList.add('hidden');
+  else if (a === 'manskill') openSkillPopup('espladder-library-manifest');
+  else if (a === 'manok') {
+    try {
+      const m = JSON.parse($('#manText').value);
+      const bad = checkManifest(m);
+      if (bad.length) throw new Error(bad.slice(0, 6).join('; ') + (bad.length > 6 ? `; and ${bad.length - 6} more` : ''));
+      m.settings = m.settings || []; m.include = m.include || []; m.deps = m.deps || [];
+      if (BUILTIN[m.id]) throw new Error('That id is built in');
+      addInstance(m);
+    } catch (err) { toast('Manifest: ' + err.message); }
+
+  }
+}
+
+// Rename a library instance and every instruction that uses it. Returns false when nothing changed.
+function renameInstance(i, value) {
+  const from = project.libs[i].name, to = String(value).trim();
+  if (!to || to === from) return false;
+  if (!/^[A-Za-z_]\w*$/.test(to) || project.libs.some((l) => l.name === to)) { toast('Use a unique name with letters, digits and underscores'); return false; }
+  snap(); project.libs[i].name = to; renameLibInstance(from, to); changed();
+  return true;
+}
+
+async function onLibsChange(e) {
+  const t = e.target;
+  if (t.dataset.iname !== undefined) {
+    if (!renameInstance(+t.dataset.iname, t.value)) renderLibs();
+  } else if (t.dataset.set !== undefined) {
+    const [i, k] = t.dataset.set.split(':'); snap(); project.libs[+i].settings[k] = +t.value; changed();
+  }
+}
+
+// ---------- simulator library hooks and OLED preview ----------
+const oled = { cv: null, ctx: null, size: 0, contrast: 255 };
+function oledEnsure() {
+  if (oled.cv) return;
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 64; c.id = 'oledprev'; c.title = 'OLED preview (simulation)';
+  c.style.cssText = 'position:fixed;right:14px;bottom:14px;width:256px;height:128px;image-rendering:pixelated;background:#000;border:2px solid #556;border-radius:6px;z-index:50';
+  document.body.appendChild(c);
+  oled.cv = c; oled.ctx = c.getContext('2d'); oled.ctx.fillStyle = '#000'; oled.ctx.fillRect(0, 0, 128, 64);
+}
+function oledRemove() { if (oled.cv) { oled.cv.remove(); oled.cv = oled.ctx = null; } }
+// Pulse inputs in simulation follow the input tag on the same GPIO pin (click it in the Tags tab or on a contact).
+const simPulses = new Map();
+function simPulseSetup() {
+  simPulses.clear();
+  (project.libs || []).forEach((l, i) => { if (l.id === 'pulse') simPulses.set(i, Object.assign(new PulseSim(l.settings?.edge ?? 0, l.settings?.filterUs ?? 0), { _pin: l.settings?.pin, _prev: null })); });
+}
+function simPulseSample() {
+  const now = Math.round(performance.now() * 1000);
+  for (const ps of simPulses.values()) {
+    const tg = project.tags.find((t) => t.kind === 'input' && String(t.pin) === String(ps._pin));
+    if (!tg) continue;
+    const level = !!dt[tagSlot(project, tg.name)];
+    if (ps._prev === null) ps._prev = level;
+    else if (level !== ps._prev) { ps._prev = level; ps.onEdge(level, now); }
+  }
+}
+function simLibCall(instIx, fnIx, args) {
+  const inst = project.libs[instIx]; if (!inst) return;
+  const man = getManifest(project, inst.id); const fn = man?.functions[fnIx]; if (!fn) return;
+  if (inst.id === 'mqtt') return fn.id === 'conn' ? 1 : undefined;  // no broker in simulation; MQTT_SUB results are edited in the Tags tab
+  if (inst.id === 'pulse') {
+    const ps = simPulses.get(instIx); if (!ps) return;
+    switch (fn.id) {
+      case 'count': return ps.count | 0;
+      case 'reset': ps.reset(); return;
+      case 'freq': return ps.freq(Math.round(performance.now()), +args[0] || 0);
+      case 'width': return ps.widthUs(+args[0] !== 0);
+      case 'period': return ps.periodUs;
+    }
+    return;
+  }
+  if (inst.id === 'ain') {
+    // no analog signal in simulation: raw/mV results are edited in the Tags tab, scaling is computed from a mid-range reading
+    if (fn.id === 'scale') return ioxScale(2048, +args[0], +args[1], +args[2], +args[3]);
+    return fn.id === 'raw' ? 2048 : fn.id === 'mv' ? 1650 : undefined;
+  }
+  if (inst.id !== 'oled') return;
+  oledEnsure();
+  const g = oled.ctx; g.fillStyle = '#7fd7ff'; g.strokeStyle = '#7fd7ff'; g.lineWidth = 1;
+  const font = ['8px monospace', '11px monospace', '16px monospace'][oled.size] || '8px monospace';
+  g.font = font; g.textBaseline = 'alphabetic';
+  const num = (v) => +v || 0;
+  switch (fn.id) {
+    case 'clear': g.fillStyle = '#000'; g.fillRect(0, 0, 128, 64); break;
+    case 'font': oled.size = Math.max(0, Math.min(2, num(args[0]))); break;
+    case 'text': g.fillText(String(args[2]), num(args[0]), num(args[1])); break;
+    case 'value': { const d = Math.max(0, Math.min(6, num(args[3]))); g.fillText(num(args[2]).toFixed(d), num(args[0]), num(args[1])); break; }
+    case 'line': g.beginPath(); g.moveTo(num(args[0]) + .5, num(args[1]) + .5); g.lineTo(num(args[2]) + .5, num(args[3]) + .5); g.stroke(); break;
+    case 'box': if (num(args[4])) g.fillRect(num(args[0]), num(args[1]), num(args[2]), num(args[3])); else g.strokeRect(num(args[0]) + .5, num(args[1]) + .5, num(args[2]) - 1, num(args[3]) - 1); break;
+    case 'bar': {
+      const [x, y, w, h, v, lo, hi] = args.map(num); g.strokeRect(x + .5, y + .5, w - 1, h - 1);
+      const span = hi - lo; let f = span ? (v - lo) / span : 0; f = Math.max(0, Math.min(1, f)); const fw = Math.floor((w - 4) * f); if (fw > 0) g.fillRect(x + 2, y + 2, fw, h - 4); break;
+    }
+    case 'status': g.fillText('SIM 192.168.0.50 RUN', num(args[0]), num(args[1])); break;
+    case 'contrast': oled.cv.style.opacity = String(0.25 + 0.75 * Math.max(0, Math.min(255, num(args[0]))) / 255); break;
+  }
+}
+
+// ---------- top bar, tabs, modes ----------
+function syncTop() {
+  $('#projName').textContent = (project.name || 'New project') + (project.recovered ? ' (recovered)' : '');
+  renderRecBanner();
+  $('#boardSel').innerHTML = allBoards().map((b) => `<option value="${b.id}" ${b.id === project.board ? 'selected' : ''}>${esc(b.name)}</option>`).join('');
+  $('#modeSeg').value = mode;
+  document.body.dataset.tab = tab;
+  renderProgBar();
+  document.querySelectorAll('#side button[data-tab]').forEach((bt) => bt.classList.toggle('active', bt.dataset.tab === tab));
+  renderSide();
+  ['program', 'tags', 'forces', 'xref', 'libs', 'libview', 'trend'].forEach((n) => $(`#tab-${n}`).classList.toggle('hidden', n !== tab));
+  updatePill();
+}
+function updatePill() {
+  const p = $('#pill');
+  // Forces are never hidden: the status bar names them in every mode, like the FORCED light on a controller.
+  const fp = $('#forcePill'), fsum = forceSummary(project);
+  if (fp) {
+    fp.hidden = !fsum;
+    fp.textContent = fsum ? `FORCED, ${fsum}` : '';
+    fp.className = 'pill ' + (fsum && forcesOn(project) ? 'forced' : '');
+    fp.title = fsum ? 'Tags are being held at a value whatever the program does. Click to open the Forces page.' : '';
+  }
+  if (mode === 'live') {
+    const ps = { pushing: ' \u00B7 pushing...', pending: ' \u00B7 changes not loaded, press Download', errors: ' \u00B7 fix errors before Download', layout: ' \u00B7 differs from device, press Download', failed: ' \u00B7 push failed' }[pushState] || ' \u00B7 in sync';
+    p.textContent = live.ok ? `Online ${live.run ? 'RUN' : 'STOP'}${ps}` : 'Device offline';
+    p.className = 'pill ' + (live.ok && !['errors', 'failed'].includes(pushState) ? 'ok' : 'bad');
+    p.title = live.ok ? `Scan ${live.scan}. Press Download to load edits into the running device without stopping it.` : '';
+  }
+  else if (mode === 'sim') { p.textContent = 'Simulating \u25BE'; p.className = 'pill ok'; }
+  else { const r = compileResult; p.textContent = (!r ? '' : r.ok ? (r.warnings.length ? `Compiles, ${r.warnings.length} warning${r.warnings.length > 1 ? 's' : ''}` : 'Compiles') : `${r.errors.length} error${r.errors.length > 1 ? 's' : ''}`) + ' \u25BE'; p.className = 'pill ' + (r && r.ok ? 'ok' : 'bad'); }
+  // Any error line in the Console turns the status red, whatever the mode
+  const ce = con.lines.filter((l) => l.level === 'error').length;
+  if (ce) { p.className = 'pill bad'; p.textContent = p.textContent.replace(/ \u25BE$/, '') + ` \u00B7 ${ce} console error${ce > 1 ? 's' : ''} \u25BE`; }
+}
+
+// Back button (top left of the work area): returns to the page you were on before the current one
+let lastTab = null; const tabStack = [];
+function goBack() {
+  let t = tabStack.pop();
+  while (t === tab && tabStack.length) t = tabStack.pop();
+  lastTab = t || 'program'; tab = lastTab; renderAll();
+}
+function renderAll() {
+  if (tab !== lastTab) { if (lastTab !== null && lastTab !== tab) { tabStack.push(lastTab); if (tabStack.length > 20) tabStack.shift(); } lastTab = tab; }
+  $('#btnBack')?.classList.toggle('hidden', tab === 'program');
+  syncTop();
+  syncLists();
+  if (tab === 'program') renderProgram();
+  else if (tab === 'tags') renderTags();
+  else if (tab === 'forces') renderForces();
+  else if (tab === 'xref') renderXref();
+  else if (tab === 'trend') trendUI.render();
+  else if (tab === 'libview') libView.render(libViewIx);
+  else {
+    renderLibs();
+  }
+  fitPalette();
+}
+
+// Online mode: show each program's own run time (without the programs it calls) on its chip. The board measures it
+// with two clock reads per program run, so it costs the scan almost nothing.
+function updateProgTimes() {
+  document.querySelectorAll('#progbar .progchip').forEach((c) => {
+    const i = +c.dataset.pi, el = c.querySelector('.pt');
+    if (!el) return;
+    const on = mode === 'live' && liveProg && liveProg.us[i] !== undefined;
+    el.textContent = on ? `${liveProg.us[i]} us` : '';
+    el.title = on ? `Own run time of this program, last scan. Longest ${liveProg.max[i] ?? '?'} us. Programs it calls are not counted here.` : '';
+  });
+}
+function stopTimers() { clearInterval(simTimer); clearInterval(liveTimer); simTimer = liveTimer = null; }
+
+async function pollLive() {
+  if (polling) return;
+  polling = true;
+  try {
+    const s = await dev.getState(project.deviceHost);
+    live = { ok: true, run: s.run, scan: `${s.scanUs} us (avg ${s.avgUs ?? '?'}, max ${s.scanMaxUs})${s.over ? `, ${s.over} overrun${s.over === 1 ? '' : 's'}` : ''}` };
+    liveProg = s.pus ? { us: s.pus, max: s.pmax || [] } : null;
+    updateProgTimes();
+    if (s.data !== lastBits) { lastBits = s.data; dev.decodeTable(s.data, dt); refreshRungs(); if (tab === 'tags') refreshValues(); }
+  } catch { live.ok = false; }
+  polling = false;
+  updatePill();
+}
+
+const simHooks = { libCall: (i, f, a) => simLibCall(i, f, a) };
+function setMode(m) {
+  stopTimers(); trendUI.reset(); liveProg = null;
+  if (m !== 'sim') oledRemove(); else { oled.size = 0; oled.contrast = 255; }
+  if (m === 'live' && HOSTED) { toast('Online mode needs the local app at http://localhost:9091'); m = 'edit'; }
+  if (m === 'sim') {
+    if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Cannot simulate: the program has errors'); m = 'edit'; }
+    else {
+      simPkg = parsePackage(compileResult.bytes);
+      initTable(simPkg, dt);
+      applyForces(dt, forceSlots(project));
+      simRt = createRuntime(simPkg);
+      simLast = performance.now();
+      simPulseSetup();
+      if (project.libs.some((l) => l.id === 'oled')) { oledEnsure(); oled.ctx.fillStyle = '#000'; oled.ctx.fillRect(0, 0, 128, 64); }
+      simTimer = setInterval(() => {
+        // run as many scans as real time allows so timers keep true time
+        const now = performance.now(), elapsed = Math.min(Math.max(now - simLast, 1), 250);
+        simLast = now;
+        const n = Math.max(1, Math.round(elapsed / simPkg.scanMs)), ms = Math.max(1, Math.round(elapsed / n));
+        simPulseSample();
+        const fs = forceSlots(project);  // same two places as the firmware scan task: before the scan and before the outputs
+        for (let i = 0; i < n; i++) {
+          applyForces(dt, fs);
+          scan(simPkg, dt, simRt, ms, simHooks);
+          applyForces(dt, fs);
+          trendUI.simSample(Math.round((now - (n - 1 - i) * ms) * 1000));
+        }
+        refreshRungs();
+        if (tab === 'tags') refreshValues();
+      }, 50);
+    }
+  } else if (m === 'live') {
+    dt.fill(0); lastBits = '';
+    syncDeviceState();
+    pollLive();
+    liveTimer = setInterval(pollLive, 250);
+  }
+  mode = m;
+  sel = null;
+  $('#btnDownload').title = m === 'live' ? 'Compile and load your changes into the running ESP32 (values and timers are kept)' : 'Compile and send the program to the ESP32';
+  renderAll();
+}
+
+// Hosted pages cannot trigger downloads, so Save and Open work through a text box there.
+function showJsonBox() {
+  let box = $('#jsonbox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'jsonbox';
+    box.className = 'card jsonbox';
+    box.innerHTML = '<h3>Project file</h3><p class="muted small">Copy this text to keep your project, or paste a saved project here and load it.</p><textarea id="jsonText" spellcheck="false"></textarea><div class="row"><button id="jsonCopy">Copy</button><button id="jsonLoad" class="primary">Load from text</button><button id="jsonClose">Close</button></div>';
+    $('main').prepend(box);
+    $('#jsonClose').addEventListener('click', () => box.remove());
+    $('#jsonCopy').addEventListener('click', async () => {
+      const t = $('#jsonText');
+      try { await navigator.clipboard.writeText(t.value); toast('Copied'); } catch { t.select(); toast('Press Ctrl+C to copy'); }
+    });
+    $('#jsonLoad').addEventListener('click', () => { if (loadText($('#jsonText').value)) box.remove(); });
+  }
+  $('#jsonText').value = JSON.stringify(project, null, 2);
+}
+
+
+// ---------- File menu ----------
+function renameProject() {
+  const n = prompt('Project name', project.name || '');
+  if (n === null) return;
+  snap(); project.name = n.trim() || 'New project'; persist(); renderAll();
+}
+function newProjectFile() {
+  if (!confirm('Start a new project? Unsaved changes in the current one are lost (Undo can bring them back).')) return;
+  snap(); project = emptyProject(board()); sel = null; tab = 'program'; changed(); toast('New project');
+}
+async function saveAsFile() {
+  if (HOSTED) return showJsonBox();
+  const base = (project.name || 'project').replace(/[^\w.-]+/g, '_') + (project.recovered ? '-recovered' : '');
+  const text = JSON.stringify(project, null, 2);
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await window.showSaveFilePicker({ suggestedName: `${base}.ladder.json`, types: [{ description: 'Ladder project', accept: { 'application/json': ['.json'] } }] });
+      const w = await h.createWritable(); await w.write(text); await w.close();
+      // a recovered project keeps its own name: the '-recovered' in the file name is only there so it cannot replace the original file
+      const nm = h.name.replace(/\.ladder\.json$|\.json$/i, '');
+      project.name = (project.recovered ? nm.replace(/-recovered$/, '') : nm) || project.name; persist(); renderAll(); toast('Saved ' + h.name);
+    } catch (e) { if (e.name !== 'AbortError') toast('Could not save: ' + e.message); }
+    return;
+  }
+  const n = prompt('Save as (file name)', base);
+  if (n === null || !n.trim()) return;
+  project.name = n.trim(); persist(); renderAll(); saveFile();
+}
+const themeNow = () => document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+const themeApply = (t) => { document.documentElement.dataset.theme = t; };
+// Preferences popup: theme and the saved download confirmations
+// ---------- Help popup (error and message catalog, js/help.js) ----------
+function goHelp(go) {
+  if (go === 'fw') openSection('Firmware (build and flash)');
+  else if (go === 'wifi') openSection('ESP32 over WiFi');
+  else if (go === 'tags') { tab = 'tags'; renderAll(); }
+  else if (go === 'libs') { tab = 'libs'; renderAll(); }
+  else if (go === 'prefs') openPrefs();
+  else if (go === 'mqtt') openSection('MQTT');
+}
+function openHelp(id) {
+  const m = $('#helpModal');
+  const groups = [...new Set(HELP.map((h) => h.group))];
+  m.innerHTML = `<div class="dlbox helpbox"><div class="helphead"><h3>Help</h3><button id="hpClose" class="ico" title="Close" aria-label="Close">&times;</button></div>
+    <div class="muted small">Getting started, what the Console messages mean and what to do, and how some settings work. Click Help or (error N) in the Console to land on the right entry.</div>
+    <h4>Getting started</h4>
+    ${START.map((x) => `<div class="helpitem startitem" id="help-${x.id}" data-id="${x.id}"><b>${esc(x.title)}</b>${(x.paras || []).map((t) => `<p>${esc(t)}</p>`).join('')}${x.steps ? `<ol>${x.steps.map((t) => `<li>${esc(t)}</li>`).join('')}</ol>` : ''}${x.tip ? `<p class="muted"><i>${esc(x.tip)}</i></p>` : ''}</div>`).join('')}
+    ${groups.map((g) => `<h4>${esc(g)}</h4>` + HELP.filter((h) => h.group === g && h.id !== 'err-n').map((h) => `<div class="helpitem" id="help-${h.id}" data-id="${h.id}"><b>${esc(h.title)}</b><p>${esc(h.what)}</p>${h.fix ? `<p><i>What to do:</i> ${esc(h.fix)}</p>` : ''}${h.go ? `<button data-go="${h.go}">${esc(GO_LABEL[h.go])}</button>` : ''}</div>`).join('')).join('')}</div>`;
+  m.classList.remove('hidden');
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; };
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#hpClose').onclick = close;
+  m.onclick = (e) => { const b = e.target.closest('button[data-go]'); if (b) { close(); goHelp(b.dataset.go); } };
+  const hit = id ? m.querySelector('#help-' + id) : null;
+  if (hit) { hit.classList.add('hit'); hit.scrollIntoView({ block: 'start' }); }
+}
+
+function openPrefs() {
+  const m = $('#prefModal');
+  const dark = themeNow() === 'dark';
+  const skE = dlSkipped('edit'), skL = dlSkipped('live');
+  m.innerHTML = `<div class="dlbox"><h3>Preferences</h3>
+    <div class="fg"><span class="lbl">Theme</span><span class="inl"><label><input type="radio" name="pfTheme" value="light" ${dark ? '' : 'checked'}> Day</label> <label><input type="radio" name="pfTheme" value="dark" ${dark ? 'checked' : ''}> Night</label></span>
+      <span class="lbl">Reminder, Edit mode</span><span class="inl"><button id="pfDlE" ${skE ? '' : 'disabled'}>Turn back on</button><span class="muted small">${skE ? 'Off' : 'On: full downloads ask first'}</span></span>
+      <span class="lbl">Reminder, Online mode</span><span class="inl"><button id="pfDlL" ${skL ? '' : 'disabled'}>Turn back on</button><span class="muted small">${skL ? 'Off' : 'On: Online downloads ask first'}</span></span></div>
+    <div class="row"><button id="pfClose" class="primary">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; };
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#pfClose').onclick = close;
+  m.querySelectorAll('input[name="pfTheme"]').forEach((r) => r.addEventListener('change', () => {
+    themeApply(r.value); try { localStorage.setItem('esp32-ladder-theme', r.value); } catch { /* ignore */ } refreshRungs();
+  }));
+  $('#pfDlE').onclick = () => { dlSetSkip(false, 'edit'); toast('Full downloads will ask first again'); openPrefs(); };
+  $('#pfDlL').onclick = () => { dlSetSkip(false, 'live'); toast('Online downloads will ask first again'); openPrefs(); };
+}
+// ---------- menu bar ----------
+// Everything the app can do has a home here, so nothing is reachable only by right-click or by a tooltip.
+// The toolbar keeps the things you reach for constantly (Download, Run, Stop, mode, the common instructions);
+// the menus name them too, with their shortcuts.
+const menuAt = (id, items) => menuUnder($(id), items);
+// Row menus in tables and cards use this: the menu hangs under the button that opened it.
+function menuUnder(el, items) { if (!el) return; const r = el.getBoundingClientRect(); openMenu(items, r.left, r.bottom + 4); }
+
+function openFileMenu() {
+  menuAt('#btnFile', [
+    { label: 'New project', fn: newProjectFile },
+    { label: 'Open...', fn: () => (HOSTED ? showJsonBox() : $('#fileIn').click()) },
+    { label: 'Save (Ctrl+S)', fn: saveFile },
+    { label: 'Save As...', fn: saveAsFile },
+    { sep: true },
+    { label: 'Import and Export', sub: [
+      { label: 'Import a project file...', fn: () => (HOSTED ? showJsonBox() : $('#fileIn').click()) },
+      { label: 'Export the project to a file...', fn: saveAsFile },
+      { label: 'Export firmware .bin...', fn: () => openSection('Export'), disabled: HOSTED },
+    ] },
+    { sep: true },
+    { label: 'Rename project...', fn: renameProject },
+    { sep: true },
+    { label: 'Preferences...', fn: openPrefs },
+  ]);
+}
+
+function openEditMenu() {
+  const rungSel = !!sel && sel.kind === 'rung';
+  const elSel = !!sel && sel.kind === 'el';
+  const n = rungSel ? Math.abs(sel.b - sel.a) + 1 : 0;
+  const many = n > 1 ? 's' : '';
+  menuAt('#btnEdit', [
+    { label: 'Undo (Ctrl+Z)', fn: () => undo(false), disabled: !undoStack.length },
+    { label: 'Redo (Ctrl+Y)', fn: () => undo(true), disabled: !redoStack.length },
+    { sep: true },
+    { label: `Cut rung${many}`, fn: () => copyRungs(true), disabled: !ed() || !rungSel },
+    { label: `Copy rung${many}`, fn: () => copyRungs(false), disabled: !ed() || !rungSel },
+    { label: 'Paste rungs below', fn: pasteRungs, disabled: !ed() || !rungClip.length || !rungSel },
+    { label: `Delete rung${many}`, fn: deleteRungs, disabled: !ed() || !rungSel, danger: true },
+    { sep: true },
+    { label: 'Delete instruction', fn: deleteSelected, disabled: !ed() || !elSel, danger: true },
+    { sep: true },
+    { label: 'Select the whole rung', fn: () => { if (sel && sel.path) { sel = { kind: 'rung', a: +sel.path.slice(1).split('.')[0], b: +sel.path.slice(1).split('.')[0] }; renderAll(); } }, disabled: !elSel },
+  ]);
+}
+
+function openViewMenu() {
+  const go = (t) => ({ label: TAB_NAMES[t], check: tab === t, fn: () => goTab(t) });
+  const dark = themeNow() === 'dark';
+  const setTheme = (v) => { themeApply(v); try { localStorage.setItem('esp32-ladder-theme', v); } catch { /* storage may be blocked */ } refreshRungs(); };
+  menuAt('#btnView', [
+    go('program'), go('tags'), go('forces'), go('xref'), go('trend'), go('libs'),
+    { sep: true },
+    { label: 'Console (Ctrl+`)', check: con.open, fn: () => { con.open = !con.open; renderConsole(); armConsoleHide(); } },
+    { sep: true },
+    { label: 'Day', check: !dark, fn: () => setTheme('light') },
+    { label: 'Night', check: dark, fn: () => setTheme('dark') },
+  ]);
+}
+
+// The Insert menu holds every instruction, the common ones included, even though those also sit on the
+// toolbar. The group lists (timers, counters, compare, math, other, library) live only here.
+// The functions of every library in the project, grouped by library. Used by the Insert menu and the
+// toolbar's Library list, so both show the same thing.
+function libraryItems() {
+  const items = [], seen = new Set();
+  for (const inst of project.libs) {
+    if (seen.has(inst.id)) continue; seen.add(inst.id);
+    const man = getManifest(project, inst.id);
+    if (!man) continue;
+    const names = project.libs.filter((l) => l.id === inst.id).map((l) => l.name);
+    items.push({ label: `${esc(manName(man))} <span class="muted">${esc(names.join(', '))}</span>`,
+      sub: man.functions.map((f) => ({ label: `${esc(f.name)}&nbsp; <span class="muted">${esc(f.label || '')}</span>`, fn: () => insertInstr('LIB', newLibElement(inst, f)), dr: { type: 'LIB', mk: () => newLibElement(inst, f), name: f.name } })) });
+  }
+  if (!items.length) items.push({ label: 'No libraries yet. Open the Libraries tab to add one.', fn: () => goTab('libs') });
+  return items;
+}
+// The instruction list. The group families are submenus, so the menu stays short enough to read.
+function insertItems(withCommon) {
+  const on = ed() && tab === 'program';
+  const one = (t) => ({ label: `<b>${t}</b>&nbsp; ${INSTR_NAMES[t]}`, fn: () => insertInstr(t), dr: { type: t }, disabled: !on });
+  const group = (g) => ({ label: g[0].toUpperCase() + g.slice(1), disabled: !on, sub: GROUPS[g].map(one) });
+  const items = [];
+  if (withCommon) {
+    items.push({ label: '<b>Rung</b>&nbsp; add a rung', fn: () => insertInstr('RUNG'), dr: { type: 'RUNG' }, disabled: !on });
+    items.push({ label: '<b>BR</b>&nbsp; Branch', fn: () => insertInstr('BR'), dr: { type: 'BR' }, disabled: !on });
+    items.push({ sep: true });
+    for (const t of ['XIC', 'XIO', 'OTE', 'OTL', 'OTU']) items.push(one(t));
+    items.push({ sep: true });
+  }
+  for (const g of ['timer', 'counter', 'compare', 'math', 'other']) items.push(group(g));
+  items.push({ sep: true }, { label: 'Library functions', disabled: !on, sub: libraryItems() });
+  return items;
+}
+
+function openInsertMenu() { menuAt('#btnInsert', insertItems(true)); }
+
+function openControllerMenu() {
+  const m = (v, label) => ({ label, check: mode === v, fn: () => { $('#modeSeg').value = v; setMode(v); } });
+  const nForced = forceArr(project).length;
+  menuAt('#btnCtl', [
+    { label: 'Download', fn: download, disabled: HOSTED },
+    { label: 'Run', fn: () => runStop(true), disabled: HOSTED },
+    { label: 'Stop', fn: () => runStop(false), disabled: HOSTED, danger: true },
+    { sep: true },
+    m('edit', 'Edit mode'), m('sim', 'Simulate'), m('live', 'Online'),
+    { sep: true },
+    { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); }, disabled: HOSTED },
+    { label: 'Read program from controller...', fn: readFromController, disabled: HOSTED },
+    { sep: true },
+    { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => setForcesOn(!forcesOn(project)), disabled: !nForced },
+    { label: 'Force list...', fn: () => goTab('forces') },
+    { label: 'Remove all forces', fn: () => { if (nForced && confirm(`Remove all ${nForced} forces?`)) { snap(); clearAllForces(project); forceChanged('All forces removed'); } }, disabled: !nForced, danger: true },
+    { sep: true },
+    { label: 'Properties...', fn: openDevice },
+    { label: 'Network settings...', fn: () => openSection('Network'), disabled: HOSTED },
+    { label: 'Firmware: build and upload...', fn: () => openSection('Firmware (build and flash)'), disabled: HOSTED },
+    { label: 'Export firmware .bin...', fn: () => openSection('Export'), disabled: HOSTED },
+  ]);
+}
+
+function openHelpMenu() {
+  menuAt('#btnHelp', [
+    { label: 'Getting started', fn: () => openHelp('gs-what') },
+    { label: 'Help topics', fn: () => openHelp() },
+    { sep: true },
+    { label: 'Skills for your AI...', fn: () => openSkillPopup('espladder-program-writer') },
+  ]);
+}
+
+function saveFile() {
+  if (HOSTED) return showJsonBox();
+  const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${project.name.replace(/[^\w.-]+/g, '_') || 'project'}${project.recovered ? '-recovered' : ''}.ladder.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function loadText(text) {
+  try {
+    const p = JSON.parse(text);
+    if (p.format !== 'esp32-ladder' || !(Array.isArray(p.rungs) || Array.isArray(p.programs)) || !Array.isArray(p.tags)) throw new Error('not a ladder project');
+    snap(); project = adopt(p); project.libs = project.libs || []; sel = null; changed();
+    toast('Project loaded');
+    return true;
+  } catch (e) { toast('Could not open that project: ' + e.message); return false; }
+}
+function openFile(file) {
+  const rd = new FileReader();
+  rd.onload = () => loadText(rd.result);
+  rd.readAsText(file);
+}
+
+// ---------- instruction groups and the parameter dialog ----------
+const GROUPS = {
+  timer: ['TON', 'TOF', 'RTO'],
+  counter: ['CTU', 'CTD', 'RES'],
+  compare: ['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'],
+  math: ['ADD', 'SUB', 'MUL', 'DIV', 'MOV', 'CLR'],
+  other: ['ONS', 'JSR', 'RET'],
+};
+function syncTopH() { const t = $('#topwrap'); if (t) document.documentElement.style.setProperty('--topH', t.getBoundingClientRect().height + 'px'); }
+function fitPalette() {
+  const p = $('#palette');
+  if (!p) return;
+  const show = ed() && tab === 'program';
+  p.classList.toggle('hidden', !show);
+  if (!show) { syncTopH(); return; }
+  p.classList.remove('narrow');
+  if (p.scrollWidth > p.clientWidth + 1) p.classList.add('narrow');
+  syncTopH();
+}
+window.addEventListener('resize', () => { fitPalette(); syncTopH(); });
+function onPaletteGroup(e) {
+  const b = e.target.closest('[data-grp]');
+  if (!b || !ed()) return;
+  const r = e.forceRect || b.getBoundingClientRect();
+  // More shows the same grouped list as the Insert menu, without the common instructions that are
+  // already buttons on the bar beside it.
+  if (b.dataset.grp === 'more') return openMenu(insertItems(false), r.left, r.bottom + 4);
+  if (b.dataset.grp === 'lib') return openMenu(libraryItems(), r.left, r.bottom + 4);
+  openMenu(GROUPS[b.dataset.grp].map((t) => ({ label: `<b>${t}</b>&nbsp; ${INSTR_NAMES[t]}`, fn: () => insertInstr(t), dr: { type: t } })), r.left, r.bottom + 4);
+}
+
+// Small popup with one input (used for renaming a program and for a timer interval).
+function miniPrompt(x, y, title, value, cb, isNumber) {
+  document.getElementById('tagdlg')?.remove();
+  const d = document.createElement('div');
+  d.id = 'tagdlg';
+  d.className = 'tagdlg';
+  d.innerHTML = `<h4>${esc(title)}</h4><input ${isNumber ? 'type="number" min="1"' : 'type="text"'} value="${esc(value)}" spellcheck="false" autocomplete="off"><div class="row"><button class="primary" data-a="ok">OK</button></div>`;
+  d.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 270))}px`;
+  d.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 140))}px`;
+  const inp = d.querySelector('input');
+  let done = false;
+  const close = (ok) => { if (done) return; done = true; document.removeEventListener('pointerdown', away, true); d.remove(); if (ok) cb(inp.value.trim()); };
+  const away = (ev) => { if (!d.contains(ev.target)) close(false); };
+  d.addEventListener('click', (ev) => { if (ev.target.dataset.a === 'ok') close(true); });
+  d.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); close(true); } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(false); } });
+  document.body.appendChild(d);
+  setTimeout(() => document.addEventListener('pointerdown', away, true));
+  inp.focus(); inp.select();
+}
+
+function ensureTagFor(field, value) {
+  value = value.trim();
+  if (!value || !validName(value) || tagByName(project, value) || project.tags.length >= DT_SIZE) return;
+  return value;
+}
+
+// Edit all parameters of a box instruction (compare, math, timer, counter, JSR ...) in one popup.
+function openParamDialog(path) {
+  document.getElementById('tagdlg')?.remove();
+  const el = getEl(project, path);
+  if (!el || el.t === 'BR' || !ed()) return;
+  const group = Object.values(GROUPS).find((g) => g.includes(el.t)) || [el.t];
+  const hit = document.querySelector(`.elhit[data-path="${path}"]`);
+  const r = hit ? hit.getBoundingClientRect() : { left: 200, bottom: 200 };
+  const cur = project.programs[project.active];
+  const d = document.createElement('div');
+  d.id = 'tagdlg';
+  d.className = 'tagdlg';
+  const isTC = () => ['TON', 'TOF', 'RTO', 'CTU', 'CTD', 'RES'].includes(el.t);
+  // library functions: fields come from the manifest (arg0, arg1 ... and the result tag)
+  const libInfo = () => (el.t === 'LIB' ? resolveLib(project, el) : null);
+  const fieldsOf = () => {
+    if (el.t !== 'LIB') return INSTR[el.t];
+    const r = libInfo();
+    return r.error ? [] : [...r.fn.args.map((_, i) => `arg${i}`), ...(r.fn.ret ? ['ret'] : [])];
+  };
+  const libRow = (f) => {
+    const r = libInfo();
+    const i = f === 'ret' ? -1 : +f.slice(3);
+    const a = i >= 0 ? r.fn.args[i] : null;
+    const label = a ? `${esc(a.label || a.name)} <span class="muted">${a.unit ? esc(a.unit) : a.type}</span>` : `Result tag <span class="muted">${r.fn.ret}</span>`;
+    const val = a ? el.args?.[i] ?? '' : el.ret ?? '';
+    const list = a ? (a.type === 'string' ? '' : 'data-sug="op"') : 'data-sug="tag"';
+    if (a && a.choices) {
+      const cur = String(val);
+      const opts = a.choices.map((c) => `<option value="${esc(c.v)}" ${String(c.v) === cur ? 'selected' : ''}>${esc(c.t)}</option>`).join('');
+      return `<label class="prow"><span>${label}</span><select data-f="${f}">${cur !== '' && !a.choices.some((c) => String(c.v) === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (tag or value)</option>` : ''}${opts}</select><small class="perr muted" data-e="${f}">${esc(a.help || '')}</small></label>`;
+    }
+    return `<label class="prow"><span>${label}</span><input data-f="${f}" ${list} value="${esc(val)}" autocomplete="off" spellcheck="false"><small class="perr muted" data-e="${f}"></small></label>`;
+  };
+  const libHint = (f, v) => {
+    const r = libInfo();
+    if (f === 'ret') {
+      if (v && !tagByName(project, v) && validName(v)) return 'New tag, it will be created';
+      if (v && !tagByName(project, v) && !/^[A-Za-z_]\w*\.\w+$/.test(v)) return 'Not a valid tag name';
+      return '';
+    }
+    const a = r.fn.args[+f.slice(3)];
+    const h = a.help || '';
+    if (!v) return a.default === '' || a.default === undefined ? 'Needed' : h;
+    if (a.type === 'string') return /^".*"$/.test(v) ? h : 'Text goes in quotes, like "Hello"';
+    const q = parseRef(project, v);
+    return q.error ? q.error.replace(/^uses /, '') : h;
+  };
+  const hints = () => {
+    for (const f of fieldsOf()) {
+      const node = d.querySelector(`[data-e="${f}"]`);
+      if (!node) continue;
+      const v = (el.t === 'LIB' ? (f === 'ret' ? el.ret : el.args?.[+f.slice(3)]) : el[f] ?? '').toString().trim();
+      let msg = '';
+      if (el.t === 'LIB') { node.textContent = libHint(f, v); continue; }
+      if (f === 'tag') {
+        const t = v ? tagByName(project, v) : null;
+        if (v && !t && validName(v)) msg = 'New tag, it will be created';
+        else if (v && !t) msg = 'Not a valid tag name';
+        else if (t && isTC()) {
+          const need = el.t === 'RES' ? ['TIMER', 'COUNTER'] : [TIMERS.includes(el.t) ? 'TIMER' : 'COUNTER'];
+          if (!need.includes(t.type || 'BOOL')) msg = `Needs a ${need.join(' or ').toLowerCase()} tag, this is ${(t.type || 'BOOL')}`;
+        } else if (t && el.t === 'ONS' && (t.type || 'BOOL') !== 'BOOL') msg = 'Needs a BOOL memory tag';
+      } else if (v) {
+        const q = parseRef(project, v);
+        if (q.error && /unknown tag/.test(q.error) && f === 'dest' && validName(v)) msg = 'New integer tag, it will be created';
+        else if (q.error) msg = q.error.replace(/^uses /, '');
+        else if (f === 'dest' && q.kind === 'const') msg = 'Destination must be a tag';
+      }
+      node.textContent = msg;
+    }
+    const pre = d.querySelector('[data-f="@preset"]');
+    if (pre) { const t = tagByName(project, (el.tag || '').trim()); const ok = t && ['TIMER', 'COUNTER'].includes(t.type); pre.disabled = !ok; if (ok && document.activeElement !== pre) pre.value = t.preset ?? 0; }
+  };
+  const draw = () => {
+    const rows = fieldsOf().map((f) => {
+      if (el.t === 'LIB') return libRow(f);
+      if (f === 'prog') return `<label class="prow"><span>Program to run</span><select data-f="prog"><option value="">choose...</option>${project.programs.filter((p) => p !== cur).map((p) => `<option ${el.prog === p.name ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>`;
+      return `<label class="prow"><span>${PARAM_LABEL[f]}</span><input data-f="${f}" data-sug="${f === 'tag' || f === 'dest' ? 'tag' : 'op'}" value="${esc(el[f] ?? '')}" autocomplete="off" spellcheck="false"><small class="perr muted" data-e="${f}"></small></label>`;
+    }).join('');
+    const pre = ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(el.t) ? `<label class="prow"><span>${TIMERS.includes(el.t) ? 'Preset (ms)' : 'Preset (counts)'}</span><input type="number" data-f="@preset"></label>` : '';
+    const lr = libInfo();
+    const sameInst = lr && !lr.error ? project.libs.filter((l) => l.id === lr.inst.id) : [];
+    const head = lr ? (lr.error ? `<h4>LIB <span class="muted">${esc(lr.error)}</span></h4>` : `<h4>${esc(lr.fn.name)} <span class="muted">${esc(lr.fn.label || '')}</span></h4>
+      <label class="prow"><span>Device</span><input data-f="lib" data-sug="list" data-sug-list="${esc(JSON.stringify(sameInst.map((l) => ({ v: l.name, k: manName(lr.man) }))))}" value="${esc(el.lib)}" autocomplete="off" spellcheck="false"><small class="perr muted" data-e="lib">which ${esc(manName(lr.man))} to use</small></label><datalist id="dlgLibs">${sameInst.map((l) => `<option value="${esc(l.name)}">`).join('')}</datalist>
+      <label class="prow"><span>Instruction</span><input data-f="fn" data-sug="list" data-sug-list="${esc(JSON.stringify(lr.man.functions.map((f) => ({ v: f.name, k: f.label || '' }))))}" value="${esc(lr.fn.name)}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"></label><datalist id="dlgFns">${lr.man.functions.map((f) => `<option value="${esc(f.name)}">${esc(f.label || '')}</option>`).join('')}</datalist>`)
+      : `<h4>${el.t} <span class="muted">${esc(INSTR_NAMES[el.t])}</span></h4>`;
+    d.innerHTML = `${head}
+      ${group.length > 1 && !['JSR', 'RET'].includes(el.t) ? `<label class="prow"><span>Instruction</span><input data-f="t" value="${el.t}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"><small class="perr muted" data-e="t">${esc(INSTR_NAMES[el.t])}</small></label>` : ''}
+      ${rows}${pre}
+      <div class="row"><button class="primary" data-a="ok">OK</button></div>`;
+    hints();
+  };
+  draw();
+  d.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 270))}px`;
+  let closed = false;
+  const close = () => { if (closed) return; closed = true; document.removeEventListener('pointerdown', away, true); d.remove(); renderAll(); };
+  const away = (ev) => { if (!d.contains(ev.target) && !ev.target.closest('#tagsug') && !ev.target.closest('#dlgsug')) close(); };
+  d.addEventListener('input', (e) => { // live hints while typing
+    const f = e.target.dataset.f;
+    if (el.t === 'LIB' && /^(arg\d+|ret)$/.test(f || '')) { if (f === 'ret') el.ret = e.target.value; else { el.args = el.args || []; el.args[+f.slice(3)] = e.target.value; } hints(); return; }
+    if (f && !f.startsWith('@') && f !== 't' && f !== 'prog' && f !== 'fn' && f !== 'lib') { el[f] = e.target.value; hints(); }
+  });
+  d.addEventListener('change', (e) => {
+    const f = e.target.dataset.f;
+    if (!f) return;
+    snap();
+    if (el.t === 'LIB' && (f === 'lib' || f === 'fn' || f === 'ret' || /^arg\d+$/.test(f))) {
+      if (f === 'lib') {
+        const lr0 = libInfo(), nm = e.target.value.trim(), ni = project.libs.find((l) => l.name === nm);
+        if (!ni || !lr0 || lr0.error || ni.id !== lr0.inst.id) { toast(`Pick one of: ${project.libs.filter((l) => lr0 && !lr0.error && l.id === lr0.inst.id).map((l) => l.name).join(', ')}`); e.target.value = el.lib; return; }
+        el.lib = nm; changed(); draw(); return;
+      }
+      if (f === 'fn') {
+        const lr = libInfo();
+        const nv = e.target.value.trim().toUpperCase();
+        const nf = lr.man.functions.find((x) => x.name === nv || x.id.toUpperCase() === nv);
+        if (!nf) { toast(`${lr.man.name} has no instruction ${nv}`); e.target.value = lr.fn.name; return; }
+        setLibFn(el, nf);
+        draw();
+        d.querySelector('[data-f="fn"]')?.focus();
+      } else if (f === 'ret') {
+        const v = e.target.value.trim();
+        el.ret = v;
+        if (v && validName(v) && !tagByName(project, v) && project.tags.length < DT_SIZE) {
+          const ty = libInfo().fn.ret === 'float' ? 'REAL' : libInfo().fn.ret === 'bool' ? 'BOOL' : 'INT';
+          project.tags.push({ ...newTag(project, 'memory', ty), name: v });
+          toast(`Created ${ty} tag ${v}`);
+        }
+      } else { el.args = el.args || []; el.args[+f.slice(3)] = e.target.value.trim(); }
+      changed();
+      hints();
+      return;
+    }
+    if (f === 't') {
+      const nv = e.target.value.trim().toUpperCase();
+      if (!TYPE_LIST.includes(nv)) { toast(`Unknown instruction ${nv}`); e.target.value = el.t; return; }
+      setInstrType(el, nv);
+      draw();
+      d.querySelector('[data-f="t"]')?.focus();
+    } else if (f === '@preset') {
+      const t = tagByName(project, (el.tag || '').trim());
+      if (t) t.preset = Math.trunc(+e.target.value) || 0;
+    } else if (f === 'prog') el.prog = e.target.value;
+    else {
+      const v = e.target.value.trim();
+      el[f] = v;
+      const mk = ensureTagFor(f, v);
+      if (mk && f === 'tag') {
+        const type = TIMERS.includes(el.t) || el.t === 'RES' ? 'TIMER' : COUNTERS.includes(el.t) ? 'COUNTER' : 'BOOL';
+        project.tags.push({ ...newTag(project, 'memory', type), name: mk });
+        toast(`Created ${type.toLowerCase()} tag ${mk}`);
+      } else if (mk && f === 'dest' && !/^[+-]?[\d.]/.test(v) && !v.includes('.')) {
+        project.tags.push({ ...newTag(project, 'memory', 'INT'), name: mk });
+        toast(`Created integer tag ${mk}. Change its type in the Tags tab if it should be a real.`);
+      }
+    }
+    changed();
+    hints();
+  });
+  d.addEventListener('click', (e) => { if (e.target.dataset.a === 'ok') close(); });
+  d.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); e.target.blur?.(); close(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  document.body.appendChild(d);
+  d.style.top = `${Math.max(8, Math.min(r.bottom + 6, window.innerHeight - d.offsetHeight - 10))}px`;
+  setTimeout(() => document.addEventListener('pointerdown', away, true));
+  (d.querySelector('input:not([data-f="@preset"]), select') || d).focus();
+}
+
+// ---------- programs (files) ----------
+// How a program runs is named in its tooltip and set from its right-click menu, so the chip itself stays just the name.
+const progTitle = (p) => `${PROG_MODE_NAMES[p.mode]}${p.mode === 'timer' ? `, every ${p.intervalMs} ms` : ''}. Right-click to choose how it runs.`;
+// Controller organizer: controller name, task scan time, library instances and the physical I/O, all linking to the tabs.
+function renderSide() {
+  const b = board();
+  $('#ctlName').textContent = 'Controller';
+  $('#taskName').innerHTML = `Main Task <small>scan ${esc(project.scanMs || 10)} ms</small>`;
+  $('#taskName').title = 'Right-click to set the scan time';
+  const libs = project.libs || [];
+  $('#treeLibs').innerHTML = libs.length ? libs.map((l, i) => `<div class="treeitem link" data-go="libview" data-lib="${i}" title="Open ${esc(l.name)}: settings, functions and the library code">${esc(l.name)} <small>${esc(l.id)}</small></div>`).join('') : '<div class="treeitem">none added</div>';
+  const phys = project.tags.filter((t) => (t.type || 'BOOL') === 'BOOL' && t.kind !== 'memory');
+  const row = (t) => `<div class="treeitem link" data-go="tags" title="${esc(t.kind)} on GPIO ${esc(t.pin)}">${esc(t.name)} <small>GPIO ${esc(t.pin)}</small></div>`;
+  const ins = phys.filter((t) => t.kind === 'input'), outs = phys.filter((t) => t.kind === 'output');
+  $('#treeIO').innerHTML = `<div class="treegrp board" title="${esc(b.name)}">${esc(b.name)}</div><div class="treegrp">Inputs (${ins.length})</div>${ins.map(row).join('')}<div class="treegrp">Outputs (${outs.length})</div>${outs.map(row).join('')}`;
+}
+function renderProgBar() {
+  const bar = $('#progbar');
+  if (!bar) return;
+  bar.innerHTML = project.programs.map((p, i) => `<span class="progchip ${i === project.active ? 'active' : ''} ${p.mode === 'off' ? 'off' : ''}" data-pi="${i}" title="${esc(progTitle(p))}"><span>${esc(p.name)}</span><small class="pt"></small></span>`).join('') +
+    (ed() ? '<button class="mini" data-act="addprog" title="Add a program">+ Program</button>' : '');
+  updateProgTimes();
+}
+function uniqueProgName(base) {
+  let n = 1, name = base;
+  while (project.programs.some((p) => p.name === name)) name = `${base}${++n}`;
+  return name;
+}
+function onProgBarClick(e) {
+  if (e.target.closest('[data-act="addprog"]') && ed()) {
+    snap();
+    project.programs.push({ name: uniqueProgName('Program'), mode: 'scan', intervalMs: 100, rungs: [{ comment: '', elements: [] }] });
+    project.active = project.programs.length - 1;
+    sel = null;
+    changed();
+    return;
+  }
+  const c = e.target.closest('.progchip');
+  if (!c) return;
+  project.active = +c.dataset.pi;
+  tab = 'program';
+  sel = null;
+  persist();
+  renderAll();
+}
+function setProgMode(i, m, x, y) {
+  const p = project.programs[i];
+  if (m === 'timer') {
+    miniPrompt(x, y, `Run ${p.name} every (ms)`, String(p.intervalMs >= 1 ? p.intervalMs : 100), (v) => {
+      const n = Math.trunc(+v);
+      if (!(n >= 1)) return toast('Enter a number of milliseconds');
+      snap(); p.mode = 'timer'; p.intervalMs = n; changed();
+    }, true);
+    return;
+  }
+  snap(); p.mode = m; changed();
+}
+function renameProgram(i, x, y) {
+  const p = project.programs[i];
+  miniPrompt(x, y, 'Program name', p.name, (v) => {
+    if (v === p.name) return;
+    if (!validName(v) || project.programs.some((q) => q !== p && q.name === v)) return toast('Program names must be unique and use letters, digits and underscore');
+    snap();
+    const old = p.name;
+    const walk = (els) => els.forEach((el) => { if (el.t === 'BR') el.legs.forEach(walk); else if (el.t === 'JSR' && el.prog === old) el.prog = v; });
+    project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
+    p.name = v;
+    changed();
+  });
+}
+// Scan time belongs to the task, so it is set from the task's own menu (Controller Properties no longer has a card).
+function setScanTime(x, y) {
+  miniPrompt(x, y, 'Scan every (ms)', String(project.scanMs || 10), (v) => {
+    const n = Math.min(1000, Math.max(1, Math.round(+v) || 0));
+    if (!(n >= 1)) return toast('Enter 1 to 1000 milliseconds');
+    if (n === project.scanMs) return;
+    snap(); project.scanMs = n; changed();
+    toast(`Scan time ${n} ms. Download to apply it.`);
+  }, true);
+}
+function onTaskMenu(e) {
+  e.preventDefault();
+  openMenu([
+    { label: `Scan time (${project.scanMs || 10} ms)...`, fn: () => setScanTime(e.clientX, e.clientY) },
+    { label: 'Add a program', fn: () => $('#progbar [data-act="addprog"]')?.click(), disabled: !ed() },
+  ], e.clientX, e.clientY);
+}
+
+function onProgBarMenu(e) {
+  const c = e.target.closest('.progchip');
+  if (!c || !ed()) return;
+  e.preventDefault();
+  const i = +c.dataset.pi, p = project.programs[i], x = e.clientX, y = e.clientY;
+  const act = project.programs[project.active];
+  const modeItem = (m, label) => ({ label, check: p.mode === m, fn: () => setProgMode(i, m, x, y) });
+  const swap = (a, b) => { snap(); [project.programs[a], project.programs[b]] = [project.programs[b], project.programs[a]]; project.active = project.programs.indexOf(act); changed(); };
+  openMenu([
+    modeItem('scan', 'Every scan'),
+    modeItem('timer', p.mode === 'timer' ? `Timer based (${p.intervalMs} ms)...` : 'Timer based...'),
+    modeItem('start', 'Once at start'),
+    modeItem('call', 'Called only (JSR)'),
+    modeItem('off', 'Disabled'),
+    { sep: true },
+    { label: 'Rename...', fn: () => renameProgram(i, x, y) },
+    { label: 'Duplicate', fn: () => { snap(); const cp = JSON.parse(JSON.stringify(p)); cp.name = uniqueProgName(p.name + '_copy'); project.programs.splice(i + 1, 0, cp); project.active = i + 1; sel = null; changed(); } },
+    { label: 'Move left', fn: () => swap(i, i - 1), disabled: i === 0 },
+    { label: 'Move right', fn: () => swap(i, i + 1), disabled: i === project.programs.length - 1 },
+    { sep: true },
+    { label: 'Delete program', fn: () => { snap(); project.programs.splice(i, 1); project.active = Math.max(0, Math.min(project.active - (i < project.active ? 1 : 0), project.programs.length - 1)); sel = null; changed(); toast(`Deleted ${p.name}. Any JSR that called it now shows an error.`); }, danger: true, disabled: project.programs.length < 2 },
+  ], x, y);
+}
+
+// ---------- boot ----------
+async function init() {
+  boards = window.__BOARDS__ || (await (await fetch('boards.json')).json()).boards;
+  try { project = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch { project = null; }
+  if (!project || project.format !== 'esp32-ladder') project = newProject(boards[0]);
+  else adopt(project);
+  if (!allBoards().some((b) => b.id === project.board)) project.board = boards[0].id;
+  setBeforeBuild(async () => { const b = board(); if (b.custom) await boardApply(b); });
+
+  trendUI = createTrendUI({ $, project: () => project, mode: () => mode, dt, toast, fail, persist: () => persist() });
+  trendUI.init();
+  libView = createLibView({ $, esc, getProject: () => project, getManifest, onRename: (ix, v) => renameInstance(ix, v), onSetting: (ix, name, v) => { snap(); project.libs[ix].settings[name] = Number.isFinite(v) ? v : 0; changed(); } });
+  $('#propNav').addEventListener('click', (e) => { const b = e.target.closest('button[data-sec]'); if (b) { propSec = b.dataset.sec; propLayout(); } });
+  $('#projName').addEventListener('click', renameProject);
+  $('#btnFile').addEventListener('click', openFileMenu);
+  $('#recBanner').addEventListener('click', (e) => { if (e.target.closest('#recOk')) { snap(); delete project.recovered; persist(); renderAll(); } });
+  $('#btnEdit').addEventListener('click', openEditMenu);
+  $('#btnView').addEventListener('click', openViewMenu);
+  $('#btnInsert').addEventListener('click', openInsertMenu);
+  $('#btnCtl').addEventListener('click', openControllerMenu);
+  $('#btnHelp').addEventListener('click', openHelpMenu);
+  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check pin assignments in the Tags tab.'); });
+  $('#btnAddBoard').addEventListener('click', openAddBoard);
+  $('#btnBoardSkill').addEventListener('click', () => openSkillPopup('espladder-board-definition'));
+  $('#modeSeg').addEventListener('change', (e) => setMode(e.target.value));
+  $('#side').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-tab]'); if (b) { tab = b.dataset.tab; renderAll(); return; }
+    const li = e.target.closest('.treeitem.link'); if (li) { tab = li.dataset.go; if (li.dataset.lib !== undefined) libViewIx = +li.dataset.lib; renderAll(); }
+  });
+  try { const st = JSON.parse(localStorage.getItem('esp32-ladder-tree') || '{}'); document.querySelectorAll('#side details[data-key]').forEach((d) => { if (st[d.dataset.key] === false) d.open = false; }); } catch { /* ignore */ }
+  document.querySelectorAll('#side details[data-key]').forEach((d) => d.addEventListener('toggle', () => { try { const st = JSON.parse(localStorage.getItem('esp32-ladder-tree') || '{}'); st[d.dataset.key] = d.open; localStorage.setItem('esp32-ladder-tree', JSON.stringify(st)); } catch { /* ignore */ } }));
+  $('#pill').addEventListener('click', () => { con.open = !con.open; renderConsole(); armConsoleHide(); });
+  try { const t = localStorage.getItem('esp32-ladder-theme'); if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t; } catch { /* storage not available */ }
+  $('#btnBack').addEventListener('click', goBack);
+  $('#btnDownload').addEventListener('click', download);
+  $('#devClose').addEventListener('click', closeDevice);
+  $('#devModal').addEventListener('mousedown', (e) => { if (e.target === $('#devModal')) closeDevice(); });
+  $('#portSel').addEventListener('change', async (e) => {
+    const v = e.target.value;
+    if (v === '__refresh') { e.target.value = portKeep; await refreshHelper(); toast('Port and device list refreshed'); return; }
+    if (v === '__aota') {
+      e.target.value = portKeep;
+      const ip = await askAota(aotaIps()[0] || '');
+      if (ip) { aotaAdd(ip); portKeep = 'aota:' + ip; fwPortSel = portKeep; drawPortList(); $('#portSel').value = portKeep; fillFwPort(); toast(`Press Download to install espLadder on ${ip}`); }
+      return;
+    }
+    if (v === '__addr') {
+      e.target.value = portKeep;
+      const a = (prompt('Device address (IP or name)', project.deviceHost) || '').trim();
+      if (a) { portKeep = /^\d+\.\d+\.\d+\.\d+$/.test(a) ? 'wifi:' + a : ''; await pickDevice(a); drawPortList(); }
+      return;
+    }
+    portKeep = v; fwPortSel = '';  // the Firmware card follows the top bar again
+    if (v.startsWith('wifi:')) { await pickDevice(v.slice(5)); fillFwPort(); return; }
+    fillFwPort();
+  });
+  refreshHelper();
+  $('#btnRun').addEventListener('click', () => runStop(true));
+  $('#btnStop').addEventListener('click', () => runStop(false));
+  $('#fileIn').addEventListener('change', (e) => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
+  $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
+  $('#palette').addEventListener('pointerdown', onPalettePointerDown);
+  $('#rungs').addEventListener('click', onRungsClick);
+  $('#rungs').addEventListener('pointerdown', onPointerDown);
+  $('#rungs').addEventListener('contextmenu', onContextMenu);
+
+  document.addEventListener('pointermove', onPointerMove);
+  document.addEventListener('pointerup', onPointerUp);
+  document.addEventListener('pointercancel', cancelDrag);
+  document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.ctxmenu')) closeMenu(); }, true);
+  $('#rungs').addEventListener('input', (e) => { if (e.target.classList.contains('comment')) { project.rungs[+e.target.dataset.ri].comment = e.target.value; persist(); } });
+  $('#props').addEventListener('click', (e) => {
+    const a = e.target.closest('[data-act]')?.dataset.act;
+    if (a === 'delel') deleteSelected();
+    else if (a === 'addleg' && sel) { snap(); getEl(project, sel.path).legs.push([]); changed(); }
+    else if (a === 'rmleg' && sel) { snap(); getEl(project, sel.path).legs.pop(); changed(); }
+    else if (a === 'rcopy') copyRungs(false);
+    else if (a === 'rcut') copyRungs(true);
+    else if (a === 'rpaste') pasteRungs();
+    else if (a === 'rup') moveRungs(-1);
+    else if (a === 'rdown') moveRungs(1);
+    else if (a === 'rdel') deleteRungs();
+    else if (a === 'mvl' && sel) nudge(sel.path, -1);
+    else if (a === 'mvr' && sel) nudge(sel.path, 1);
+    else if (a === 'wrapprev' && sel) wrap(sel.path, -1);
+    else if (a === 'wrapnext' && sel) wrap(sel.path, 1);
+  });
+  $('#props').addEventListener('change', (e) => {
+    if (!sel || sel.kind !== 'el') return;
+    if (e.target.id === 'elType') { snap(); getEl(project, sel.path).t = e.target.value; changed(); }
+    else if (e.target.id === 'elTag') commitTag(sel.path, e.target.value);
+  });
+  $('#props').addEventListener('keydown', (e) => {
+    if (e.target.id === 'elTag' && e.key === 'Enter') {
+      const path = sel.path;
+      commitTag(path, e.target.value);
+      const { seqPath, idx } = splitElPath(path);
+      sel = { kind: 'slot', seq: seqPath, idx: idx + 1 };
+      renderAll();
+    }
+  });
+  $('#tab-tags').addEventListener('change', onTagsChange);
+  $('#tab-tags').addEventListener('click', onTagsClick);
+  $('#tab-tags').addEventListener('keydown', onTagsKey);
+  $('#tab-xref').addEventListener('click', onXrefClick);
+  // The search bar is a combobox: the list drops down while it has focus, and a pick puts it away.
+  // Every change rebuilds the page, so the caret has to be put back where it was.
+  const xrKeepFocus = () => { const f = $('#xrSearch'); if (!f) return; const at = xrefQuery.length; f.focus(); f.setSelectionRange(at, at); };
+  $('#tab-xref').addEventListener('input', (e) => {
+    if (e.target.id !== 'xrSearch') return;
+    xrefQuery = e.target.value; xrefOpen = true; xrefHi = 0;
+    renderXref(); xrKeepFocus();
+  });
+  $('#tab-xref').addEventListener('focusin', (e) => { if (e.target.id === 'xrSearch' && !xrefOpen) { xrefOpen = true; renderXref(); xrKeepFocus(); } });
+  $('#tab-xref').addEventListener('keydown', (e) => {
+    if (e.target.id !== 'xrSearch') return;
+    if (e.key === 'Escape') { if (!xrefOpen) return; xrefOpen = false; renderXref(); xrKeepFocus(); e.stopPropagation(); return; }
+    const list = xrefMatches();
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!list.length) return;
+      if (!xrefOpen) xrefOpen = true;
+      else xrefHi = (xrefHi + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length;
+      renderXref(); xrKeepFocus();
+      $('#tab-xref .xrtag.hi')?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'Enter' && xrefOpen && list[xrefHi]) { e.preventDefault(); xrefPick(list[xrefHi].name); }
+  });
+  // A click anywhere else puts the list away
+  document.addEventListener('pointerdown', (e) => { if (xrefOpen && !e.target.closest('.xrsearch')) { xrefOpen = false; if (tab === 'xref') renderXref(); } });
+  $('#tab-forces').addEventListener('click', onForcesClick);
+  $('#tab-forces').addEventListener('change', onForcesChange);
+  $('#forcePill').addEventListener('click', () => goTab('forces'));
+  $('#tab-device').addEventListener('click', onDeviceClick);
+  $('#tab-device').addEventListener('input', (e) => {
+    if (/^(ap(Mode|Ssid|Pass|Ip|Bake)|wn(Host|Ip|Gw|Mask|Dns)|wifi(Ssid|Pass))$/.test(e.target.id)) { readNetFields(); netReach(); }
+    if (/^mqSp(Group|Node|Dev)$/.test(e.target.id)) $('#mqSpSum').textContent = spSummary({ group: $('#mqSpGroup').value, node: $('#mqSpNode').value, device: $('#mqSpDev').value }, { group: mq.cfg?.spdefgroup, node: mq.cfg?.spdefnode }, mqWords());
+  });
+  $('#tab-device').addEventListener('change', async (e) => {
+    // Picking a different route in the Firmware card overrides the top bar until the top bar changes.
+    if (e.target.id === 'fwPort') { fwPortSel = e.target.value; return; }
+    if (e.target.id === 'wnFixed') { $('#wnFixRest').hidden = !e.target.checked; readNetFields(); netReach(); return; }
+    if (/^ap(Mode|Bake)$/.test(e.target.id)) { readNetFields(); netReach(); return; }
+    if (e.target.id === 'mqAnn') { $('#mqAnnRest').hidden = !e.target.checked; mqBaseShow(); return; }
+    if (e.target.id === 'mqEn') { for (const id of ['#mqRest', '#mqHelp', '#mqSpBox']) $(id).hidden = !e.target.checked; return; }
+    if (e.target.id === 'mqSp') { $('#mqSpRest').hidden = !e.target.checked; mqBaseShow(); mqHelpShow(); return; }
+    if (e.target.id === 'mqPlain') { $('#mqPlainRest').hidden = !e.target.checked; mqBaseShow(); mqHelpShow(); return; }
+    if (e.target.id !== 'otaFile' || !e.target.files[0]) return;
+    const f = e.target.files[0]; e.target.value = '';
+    const hostEl = $('#devHost'); if (hostEl) { project.deviceHost = hostEl.value.trim() || 'espladder.local'; persist(); }
+    await otaSend(f);
+  });
+  $('#tab-libs').addEventListener('click', onLibsClick);
+  $('#tab-libs').addEventListener('change', onLibsChange);
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); return; }
+    if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
+    if (!devModal().classList.contains('hidden')) return;
+    const tag = e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(e.shiftKey); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); undo(true); return; }
+    if (tab !== 'program' || !ed()) return;
+    const k = e.key.toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && k === 'c' && sel?.kind === 'rung') { e.preventDefault(); return copyRungs(false); }
+    if (mod && k === 'x' && sel?.kind === 'rung') { e.preventDefault(); return copyRungs(true); }
+    if (mod && k === 'v') { e.preventDefault(); return pasteRungs(); }
+    if (e.altKey && sel?.kind === 'rung' && (k === 'arrowup' || k === 'arrowdown')) { e.preventDefault(); return moveRungs(k === 'arrowup' ? -1 : 1); }
+    const map = { i: 'XIC', n: 'XIO', e: 'OTE', l: 'OTL', u: 'OTU', b: 'BR' };
+    if (map[k] && !e.ctrlKey && !e.metaKey) { e.preventDefault(); insertInstr(map[k]); }
+    else if (k === 'delete' || k === 'backspace') { e.preventDefault(); deleteSelected(); }
+    else if (k === 'arrowleft') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
+    else if (k === 'arrowright') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
+  });
+
+  let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(refreshRungs, 120); });
+  $('#palette').addEventListener('click', onPaletteGroup);
+  $('#progbar').addEventListener('click', onProgBarClick);
+  $('#progbar').addEventListener('contextmenu', onProgBarMenu);
+  $('#taskName').addEventListener('contextmenu', onTaskMenu);
+  $('#progbar').addEventListener('dblclick', (e) => { const c = e.target.closest('.progchip'); if (c && ed()) renameProgram(+c.dataset.pi, e.clientX, e.clientY); });
+  initConsole();
+  changed(true);
+}
+
+init();

@@ -1,0 +1,280 @@
+// Compiles a project (tags + programs) into an LDR2 package.
+// Tags are referenced by name (or Name.MEMBER for timers and counters). Slots are assigned by model.js slotMap.
+import { buildMqttMap } from './mqtt.js';
+import { DEV_BASE, deviceSource, OPS, CONTACTS, COILS, COMPARES, MATHS, TIMERS, COUNTERS, KINDS, DT_SIZE, PROG_MODES, TYPES, TYPE_SIZE, MEMBERS, INSTR, validName, tagByName, slotMap, parseRef, adopt, isOutputLike } from './model.js';
+import { buildPackage } from './package.js';
+import { resolveLib, getManifest, manifestHash, ARG_TYPE_CODE, RET_TYPE_CODE } from './libs.js';
+
+const u32 = (v) => [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
+const f32bits = (v) => { const b = new DataView(new ArrayBuffer(4)); b.setFloat32(0, v, true); return b.getInt32(0, true); };
+
+export function compileProject(project, board) {
+  adopt(project);
+  const errors = [], warnings = [];
+  const err = (msg, loc) => errors.push({ msg, loc });
+  const warn = (msg, loc) => warnings.push({ msg, loc });
+  const names = new Set();
+  const sm = slotMap(project);
+
+  if (sm.total > DT_SIZE) err(`Too many tags (the data table holds ${DT_SIZE} slots, timers use 5 and counters 7)`, 'tags');
+
+  // Tags, I/O mapping and initial values
+  const inputs = [], outputs = [], inits = [];
+  const usedPins = new Map();
+  const pinInfo = (p) => board?.pins.find((x) => x.pin === p);
+  const reservedInfo = (p) => board?.reserved.find((x) => x.pin === p);
+  project.tags.forEach((t, i) => {
+    const slot = sm.baseOfIndex[i];
+    const type = t.type || 'BOOL';
+    if (!validName(t.name)) err(`Tag name "${t.name}" is not valid (letters, digits, underscore, max 32)`, 'tags');
+    if (names.has(t.name)) err(`Duplicate tag name "${t.name}"`, 'tags');
+    names.add(t.name);
+    if (!TYPES.includes(type)) { err(`Tag "${t.name}" has an unknown type`, 'tags'); return; }
+    if (t.kind === 'device') {
+      const s = deviceSource(t.src);
+      if (!['BOOL', 'INT', 'REAL'].includes(type)) err(`Device tag "${t.name}" must be BOOL, INT or REAL`, 'tags');
+      else if (!s) err(`Device tag "${t.name}" has no source (pick one in the Pin column)`, 'tags');
+      else if (s.type !== type) err(`Device tag "${t.name}" must be ${s.type} for the source "${s.name}"`, 'tags');
+      else inputs.push({ bit: slot, pin: DEV_BASE + s.id, mode: 0, invert: 0 });
+      return;
+    }
+    if (type === 'TIMER' || type === 'COUNTER') {
+      const pre = Math.trunc(+t.preset);
+      if (Number.isFinite(pre) && pre !== 0) inits.push({ slot: slot + MEMBERS[type].PRE, value: pre });
+      const acc = Math.trunc(+t.acc); // optional start value of the accumulator
+      if (Number.isFinite(acc) && acc !== 0) inits.push({ slot: slot + MEMBERS[type].ACC, value: acc });
+      return;
+    }
+    if (type === 'INT') { const v = Math.trunc(+t.init); if (Number.isFinite(v) && v !== 0) inits.push({ slot, value: v }); return; }
+    if (type === 'REAL') { const v = +t.init; if (Number.isFinite(v) && v !== 0) inits.push({ slot, value: f32bits(v) }); return; }
+    if (!KINDS.includes(t.kind)) { err(`Tag "${t.name}" has an unknown kind`, 'tags'); return; }
+    const hasPin = t.pin !== null && t.pin !== undefined && t.pin !== '';
+    if (t.kind === 'memory') {
+      if (hasPin) err(`Memory tag "${t.name}" cannot have a pin`, 'tags');
+      return;
+    }
+    if (!hasPin) return; // virtual input/output, no hardware
+    const pin = +t.pin;
+    if (board) {
+      const r = reservedInfo(pin);
+      if (r) { err(`GPIO ${pin} (${t.name}) is reserved: ${r.why}`, 'tags'); return; }
+      const pi = pinInfo(pin);
+      if (!pi) { err(`GPIO ${pin} (${t.name}) is not in the pin list for ${board.name}`, 'tags'); return; }
+      if (t.kind === 'output' && pi.caps === 'i') { err(`GPIO ${pin} (${t.name}) is input only`, 'tags'); return; }
+      if (t.kind === 'input' && board.chip === 'ESP32' && pin >= 34 && t.pull && t.pull !== 'none')
+        warn(`GPIO ${pin} (${t.name}) has no internal pull resistor on the ESP32`, 'tags');
+    }
+    if (usedPins.has(pin)) { err(`GPIO ${pin} is used by both "${usedPins.get(pin)}" and "${t.name}"`, 'tags'); return; }
+    usedPins.set(pin, t.name);
+    if (t.kind === 'input') inputs.push({ bit: slot, pin, mode: t.pull === 'up' ? 1 : t.pull === 'down' ? 2 : 0, invert: t.invert ? 1 : 0 });
+    else outputs.push({ bit: slot, pin, invert: t.invert ? 1 : 0 });
+  });
+
+  const progIndex = new Map(project.programs.map((p, i) => [p.name, i]));
+  if (progIndex.size !== project.programs.length) err('Program names must be unique', 'programs');
+  const oteWrites = new Map();
+  const readOnly = new Set();
+  const written = new Set();
+  const calls = project.programs.map(() => new Set());
+  const progs = [];
+  const strBytes = [], strOff = new Map();
+  const addString = (text) => {
+    if (strOff.has(text)) return strOff.get(text);
+    const off = strBytes.length;
+    strBytes.push(...new TextEncoder().encode(text), 0);
+    strOff.set(text, off);
+    return off;
+  };
+  let totalRungs = 0;
+
+  project.programs.forEach((prog, pi) => {
+    const code = [];
+    const emit = (...b) => code.push(...b);
+    const emitU16 = (v) => emit(v & 0xff, (v >> 8) & 0xff);
+    const emitOperand = (o) => {
+      if (o.kind === 'const') {
+        const v = o.float ? f32bits(o.value) : (o.value | 0);
+        emit(o.float ? 3 : 1, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+      } else emit(o.float ? 2 : 0, o.slot & 0xff, o.slot >> 8, 0, 0);
+    };
+    if (!PROG_MODES.includes(prog.mode)) err(`Program ${prog.name} has an unknown run mode`, prog.name);
+    if (!validName(prog.name)) err(`Program name "${prog.name}" is not valid (letters, digits, underscore)`, prog.name);
+    const scanMs = Math.min(1000, Math.max(1, project.scanMs | 0 || 10));
+    if (prog.mode === 'timer' && !(prog.intervalMs >= scanMs)) err(`Program ${prog.name}: the timer interval must be at least the scan time (${scanMs} ms)`, prog.name);
+    let rungNo = 0;
+    for (const rung of prog.rungs) {
+      const label = `${prog.name} rung ${rungNo}`;
+      rungNo++;
+      totalRungs++;
+      if (!rung.elements.length) { warn(`${label} is empty and was skipped`, label); continue; }
+      let outCount = 0;
+      const ref = (text, what, loc, opts = {}) => {
+        const r = parseRef(project, text);
+        if (r.error) { err(`${label}: ${what} ${r.error}`, loc); return null; }
+        if (opts.writable && r.kind === 'const') { err(`${label}: ${what} must be a tag, not a number`, loc); return null; }
+        if (opts.writable && r.tag?.kind === 'device') { err(`${label}: ${what} writes to device tag ${r.tag.name}, which only the board updates`, loc); return null; }
+        if (opts.writable && r.tag?.kind === 'input' && (r.tag.type || 'BOOL') === 'BOOL') { err(`${label}: ${what} writes to input tag ${r.tag.name}`, loc); return null; }
+        if (r.kind === 'slot' && !opts.writable && r.tag) readOnly.add(r.tag.name);
+        if (r.kind === 'slot' && opts.writable) written.add(r.tag.name);
+        return r;
+      };
+      const tagOfType = (el, types, what) => {
+        if (!el.tag) { err(`${label}: ${el.t} has no tag`, label); return null; }
+        const t = tagByName(project, el.tag);
+        if (!t) { err(`${label}: unknown tag "${el.tag}"`, label); return null; }
+        if (!types.includes(t.type || 'BOOL')) { err(`${label}: ${el.t} needs a ${what} tag, "${el.tag}" is ${(t.type || 'BOOL')}`, label); return null; }
+        return { tag: t, base: sm.bases.get(t.name).base };
+      };
+      const seq = (els) => {
+        for (const el of els) {
+          if (CONTACTS.includes(el.t)) {
+            const r = ref(el.tag, 'the tag', label);
+            if (r && r.kind === 'slot' && !r.bool && !(r.tag && ['INT', 'REAL'].includes(r.tag.type))) err(`${label}: ${el.t} needs a bit, "${el.tag}" is not one (use a member such as ${el.tag}.DN)`, label);
+            else if (r && r.kind === 'const') err(`${label}: ${el.t} needs a tag`, label);
+            else if (r) emit(OPS[el.t], r.slot & 0xff, r.slot >> 8);
+          } else if (COILS.includes(el.t)) {
+            outCount++;
+            const r = ref(el.tag, 'the tag', label, { writable: true });
+            if (!r) continue;
+            if (!r.bool) { err(`${label}: ${el.t} needs a BOOL tag or bit member`, label); continue; }
+            if (el.t === 'OTE') {
+              if (oteWrites.has(r.slot)) warn(`${label}: ${el.tag} already has an OTE in ${oteWrites.get(r.slot)}`, label);
+              else oteWrites.set(r.slot, label);
+            }
+            emit(OPS[el.t], r.slot & 0xff, r.slot >> 8);
+          } else if (COMPARES.includes(el.t)) {
+            const a = ref(el.a, 'Source A', label), b = ref(el.b, 'Source B', label);
+            if (a && b) { emit(OPS[el.t]); emitOperand(a); emitOperand(b); }
+          } else if (MATHS.includes(el.t)) {
+            outCount++;
+            const a = ref(el.a, 'Source A', label), b = ref(el.b, 'Source B', label), d = ref(el.dest, 'Destination', label, { writable: true });
+            if (a && b && d) { emit(OPS[el.t]); emitOperand(a); emitOperand(b); emitOperand(d); }
+          } else if (el.t === 'MOV') {
+            outCount++;
+            const a = ref(el.a, 'Source', label), d = ref(el.dest, 'Destination', label, { writable: true });
+            if (a && d) { emit(OPS.MOV); emitOperand(a); emitOperand(d); }
+          } else if (el.t === 'CLR') {
+            outCount++;
+            const d = ref(el.dest, 'Destination', label, { writable: true });
+            if (d) { emit(OPS.CLR); emitOperand(d); }
+          } else if (TIMERS.includes(el.t) || COUNTERS.includes(el.t)) {
+            outCount++;
+            const x = tagOfType(el, [TIMERS.includes(el.t) ? 'TIMER' : 'COUNTER'], TIMERS.includes(el.t) ? 'TIMER' : 'COUNTER');
+            if (x) { written.add(x.tag.name); readOnly.add(x.tag.name); emit(OPS[el.t]); emitU16(x.base); }
+          } else if (el.t === 'RES') {
+            outCount++;
+            const x = tagOfType(el, ['TIMER', 'COUNTER'], 'TIMER or COUNTER');
+            if (x) { written.add(x.tag.name); emit(OPS.RES); emitU16(x.base); emit(x.tag.type === 'TIMER' ? 0 : 1); }
+          } else if (el.t === 'ONS') {
+            const x = tagOfType(el, ['BOOL'], 'BOOL');
+            if (x) {
+              if (x.tag.kind !== 'memory') err(`${label}: ONS needs a memory tag to remember the last state, "${el.tag}" is ${x.tag.kind}`, label);
+              else { written.add(x.tag.name); readOnly.add(x.tag.name); emit(OPS.ONS); emitU16(x.base); }
+            }
+          } else if (el.t === 'JSR') {
+            outCount++;
+            const target = progIndex.get(el.prog);
+            if (!el.prog) err(`${label}: JSR has no program`, label);
+            else if (target === undefined) err(`${label}: JSR calls unknown program "${el.prog}"`, label);
+            else if (target === pi) err(`${label}: ${prog.name} cannot call itself`, label);
+            else { calls[pi].add(target); emit(OPS.JSR, target); }
+          } else if (el.t === 'LIB') {
+            outCount++;
+            const r = resolveLib(project, el);
+            if (r.error) { err(`${label}: ${r.error}`, label); continue; }
+            const fn = r.fn, args = fn.args || [];
+            const ops = [];
+            let bad = false;
+            args.forEach((a, i) => {
+              const text = String(el.args?.[i] ?? '').trim();
+              if (a.type === 'string') {
+                const m = /^"(.*)"$/.exec(text);
+                if (!m) { err(`${label}: ${r.inst.name}.${fn.name} ${a.name} needs text in quotes, like "Hello"`, label); bad = true; return; }
+                ops.push({ type: 2, bytes: [4, ...u32(addString(m[1]))] });
+                return;
+              }
+              const q = ref(text, `${a.name} of ${fn.name}`, label);
+              if (!q) { bad = true; return; }
+              ops.push({ type: ARG_TYPE_CODE[a.type] ?? 0, op: q });
+            });
+            let retOp = null;
+            const retText = String(el.ret ?? '').trim();
+            if (retText) {
+              if (!fn.ret) { err(`${label}: ${fn.name} returns nothing, clear the result tag`, label); bad = true; }
+              else { retOp = ref(retText, `result of ${fn.name}`, label, { writable: true }); if (!retOp) bad = true; }
+            }
+            if (bad) continue;
+            emit(OPS.LIB, r.index, r.fnIndex, args.length, fn.ret ? RET_TYPE_CODE[fn.ret] ?? 0 : 0xff);
+            for (const o of ops) { emit(o.type); if (o.bytes) emit(...o.bytes); else emitOperand(o.op); }
+            if (retOp) emitOperand(retOp); else emit(0xff, 0, 0, 0, 0); // kind 0xff: no result tag
+          } else if (el.t === 'RET') {
+            outCount++;
+            emit(OPS.RET);
+          } else if (el.t === 'BR') {
+            if (!el.legs?.length) { err(`${label}: branch has no legs`, label); continue; }
+            emit(OPS.BRS);
+            el.legs.forEach((leg, i) => {
+              if (i > 0) emit(OPS.BRN);
+              seq(leg);
+            });
+            emit(OPS.BRE);
+          } else err(`${label}: unknown instruction ${el.t}`, label);
+        }
+      };
+      emit(OPS.SOR);
+      seq(rung.elements);
+      emit(OPS.EOR);
+      if (!outCount) warn(`${label} has no output instruction`, label);
+    }
+
+    // Branch depth limit (matches firmware stack)
+    let depth = 0, maxDepth = 0;
+    const LEN = (op) => (op >= 0x40 && op <= 0x45 ? 10 : op >= 0x50 && op <= 0x53 ? 15 : op === OPS.MOV ? 10 : op === OPS.CLR ? 5 : op === OPS.RES ? 3 : (op >= 0x60 && op <= 0x66) ? 2 : op === OPS.JSR ? 1 : (op >= 0x10 && op <= 0x22) ? 2 : 0);
+    for (let pc = 0; pc < code.length; ) {
+      const op = code[pc++];
+      if (op === OPS.LIB) pc += 4 + code[pc + 2] * 6 + 5;
+      else if (op === OPS.BRS) { depth += 2; maxDepth = Math.max(maxDepth, depth); }
+      else if (op === OPS.BRE) depth -= 2;
+      else pc += LEN(op);
+    }
+    if (maxDepth > 16) err(`${prog.name}: branches are nested too deeply (limit is 8 levels)`, 'program');
+    if (code.length > 30000) err(`${prog.name} is too large`, 'program');
+    progs.push({ mode: prog.mode, intervalMs: prog.mode === 'timer' ? prog.intervalMs | 0 : 0, code: Uint8Array.from(code) });
+  });
+
+  // JSR calls cannot loop (no recursion), and depth is limited
+  const state = new Map();
+  const visit = (i, depth) => {
+    if (state.get(i) === 1) { err(`Programs call each other in a loop (${project.programs[i].name})`, 'programs'); return; }
+    if (state.get(i) === 2) return;
+    if (depth > 8) { err('Programs call each other too deeply (limit is 8 levels)', 'programs'); return; }
+    state.set(i, 1);
+    for (const c of calls[i]) visit(c, depth + 1);
+    state.set(i, 2);
+  };
+  project.programs.forEach((_, i) => visit(i, 1));
+  const called = new Set([].concat(...calls.map((c) => [...c])));
+  project.programs.forEach((p, i) => { if (p.mode === 'call' && !called.has(i)) warn(`Program ${p.name} is call-only but nothing calls it`, p.name); });
+  if (!project.programs.some((p) => p.mode === 'scan' || p.mode === 'timer' || p.mode === 'start')) warn('No program runs on its own, nothing will execute', 'programs');
+
+  for (const t of project.tags) {
+    if ((t.type || 'BOOL') === 'BOOL' && t.kind === 'input' && (t.pin === null || t.pin === undefined || t.pin === '') && readOnly.has(t.name))
+      warn(`Input tag "${t.name}" has no pin, it will always be off`, 'tags');
+    if (readOnly.has(t.name) && !written.has(t.name) && t.kind === 'memory' && (t.type || 'BOOL') === 'BOOL')
+      warn(`Memory tag "${t.name}" is read but never written`, 'tags');
+  }
+
+  const scanMs = Math.min(1000, Math.max(1, project.scanMs | 0 || 10));
+  const libs = [];
+  for (const inst of project.libs || []) {
+    const man = getManifest(project, inst.id);
+    if (!man) { err(`Library ${inst.name} has no manifest "${inst.id}"`, 'libs'); continue; }
+    if (inst.id === 'oled' && !board.oled) { err(`${board.name} has no OLED, remove the OLED library or pick a board with one`, 'libs'); continue; }
+    libs.push({ name: man.id, hash: manifestHash(man), args: (man.settings || []).map((st) => Math.trunc(+(inst.settings?.[st.name] ?? st.default ?? 0)) || 0) });
+  }
+  if (libs.length > 8) err('At most 8 library instances', 'libs');
+  const ok = errors.length === 0;
+  const bytes = ok ? buildPackage({ scanMs, nSlots: Math.min(sm.total, DT_SIZE), inputs, outputs, inits, progs, libs, strings: Uint8Array.from(strBytes) }) : null;
+  for (const m of buildMqttMap(project).problems) warn(m, 'Tags');
+  return { ok, errors, warnings, bytes, stats: { rungs: totalRungs, programs: project.programs.length, codeBytes: progs.reduce((a, p) => a + p.code.length, 0), inputs: inputs.filter((i) => i.pin < DEV_BASE).length, outputs: outputs.length, tags: project.tags.length, slots: sm.total } };
+}

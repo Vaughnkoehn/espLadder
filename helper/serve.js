@@ -1,0 +1,249 @@
+// Local helper: serves the editor and wraps the PlatformIO CLI. No dependencies.
+// Usage: node helper/serve.js   then open http://localhost:9091
+// Binds to 127.0.0.1 only. POST requests must come from the same origin.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { espotaSend } from './espota.js';
+import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EDITOR = path.join(ROOT, 'editor');
+// The installer keeps the firmware project in the user's data folder (it is edited and built in place) and points here with ESPLADDER_FIRMWARE.
+const FIRMWARE = process.env.ESPLADDER_FIRMWARE ? path.resolve(process.env.ESPLADDER_FIRMWARE) : path.join(ROOT, 'firmware');
+const PORT = +process.env.PORT || 9091;
+const HOST = '127.0.0.1';
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+
+const boards = () => JSON.parse(fs.readFileSync(path.join(EDITOR, 'boards.json'), 'utf8')).boards;
+// built in envs plus the one written from a pasted board definition (the section between BOARD-BEGIN and BOARD-END)
+const allowedEnvs = () => {
+  const s = new Set(boards().map((b) => b.pioEnv));
+  try { for (const m of fs.readFileSync(path.join(FIRMWARE, 'platformio.ini'), 'utf8').matchAll(/^\[env:([A-Za-z0-9_]+)\]/gm)) s.add(m[1]); } catch { /* no ini */ }
+  return s;
+};
+function applyBoard(def) {
+  const r = checkBoard(def, boards());
+  if (r.errors.length) throw new Error(r.errors.join('; '));
+  fs.writeFileSync(path.join(FIRMWARE, 'include', 'board_custom.h'), boardHeader(r.board));
+  const ini = path.join(FIRMWARE, 'platformio.ini');
+  let t = fs.readFileSync(ini, 'utf8');
+  const re = /(; BOARD-BEGIN[^\n]*\n)[\s\S]*?(; BOARD-END)/;
+  if (!re.test(t)) throw new Error('platformio.ini has no BOARD-BEGIN / BOARD-END markers (copy platformio.ini from the newest editor folder)');
+  t = t.replace(re, (_, a, b) => a + boardIni(r.board) + b);
+  fs.writeFileSync(ini, t);
+}
+
+function findPio() {
+  const home = os.homedir();
+  const cands = process.platform === 'win32'
+    ? [path.join(home, '.platformio', 'penv', 'Scripts', 'pio.exe'), 'pio.exe', 'pio']
+    : [path.join(home, '.platformio', 'penv', 'bin', 'pio'), 'pio'];
+  for (const c of cands) {
+    const r = spawnSync(c, ['--version'], { encoding: 'utf8' });
+    if (r.status === 0) return { cmd: c, version: r.stdout.trim() };
+  }
+  return null;
+}
+let pio = findPio();
+let busy = false;
+
+const hostOk = (req) => {
+  const h = (req.headers.host || '').toLowerCase();
+  return h === `localhost:${PORT}` || h === `127.0.0.1:${PORT}`;
+};
+const originOk = (req) => {
+  const o = (req.headers.origin || '').toLowerCase();
+  return o === `http://localhost:${PORT}` || o === `http://127.0.0.1:${PORT}`;
+};
+const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+
+function runPio(res, args) {
+  if (!pio) return json(res, 503, { error: 'PlatformIO not found. Install the PlatformIO extension in VS Code or `pip install platformio`.' });
+  if (busy) return json(res, 409, { error: 'A build is already running' });
+  busy = true;
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.write(`$ pio ${args.join(' ')}\n`);
+  const child = spawn(pio.cmd, args, { cwd: FIRMWARE });
+  child.stdout.on('data', (d) => res.write(d));
+  child.stderr.on('data', (d) => res.write(d));
+  child.on('error', (e) => { res.write(`\n${e.message}\n`); });
+  child.on('close', (code) => { busy = false; res.end(`\n[exit code ${code}]`); });
+  res.on('close', () => { if (!child.killed && child.exitCode === null) child.kill(); });
+}
+
+// ---------- libraries ----------
+const SAFE_NAME = /^[A-Za-z0-9_.\-\/@^~ ]{1,120}$/;
+// A library is a PlatformIO name (adafruit/Adafruit NeoPixel@^1.12) or a git URL (https://github.com/user/repo.git#tag). Never starts with a dash.
+const SAFE_URL = /^(https:\/\/|git@)[A-Za-z0-9_.\-\/@:#~=%+]{1,200}$/;
+const safeLib = (n) => typeof n === 'string' && !n.startsWith('-') && (SAFE_NAME.test(n) || SAFE_URL.test(n));
+const readBody = (req, limit = 2_000_000) => new Promise((resolve, reject) => {
+  let n = 0; const chunks = [];
+  req.on('data', (d) => { n += d.length; if (n > limit) { reject(new Error('too large')); req.destroy(); } else chunks.push(d); });
+  req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  req.on('error', reject);
+});
+// Writes the generated glue and the dependency list into the firmware project.
+function applyLibs({ cpp, header, deps }) {
+  if (typeof cpp !== 'string' || typeof header !== 'string' || !Array.isArray(deps)) throw new Error('bad request');
+  for (const d of deps) if (!safeLib(d)) throw new Error(`bad library name: ${d}`);
+  fs.writeFileSync(path.join(FIRMWARE, 'src', 'lib_glue.cpp'), cpp);
+  fs.writeFileSync(path.join(FIRMWARE, 'src', 'lib_glue.h'), header);
+  const ini = path.join(FIRMWARE, 'platformio.ini');
+  let t = fs.readFileSync(ini, 'utf8');
+  const re = /(; LIBS-BEGIN[^\n]*\n)[\s\S]*?(\s*; LIBS-END)/;
+  if (!re.test(t)) throw new Error('platformio.ini has no LIBS-BEGIN / LIBS-END markers');
+  t = t.replace(re, (_, a, b) => a + deps.map((d) => `    ${d}\n`).join('') + '    ' + b.trim());
+  fs.writeFileSync(ini, t);
+}
+// ---------- exports ----------
+const SAFE_PATH = /^[A-Za-z0-9_.\-]+(\/[A-Za-z0-9_.\-]+)*$/;
+
+// Builds firmware with a program embedded, streams the build log, keeps firmware.bin for download.
+const EXPORT_DIR = path.join(os.tmpdir(), 'espLadder-export');
+function exportBin(res, env, files) {
+  if (!pio) return json(res, 503, { error: 'PlatformIO not found.' });
+  if (busy) return json(res, 409, { error: 'A build is already running' });
+  const keep = new Map();
+  try {
+    for (const [p, t] of Object.entries(files)) {
+      if (!SAFE_PATH.test(p) || !p.startsWith('src/') || typeof t !== 'string') throw new Error(`bad file: ${p}`);
+      const abs = path.join(FIRMWARE, p);
+      keep.set(abs, fs.existsSync(abs) ? fs.readFileSync(abs) : null);
+      fs.writeFileSync(abs, t);
+    }
+  } catch (e) { for (const [abs, old] of keep) if (old) fs.writeFileSync(abs, old); return json(res, 400, { error: String(e.message || e) }); }
+  busy = true;
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.write(`$ pio run -e ${env}\n`);
+  const child = spawn(pio.cmd, ['run', '-e', env], { cwd: FIRMWARE });
+  child.stdout.on('data', (d) => res.write(d));
+  child.stderr.on('data', (d) => res.write(d));
+  child.on('error', (e) => res.write(`\n${e.message}\n`));
+  child.on('close', (code) => {
+    busy = false;
+    for (const [abs, old] of keep) { try { if (old) fs.writeFileSync(abs, old); else fs.unlinkSync(abs); } catch { /* ignore */ } }
+    if (code === 0) {
+      try {
+        const bin = path.join(FIRMWARE, '.pio', 'build', env, 'firmware.bin');
+        fs.mkdirSync(EXPORT_DIR, { recursive: true });
+        fs.copyFileSync(bin, path.join(EXPORT_DIR, `${env}-firmware.bin`));
+        res.write(`\n[firmware.bin ready, ${fs.statSync(bin).size} bytes]`);
+      } catch (e) { res.write(`\nCould not find firmware.bin: ${e.message}`); code = 1; }
+    }
+    res.end(`\n[exit code ${code}]`);
+  });
+  res.on('close', () => { if (!child.killed && child.exitCode === null) child.kill(); });
+}
+
+const server = http.createServer(async (req, res) => {
+  if (!hostOk(req)) { res.writeHead(403); return res.end('bad host'); }
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  if (url.pathname.startsWith('/api/')) {
+    if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
+    if (url.pathname === '/api/env') {
+      if (!pio) pio = findPio();
+      return json(res, 200, { helper: true, ver: 6, pio: pio ? pio.version : null, firmware: FIRMWARE });
+    }
+    if (url.pathname === '/api/discover') {
+      // find espLadder boards: ask every address in this computer's /24 networks for /api/info (plus any ?extra=ip list)
+      const found = [];
+      const ips = new Set((url.searchParams.get('extra') || '').split(',').map((x) => x.trim()).filter(Boolean));
+      for (const list of Object.values(os.networkInterfaces())) for (const a of list || []) {
+        if (a.family !== 'IPv4' || a.internal) continue;
+        const [p1, p2, p3] = a.address.split('.');
+        for (let i = 1; i < 255; i++) ips.add(`${p1}.${p2}.${p3}.${i}`);
+      }
+      const list = [...ips];
+      const ask = (ip) => new Promise((resolve) => {
+        const [hh, pp] = ip.split(':');
+        const r = http.get({ host: hh, port: pp ? Number(pp) : 80, path: '/api/info', timeout: 700 }, (resp) => {
+          let b = ''; resp.on('data', (d) => { b += d; if (b.length > 8000) resp.destroy(); });
+          resp.on('end', () => { try { const j = JSON.parse(b); if (j && j.board && j.fw !== undefined) found.push({ ip: hh, ...j }); } catch { /* not ours */ } resolve(); });
+          resp.on('error', resolve);
+        });
+        r.on('timeout', () => { r.destroy(); resolve(); }); r.on('error', resolve);
+      });
+      let next = 0;
+      await Promise.all(Array.from({ length: 64 }, async () => { while (next < list.length) await ask(list[next++]); }));
+      found.sort((a, b) => String(a.name || a.ip).localeCompare(String(b.name || b.ip)));
+      return json(res, 200, found.map((j) => ({ ip: j.ip, name: j.name || '', fw: j.fw, app: j.app || '', board: j.board, mac: j.mac, run: j.run, hasProgram: j.hasProgram, crc: j.crc, prog: j.prog || '' })));
+    }
+    if (url.pathname === '/api/ports') {
+      if (!pio) return json(res, 200, []);
+      const r = spawnSync(pio.cmd, ['device', 'list', '--serial', '--json-output'], { encoding: 'utf8' });
+      try { return json(res, 200, JSON.parse(r.stdout).map((d) => ({ port: d.port, desc: d.description }))); } catch { return json(res, 200, []); }
+    }
+    if ((url.pathname === '/api/build' || url.pathname === '/api/upload') && req.method === 'POST') {
+      const env = url.searchParams.get('env') || '';
+      if (!allowedEnvs().has(env)) return json(res, 400, { error: 'unknown env' });
+      const args = ['run', '-e', env];
+      if (url.pathname === '/api/upload') {
+        args.push('-t', 'upload');
+        const port = url.searchParams.get('port');
+        if (port) {
+          if (!/^[A-Za-z0-9_\/.\-:]+$/.test(port)) return json(res, 400, { error: 'bad port' });
+          args.push('--upload-port', port);
+        }
+      }
+      return runPio(res, args);
+    }
+    if (url.pathname === '/api/export/bin' && req.method === 'POST') {
+      const env = url.searchParams.get('env') || '';
+      if (!allowedEnvs().has(env)) return json(res, 400, { error: 'unknown env' });
+      let body; try { body = JSON.parse(await readBody(req, 20_000_000)); } catch { return json(res, 400, { error: 'bad request' }); }
+      return exportBin(res, env, body.files || {});
+    }
+    if (url.pathname === '/api/export/bin/file') {
+      const env = url.searchParams.get('env') || '';
+      const f = path.join(EXPORT_DIR, `${env}-firmware.bin`);
+      if (!allowedEnvs().has(env) || !fs.existsSync(f)) return json(res, 404, { error: 'no binary built yet' });
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="ladder-${env}-firmware.bin"`, 'Cache-Control': 'no-store' });
+      return res.end(fs.readFileSync(f));
+    }
+    if (url.pathname === '/api/arduinoota' && req.method === 'POST') {
+      const env = url.searchParams.get('env') || '', host = url.searchParams.get('host') || '', pw = url.searchParams.get('pw') || '';
+      const port = +(url.searchParams.get('port') || 3232);
+      if (!allowedEnvs().has(env)) return json(res, 400, { error: 'unknown env' });
+      if (!/^[A-Za-z0-9.\-]{1,100}$/.test(host) || !(port > 0 && port < 65536)) return json(res, 400, { error: 'bad address' });
+      const f = path.join(EXPORT_DIR, `${env}-firmware.bin`);
+      if (!fs.existsSync(f)) return json(res, 400, { error: 'no binary built yet' });
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      try { await espotaSend({ host, port, password: pw, file: f, onLog: (s) => res.write(s) }); return res.end('\n[exit code 0]'); }
+      catch (e) { return res.end(`\n${e.message}\n[exit code 1]`); }
+    }
+    if (url.pathname.startsWith('/api/libs/') || url.pathname === '/api/board/apply') {
+      try {
+        if (url.pathname === '/api/board/apply' && req.method === 'POST') {
+          applyBoard(JSON.parse(await readBody(req)));
+          return json(res, 200, { ok: true });
+        }
+        if (url.pathname === '/api/libs/apply' && req.method === 'POST') {
+          applyLibs(JSON.parse(await readBody(req)));
+          return json(res, 200, { ok: true });
+        }
+      } catch (e) { return json(res, 400, { error: String(e.message || e) }); }
+    }
+    return json(res, 404, { error: 'not found' });
+  }
+
+  // static files
+  let rel = decodeURIComponent(url.pathname);
+  if (rel === '/') rel = '/index.html';
+  const file = path.resolve(EDITOR, '.' + rel);
+  if (!file.startsWith(EDITOR + path.sep)) { res.writeHead(403); return res.end(); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    res.end(data);
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`espLadder editor: http://localhost:${PORT}`);
+  console.log(pio ? `PlatformIO: ${pio.version}` : 'PlatformIO not found (editor works, firmware build/flash disabled)');
+});

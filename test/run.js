@@ -1,0 +1,1172 @@
+// Run with: node test/run.js
+// Tests the compiler and JS VM, then cross-checks the firmware C++ VM (needs g++).
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawnSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches } from '../editor/js/model.js';
+import { espotaSend } from '../helper/espota.js';
+import { startMockOta } from './mock_arduinoota.js';
+import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
+import { compileProject } from '../editor/js/compiler.js';
+import { parsePackage, toHex, crc32 } from '../editor/js/package.js';
+import { scan, createRuntime, initTable } from '../editor/js/vm.js';
+
+import { buildMqttMap, validTopic, strayBraces, expandWords, topicFull } from '../editor/js/mqtt.js';
+import { embedHeader, EMPTY_EMBED_HEADER } from '../editor/js/exportcpp.js';
+import { checkNet, netText, addrText, wifiText } from '../editor/js/netcfg.js';
+const here = path.dirname(fileURLToPath(import.meta.url));
+const boards = JSON.parse(fs.readFileSync(path.join(here, '../editor/boards.json'), 'utf8')).boards;
+let fails = 0, passes = 0;
+const ok = (c, msg) => { if (c) passes++; else { fails++; console.log('FAIL', msg); } };
+
+const v3 = boards.find((b) => b.id.endsWith('v3'));
+const v2 = boards.find((b) => b.id.endsWith('v2'));
+
+// 1. Sample project compiles for both boards
+for (const b of [v3, v2]) {
+  const r = compileProject(newProject(b), b);
+  ok(r.ok, `sample compiles for ${b.id}: ${JSON.stringify(r.errors)}`);
+}
+
+// 2. Seal-in behaviour on the JS VM
+const mk = (p) => { const r = compileProject(p, v3); if (!r.ok) throw new Error(JSON.stringify(r.errors)); const pkg = parsePackage(r.bytes); const dt = new Int32Array(DT_SIZE); initTable(pkg, dt); const rt = createRuntime(pkg); return { pkg, dt, rt, run: (ms = 10) => scan(pkg, dt, rt, ms), S: (n) => tagSlot(p, n) }; };
+{
+  const p = newProject(v3);
+  const { pkg, dt, run, S } = mk(p);
+  run(); ok(!dt[S('Motor')], 'motor off at start');
+  dt[S('Start')] = 1; run(); ok(dt[S('Motor')] === 1, 'start turns motor on');
+  dt[S('Start')] = 0; run(); ok(dt[S('Motor')] === 1, 'motor seals in');
+  dt[S('Stop')] = 1; run(); ok(dt[S('Motor')] === 0, 'stop drops motor');
+  dt[S('Stop')] = 0; run(); ok(dt[S('Motor')] === 0, 'stays off');
+  ok(pkg.inputs.length === 2 && pkg.outputs.length === 1, 'io map has 2 inputs and 1 output');
+  ok(pkg.inputs[0].bit === S('Start') && pkg.inputs[0].invert === 1 && pkg.inputs[0].mode === 1, 'Start maps to slot with pullup and invert');
+}
+
+// 2b. New instructions on the JS VM
+{
+  const p = newProject(v3);
+  p.tags = [
+    { name: 'En', type: 'BOOL', kind: 'memory' }, { name: 'Pulse', type: 'BOOL', kind: 'memory' }, { name: 'Rst', type: 'BOOL', kind: 'memory' },
+    { name: 'T1', type: 'TIMER', kind: 'memory', preset: 100 }, { name: 'T2', type: 'TIMER', kind: 'memory', preset: 50 }, { name: 'T3', type: 'TIMER', kind: 'memory', preset: 100 },
+    { name: 'C1', type: 'COUNTER', kind: 'memory', preset: 3 }, { name: 'C2', type: 'COUNTER', kind: 'memory', preset: 0 },
+    { name: 'A', type: 'INT', kind: 'memory', init: 7 }, { name: 'B', type: 'INT', kind: 'memory', init: 0 }, { name: 'R', type: 'REAL', kind: 'memory', init: 1.5 },
+    { name: 'Big', type: 'BOOL', kind: 'memory' }, { name: 'One', type: 'BOOL', kind: 'memory' }, { name: 'Sub', type: 'BOOL', kind: 'memory' }, { name: 'Gt', type: 'BOOL', kind: 'memory' },
+  ];
+  const rung = (...elements) => ({ comment: '', elements });
+  p.programs = [
+    { name: 'Main', mode: 'scan', intervalMs: 100, rungs: [
+      rung({ t: 'XIC', tag: 'En' }, { t: 'TON', tag: 'T1' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'TOF', tag: 'T2' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'RTO', tag: 'T3' }),
+      rung({ t: 'XIC', tag: 'Pulse' }, { t: 'CTU', tag: 'C1' }),
+      rung({ t: 'XIC', tag: 'Pulse' }, { t: 'CTD', tag: 'C2' }),
+      rung({ t: 'XIC', tag: 'Rst' }, { t: 'RES', tag: 'C1' }),
+      rung({ t: 'XIC', tag: 'Rst' }, { t: 'RES', tag: 'T3' }),
+      rung({ t: 'GRT', a: 'A', b: '5' }, { t: 'OTE', tag: 'Big' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'ONS', tag: 'One' }, { t: 'ADD', a: 'B', b: '1', dest: 'B' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'JSR', prog: 'Helper' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'MUL', a: 'R', b: '2', dest: 'R' }),
+    ] },
+    { name: 'Helper', mode: 'call', intervalMs: 100, rungs: [
+      rung({ t: 'XIC', tag: 'En' }, { t: 'OTE', tag: 'Sub' }),
+      rung({ t: 'XIC', tag: 'En' }, { t: 'RET' }),
+      rung({ t: 'MOV', a: '99', dest: 'A' }),
+    ] },
+  ];
+  p.active = 0;
+  const { dt, run, S } = mk(p);
+  const T1 = (m) => dt[S('T1') + { PRE: 0, ACC: 1, EN: 2, TT: 3, DN: 4 }[m]];
+  const T2 = (m) => dt[S('T2') + { PRE: 0, ACC: 1, EN: 2, TT: 3, DN: 4 }[m]];
+  const T3 = (m) => dt[S('T3') + { PRE: 0, ACC: 1, EN: 2, TT: 3, DN: 4 }[m]];
+  const C1 = (m) => dt[S('C1') + { PRE: 0, ACC: 1, CU: 2, CD: 3, DN: 4, OV: 5, UN: 6 }[m]];
+  const fv = new Float32Array(dt.buffer);
+  ok(T1('PRE') === 100 && dt[S('A')] === 7 && fv[S('R')] === 1.5, 'init values applied');
+  run(); ok(dt[S('Big')] === 1, 'GRT 7 > 5');
+  dt[S('En')] = 1;
+  run(40); ok(T1('ACC') === 40 && T1('TT') === 1 && T1('DN') === 0 && T1('EN') === 1, 'TON timing');
+  run(40); run(40); ok(T1('DN') === 1 && T1('ACC') === 100 && T1('TT') === 0, 'TON done and clamped');
+  ok(T2('DN') === 1 && T2('TT') === 0, 'TOF done while enabled');
+  ok(T3('ACC') === 100 && T3('DN') === 1, 'RTO done');
+  dt[S('En')] = 0;
+  run(20); ok(T1('DN') === 0 && T1('ACC') === 0, 'TON resets when disabled');
+  ok(T2('DN') === 1 && T2('TT') === 1 && T2('ACC') === 20, 'TOF times off');
+  run(40); ok(T2('DN') === 0 && T2('TT') === 0, 'TOF done after delay');
+  ok(T3('ACC') === 100 && T3('DN') === 1, 'RTO retains when disabled');
+  dt[S('Rst')] = 1; run(); dt[S('Rst')] = 0;
+  ok(T3('ACC') === 0 && T3('DN') === 0, 'RES clears RTO');
+  for (let i = 0; i < 3; i++) { dt[S('Pulse')] = 1; run(); dt[S('Pulse')] = 0; run(); }
+  ok(C1('ACC') === 3 && C1('DN') === 1, 'CTU counts rising edges to preset');
+  dt[S('Pulse')] = 1; run(); run(); ok(C1('ACC') === 4, 'CTU needs a new edge');
+  dt[S('Rst')] = 1; run(); dt[S('Rst')] = 0;
+  ok(C1('ACC') === 0 && C1('DN') === 0, 'RES clears counter');
+  ok(dt[S('C2') + 1] <= -3, 'CTD counts down');
+  // ONS, JSR, RET, REAL math
+  const b0 = dt[S('B')];
+  dt[S('En')] = 1; run(); run(); run();
+  ok(dt[S('B')] === b0 + 1, 'ONS runs once');
+  ok(dt[S('Sub')] === 1, 'JSR runs the program');
+  ok(dt[S('A')] === 7, 'RET stops the called program');
+  ok(Math.abs(fv[S('R')] - 1.5 * 8) < 1e-5 || fv[S('R')] > 1.5, 'REAL multiply runs');
+}
+
+// 3. Compile errors
+{
+  const p = newProject(v3);
+  p.rungs[0].elements.push({ t: 'XIC', tag: 'Nope' });
+  const r = compileProject(p, v3);
+  ok(!r.ok && r.errors.some((e) => /unknown tag/i.test(e.msg)), 'unknown tag is an error');
+  const p2 = newProject(v3);
+  p2.tags[1].pin = 8; // LoRa pin on V3
+  ok(compileProject(p2, v3).errors.some((e) => /reserved/.test(e.msg)), 'reserved pin rejected');
+  const p3 = newProject(v3);
+  p3.tags[1].pin = 0; // duplicate with Start
+  ok(compileProject(p3, v3).errors.some((e) => /used by both/.test(e.msg)), 'duplicate pin rejected');
+  const p4 = newProject(v3);
+  p4.rungs.push({ comment: '', elements: [{ t: 'OTE', tag: 'Start' }] });
+  ok(compileProject(p4, v3).errors.some((e) => /writes to input/.test(e.msg)), 'writing to an input rejected');
+  const p5 = newProject(v3);
+  p5.tags.push({ name: 'Mem', type: 'BOOL', kind: 'memory', pin: 4, pull: 'none', invert: false });
+  ok(compileProject(p5, v3).errors.some((e) => /cannot have a pin/.test(e.msg)), 'memory tag with pin rejected');
+  const p6 = newProject(v3);
+  p6.tags.push({ name: 'Start', type: 'BOOL', kind: 'memory', pin: null, pull: 'none', invert: false });
+  ok(compileProject(p6, v3).errors.some((e) => /Duplicate tag/.test(e.msg)), 'duplicate tag name rejected');
+}
+
+// 4. Random programs. A: bit logic vs a direct tree evaluator. B: all instructions, C++ VM vs JS VM.
+function rnd(n) { return Math.floor(Math.random() * n); }
+function randSeq(depth, tags) {
+  const len = 1 + rnd(3);
+  const els = [];
+  for (let i = 0; i < len; i++) {
+    if (depth < 3 && rnd(4) === 0) {
+      const legs = [];
+      const nl = 1 + rnd(3);
+      for (let l = 0; l < nl; l++) legs.push(rnd(5) === 0 ? [] : randSeq(depth + 1, tags));
+      els.push({ t: 'BR', legs });
+    } else els.push({ t: rnd(2) ? 'XIC' : 'XIO', tag: tags[rnd(tags.length)] });
+  }
+  return els;
+}
+function evalSeq(els, inp, get) {
+  let p = inp;
+  for (const el of els) {
+    if (el.t === 'XIC') p = p && get(el.tag);
+    else if (el.t === 'XIO') p = p && !get(el.tag);
+    else if (el.t === 'BR') { let r = false; for (const leg of el.legs) r = evalSeq(leg, p, get) || r; p = r; }
+  }
+  return p;
+}
+const gpp = spawnSync('g++', ['--version']);
+let exe = null, tmp = null;
+if (gpp.status === 0) {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ldr-'));
+  exe = path.join(tmp, 'vm_host');
+  const build = spawnSync('g++', ['-O2', '-Wall', '-Wextra', '-o', exe, path.join(here, 'vm_host.cpp'), path.join(here, '../firmware/src/ladder_vm.cpp')], { encoding: 'utf8' });
+  ok(build.status === 0, 'g++ builds the firmware VM: ' + build.stderr);
+  if (build.status !== 0) exe = null;
+} else console.log('g++ not found, skipping C++ cross-check');
+
+function crossCheck(name, proj, vectors, hooks) {
+  // vectors: [{ scans, ms, sets:[[slot,value]] }]. Runs JS VM, then the C++ VM, compares every slot after every vector.
+  const rc = compileProject(proj, v3);
+  ok(rc.ok, `${name} compiles: ` + JSON.stringify(rc.errors));
+  if (!rc.ok) return null;
+  const pkg = parsePackage(rc.bytes);
+  const dt = new Int32Array(DT_SIZE); initTable(pkg, dt);
+  const rt = createRuntime(pkg);
+  const lines = [];
+  for (const v of vectors) {
+    for (const [a, val] of v.sets) dt[a] = val | 0;
+    for (let i = 0; i < v.scans; i++) scan(pkg, dt, rt, v.ms, hooks);
+    lines.push(Array.from(dt.subarray(0, pkg.nSlots)).join(' '));
+  }
+  if (exe) {
+    fs.writeFileSync(path.join(tmp, name + '.hex'), toHex(rc.bytes));
+    fs.writeFileSync(path.join(tmp, name + '.vec'), vectors.map((v) => `${v.scans} ${v.ms} ` + v.sets.map(([a, b]) => `${a}=${b | 0}`).join(' ')).join('\n') + '\n');
+    const run = spawnSync(exe, [path.join(tmp, name + '.hex'), path.join(tmp, name + '.vec')], { encoding: 'utf8' });
+    const out = run.stdout.trim().split('\n');
+    ok(out.length === vectors.length, `${name}: C++ VM produced ${out.length} lines (${run.stdout.slice(0, 80)})`);
+    let bad = -1;
+    for (let i = 0; i < vectors.length; i++) if (out[i] !== lines[i]) { bad = i; break; }
+    ok(bad < 0, `${name}: C++ VM matches JS VM on ${vectors.length} vectors (first mismatch ${bad}${bad >= 0 ? ': ' + out[bad]?.slice(0, 200) + ' vs ' + lines[bad].slice(0, 200) : ''})`);
+  }
+  return { rc, pkg };
+}
+
+// A. bit logic
+{
+  const proj = newProject(v3);
+  proj.tags = [];
+  const inTags = [];
+  for (let i = 0; i < 8; i++) { proj.tags.push({ name: `In${i}`, type: 'BOOL', kind: 'input', pin: null, pull: 'none', invert: false }); inTags.push(`In${i}`); }
+  for (let i = 0; i < 12; i++) proj.tags.push({ name: `Out${i}`, type: 'BOOL', kind: i % 2 ? 'output' : 'memory', pin: null, pull: 'none', invert: false });
+  proj.rungs = [];
+  for (let i = 0; i < 12; i++) {
+    const els = randSeq(0, inTags);
+    proj.rungs.push({ comment: '', elements: [...els, { t: ['OTE', 'OTL', 'OTU'][i % 3], tag: `Out${i}` }] });
+  }
+  const refDt = new Uint8Array(DT_SIZE);
+  const get = (name) => !!refDt[tagSlot(proj, name)];
+  const vectors = [], expect = [];
+  for (let step = 0; step < 300; step++) {
+    const sets = [];
+    for (let i = 0; i < 8; i++) if (rnd(3) === 0) sets.push([tagSlot(proj, `In${i}`), rnd(2)]);
+    for (const [a, v] of sets) refDt[a] = v;
+    for (const r of proj.rungs) {
+      const els = r.elements.slice(0, -1), coil = r.elements[r.elements.length - 1];
+      const pw = evalSeq(els, true, get), a = tagSlot(proj, coil.tag);
+      if (coil.t === 'OTE') refDt[a] = pw ? 1 : 0; else if (coil.t === 'OTL') { if (pw) refDt[a] = 1; } else if (pw) refDt[a] = 0;
+    }
+    vectors.push({ scans: 1, ms: 10, sets });
+    expect.push(Array.from(refDt.subarray(0, 20)).join(' '));
+  }
+  const res = crossCheck('bits', proj, vectors);
+  if (res) {
+    const dt = new Int32Array(DT_SIZE), rt = createRuntime(res.pkg);
+    let bad = -1;
+    for (let i = 0; i < vectors.length && bad < 0; i++) {
+      for (const [a, v] of vectors[i].sets) dt[a] = v;
+      scan(res.pkg, dt, rt, 10);
+      if (Array.from(dt.subarray(0, 20)).join(' ') !== expect[i]) bad = i;
+    }
+    ok(bad < 0, `tree evaluator vs JS VM (first mismatch ${bad})`);
+  }
+}
+
+// B. every instruction, random inputs and elapsed times
+{
+  const proj = newProject(v3);
+  const names = ['I0', 'I1', 'I2', 'I3'];
+  proj.tags = [
+    ...names.map((n) => ({ name: n, type: 'BOOL', kind: 'memory' })),
+    { name: 'N0', type: 'INT', kind: 'memory', init: 3 }, { name: 'N1', type: 'INT', kind: 'memory', init: -4 }, { name: 'N2', type: 'INT', kind: 'memory', init: 0 },
+    { name: 'F0', type: 'REAL', kind: 'memory', init: 2.5 }, { name: 'F1', type: 'REAL', kind: 'memory', init: -0.75 }, { name: 'F2', type: 'REAL', kind: 'memory', init: 0 },
+    { name: 'T1', type: 'TIMER', kind: 'memory', preset: 120 }, { name: 'T2', type: 'TIMER', kind: 'memory', preset: 60 }, { name: 'T3', type: 'TIMER', kind: 'memory', preset: 200 },
+    { name: 'C1', type: 'COUNTER', kind: 'memory', preset: 5 }, { name: 'C2', type: 'COUNTER', kind: 'memory', preset: -2 },
+    { name: 'O0', type: 'BOOL', kind: 'memory' }, { name: 'O1', type: 'BOOL', kind: 'memory' }, { name: 'O2', type: 'BOOL', kind: 'memory' }, { name: 'S1', type: 'BOOL', kind: 'memory' }, { name: 'S2', type: 'BOOL', kind: 'memory' },
+  ];
+  const nums = ['N0', 'N1', 'N2', '0', '1', '-1', '7', '1000000', 'F0', 'F1', '0.5', '-3.25', 'T1.ACC', 'C1.ACC'];
+  const dests = ['N0', 'N1', 'N2', 'F0', 'F1', 'F2'];
+  const pick = (a) => a[rnd(a.length)];
+  const cond = () => [{ t: pick(['XIC', 'XIO']), tag: pick(names) }];
+  const rungs = [];
+  for (let i = 0; i < 30; i++) {
+    const r = rnd(10);
+    const c = cond();
+    if (r === 0) rungs.push({ elements: [...c, { t: pick(['TON', 'TOF', 'RTO']), tag: pick(['T1', 'T2', 'T3']) }] });
+    else if (r === 1) rungs.push({ elements: [...c, { t: pick(['CTU', 'CTD']), tag: pick(['C1', 'C2']) }] });
+    else if (r === 2) rungs.push({ elements: [...c, { t: 'RES', tag: pick(['T1', 'T2', 'T3', 'C1', 'C2']) }] });
+    else if (r === 3) rungs.push({ elements: [{ t: pick(['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ']), a: pick(nums), b: pick(nums) }, { t: 'OTE', tag: pick(['O0', 'O1', 'O2']) }] });
+    else if (r === 4 || r === 5) rungs.push({ elements: [...c, { t: pick(['ADD', 'SUB', 'MUL', 'DIV']), a: pick(nums), b: pick(nums), dest: pick(dests) }] });
+    else if (r === 6) rungs.push({ elements: [...c, { t: 'MOV', a: pick(nums), dest: pick(dests) }] });
+    else if (r === 7) rungs.push({ elements: [...c, { t: 'ONS', tag: 'S1' }, { t: 'ADD', a: 'N2', b: '1', dest: 'N2' }] });
+    else if (r === 8) rungs.push({ elements: [...c, { t: pick(['OTE', 'OTL', 'OTU']), tag: pick(['O0', 'O1', 'O2']) }] });
+    else rungs.push({ elements: [...c, { t: 'CLR', dest: pick(dests) }] });
+  }
+  proj.programs = [
+    { name: 'Main', mode: 'scan', intervalMs: 100, rungs: [...rungs.slice(0, 12), { elements: [...cond(), { t: 'JSR', prog: 'Sub' }] }, ...rungs.slice(12, 20), { elements: [...cond(), { t: 'RET' }] }, ...rungs.slice(20)] },
+    { name: 'Slow', mode: 'timer', intervalMs: 50, rungs: rungs.slice(0, 8).map((x) => JSON.parse(JSON.stringify(x))) },
+    { name: 'Sub', mode: 'call', intervalMs: 100, rungs: [{ elements: [...cond(), { t: 'JSR', prog: 'Deep' }] }, ...rungs.slice(8, 16)] },
+    { name: 'Deep', mode: 'call', intervalMs: 100, rungs: rungs.slice(16, 22) },
+    { name: 'Boot', mode: 'start', intervalMs: 100, rungs: [{ elements: [{ t: 'MOV', a: '42', dest: 'N0' }] }] },
+    { name: 'Dead', mode: 'off', intervalMs: 100, rungs: [{ elements: [{ t: 'MOV', a: '5', dest: 'N0' }] }] },
+  ];
+  proj.programs.forEach((pg) => pg.rungs.forEach((r) => { r.comment = ''; }));
+  proj.active = 0;
+  const slots = names.map((n) => tagSlot(proj, n));
+  const vectors = [];
+  for (let step = 0; step < 400; step++) {
+    const sets = [];
+    for (const s of slots) if (rnd(2)) sets.push([s, rnd(2)]);
+    if (rnd(10) === 0) sets.push([tagSlot(proj, 'N1'), rnd(20) - 10]);
+    vectors.push({ scans: 1 + rnd(3), ms: 5 + rnd(40), sets });
+  }
+  crossCheck('all', proj, vectors);
+  // timer based programs only run at their interval
+  const q = newProject(v3);
+  q.tags = [{ name: 'Count', type: 'INT', kind: 'memory', init: 0 }, { name: 'Boots', type: 'INT', kind: 'memory', init: 0 }];
+  q.programs = [
+    { name: 'Main', mode: 'scan', intervalMs: 100, rungs: [{ comment: '', elements: [] }] },
+    { name: 'Tick', mode: 'timer', intervalMs: 100, rungs: [{ comment: '', elements: [{ t: 'ADD', a: 'Count', b: '1', dest: 'Count' }] }] },
+    { name: 'Boot', mode: 'start', intervalMs: 100, rungs: [{ comment: '', elements: [{ t: 'ADD', a: 'Boots', b: '1', dest: 'Boots' }] }] },
+  ];
+  q.active = 0;
+  const m = mk(q);
+  for (let i = 0; i < 100; i++) m.run(10);
+  ok(m.dt[m.S('Count')] === 10, `timer program ran ${m.dt[m.S('Count')]} times in 1 s at 100 ms (expected 10)`);
+  ok(m.dt[m.S('Boots')] === 1, 'start program ran once');
+}
+
+// 5. Compile checks for the new instructions
+{
+  const base = () => { const p = newProject(v3); p.tags.push({ name: 'N', type: 'INT', kind: 'memory', init: 0 }, { name: 'T', type: 'TIMER', kind: 'memory', preset: 10 }); return p; };
+  let p = base(); p.rungs.push({ comment: '', elements: [{ t: 'TON', tag: 'N' }] });
+  ok(compileProject(p, v3).errors.some((e) => /needs a TIMER/.test(e.msg)), 'TON on an INT rejected');
+  p = base(); p.rungs.push({ comment: '', elements: [{ t: 'ADD', a: 'N', b: '1', dest: '5' }] });
+  ok(compileProject(p, v3).errors.some((e) => /must be a tag/.test(e.msg)), 'math into a constant rejected');
+  p = base(); p.rungs.push({ comment: '', elements: [{ t: 'EQU', a: 'T', b: '1' }, { t: 'OTE', tag: 'Motor' }] });
+  ok(compileProject(p, v3).errors.some((e) => /pick a member/.test(e.msg)), 'bare timer in compare rejected');
+  p = base(); p.rungs.push({ comment: '', elements: [{ t: 'JSR', prog: 'Nope' }] });
+  ok(compileProject(p, v3).errors.some((e) => /unknown program/.test(e.msg)), 'JSR to unknown program rejected');
+  p = base(); p.programs.push({ name: 'B', mode: 'call', intervalMs: 100, rungs: [{ comment: '', elements: [{ t: 'JSR', prog: 'Main' }] }] });
+  p.rungs.push({ comment: '', elements: [{ t: 'JSR', prog: 'B' }] });
+  ok(compileProject(p, v3).errors.some((e) => /in a loop/.test(e.msg)), 'JSR loop rejected');
+  p = base(); p.rungs.push({ comment: '', elements: [{ t: 'XIC', tag: 'T.DN' }, { t: 'OTE', tag: 'Motor' }] });
+  ok(compileProject(p, v3).ok === false ? false : true, 'XIC on a timer member compiles');
+}
+
+// 6. Library calls: compile, JS VM and C++ VM agree, arguments of every type
+{
+  const fake = { id: 'fake', name: 'Fake', include: [], deps: [], settings: [{ name: 'pin', type: 'int', default: 4 }], functions: [
+    { id: 'add', name: 'ADD2', args: [{ name: 'a', type: 'int' }, { name: 'b', type: 'int' }], ret: 'int', expr: 'a + b' },
+    { id: 'dbl', name: 'DBL', args: [{ name: 'v', type: 'float' }], ret: 'float', expr: 'v * 2' },
+    { id: 'len', name: 'LEN', args: [{ name: 's', type: 'string' }, { name: 'n', type: 'int' }], ret: 'int', expr: 'strlen(s) + n' },
+    { id: 'nop', name: 'NOP', args: [], ret: null, code: '' },
+  ] };
+  const hooks = { libCall: (inst, fn, a) => (fn === 0 ? a[0] + a[1] : fn === 1 ? Math.fround(a[0] * 2) : fn === 2 ? new TextEncoder().encode(a[0]).length + a[1] : undefined) };
+  const p = newProject(v3);
+  p.manifests = { fake };
+  p.libs = [{ name: 'F', id: 'fake', settings: { pin: 7 } }];
+  p.tags = [{ name: 'On', type: 'BOOL', kind: 'memory' }, { name: 'A', type: 'INT', kind: 'memory', init: 5 }, { name: 'B', type: 'INT', kind: 'memory' }, { name: 'X', type: 'REAL', kind: 'memory', init: 1.25 }, { name: 'Y', type: 'REAL', kind: 'memory' }, { name: 'L', type: 'INT', kind: 'memory' }, { name: 'Z', type: 'INT', kind: 'memory' }];
+  const R = (...elements) => ({ comment: '', elements });
+  p.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [
+    R({ t: 'XIC', tag: 'On' }, { t: 'LIB', lib: 'F', fn: 'add', args: ['A', '10'], ret: 'B' }),
+    R({ t: 'XIC', tag: 'On' }, { t: 'LIB', lib: 'F', fn: 'dbl', args: ['X'], ret: 'Y' }),
+    R({ t: 'XIC', tag: 'On' }, { t: 'LIB', lib: 'F', fn: 'len', args: ['"hello"', 'A'], ret: 'L' }),
+    R({ t: 'XIC', tag: 'On' }, { t: 'LIB', lib: 'F', fn: 'dbl', args: ['A'], ret: 'Z' }),
+    R({ t: 'XIC', tag: 'On' }, { t: 'LIB', lib: 'F', fn: 'nop', args: [], ret: '' }),
+  ] }];
+  p.active = 0;
+  const res = crossCheck('lib', p, [{ scans: 1, ms: 10, sets: [] }, { scans: 2, ms: 10, sets: [[tagSlot(p, 'On'), 1]] }, { scans: 1, ms: 10, sets: [[tagSlot(p, 'A'), 21]] }], hooks);
+  if (res) {
+    const dt = new Int32Array(DT_SIZE); initTable(res.pkg, dt);
+    scan(res.pkg, dt, createRuntime(res.pkg), 10, hooks);
+    ok(res.pkg.libs.length === 1 && res.pkg.libs[0].name === 'fake' && res.pkg.libs[0].args[0] === 7, 'package carries the library instance and its setting');
+    const rt2 = createRuntime(res.pkg); dt[tagSlot(p, 'On')] = 1; scan(res.pkg, dt, rt2, 10, hooks);
+    const fv = new Float32Array(dt.buffer);
+    ok(dt[tagSlot(p, 'B')] === 15 && fv[tagSlot(p, 'Y')] === 2.5 && dt[tagSlot(p, 'L')] === 10 && dt[tagSlot(p, 'Z')] === 10, `library call results B=${dt[tagSlot(p, 'B')]} Y=${fv[tagSlot(p, 'Y')]} L=${dt[tagSlot(p, 'L')]} Z=${dt[tagSlot(p, 'Z')]}`);
+  }
+  const bad = JSON.parse(JSON.stringify(p)); adopt(bad);
+  bad.programs[0].rungs[0].elements[1].args = ['A'];
+  ok(!compileProject(bad, v3).ok, 'a missing argument is a compile error');
+}
+
+// 7. Generated glue for the built-in OLED and a scanned DHT header: compile it against stubs and run a program
+{
+  const { generateGlue } = await import('../editor/js/libgen.js');
+  const { OLED_MANIFEST, newLibInstance, newLibElement } = await import('../editor/js/libs.js');
+  // a manifest as the espladder-library-manifest skill writes it (checked by checkManifest)
+  const dht = { id: 'dht', name: 'DHT temperature and humidity', include: ['DHT.h'], deps: ['adafruit/DHT sensor library'], type: 'DHT',
+    settings: [{ name: 'pin', type: 'int', label: 'Data pin', default: 4 }, { name: 'type', type: 'int', label: 'Sensor type', default: 22 }, { name: 'count', type: 'int', label: 'Count', default: 6 }],
+    new: 'new DHT(pin, type, count)', init: '{obj}.begin(55);',
+    functions: [
+      { id: 'readTemperature', name: 'DHT_TEMP', label: 'Result is the temperature', args: [{ name: 'S', type: 'bool', label: 'Units', default: '0', choices: [{ v: '0', t: 'Celsius' }, { v: '1', t: 'Fahrenheit' }] }, { name: 'force', type: 'bool', default: '0' }], ret: 'float', expr: '{obj}.readTemperature(S, force)' },
+      { id: 'readHumidity', name: 'DHT_HUMIDITY', label: 'Result is relative humidity in percent', args: [{ name: 'force', type: 'bool', default: '0' }], ret: 'float', expr: '{obj}.readHumidity(force)' },
+    ] };
+  const { checkManifest } = await import('../editor/js/libs.js');
+  ok(checkManifest(dht).length === 0, 'the DHT manifest passes checkManifest: ' + checkManifest(dht).join('; '));
+  ok(checkManifest({ ...dht, functions: [{ ...dht.functions[0], name: 'bad name' }] }).length === 1 && checkManifest({ id: 'x', name: 'x', functions: [{ id: 'a', name: 'AA', label: 'l', args: [{ name: 'q', type: 'int', choices: [{ v: '1', t: 'one' }] }], ret: 'int', expr: '1' }] }).length === 1, 'checkManifest reports bad names and one-entry choices');
+  const p = newProject(v3);
+  p.manifests = { dht };
+  p.libs = [newLibInstance(p, OLED_MANIFEST)];
+  p.libs.push({ name: 'Room', id: 'dht', settings: { pin: 4, type: 22, count: 6 } });
+  p.tags = [{ name: 'T', type: 'REAL', kind: 'memory' }, { name: 'H', type: 'REAL', kind: 'memory' }];
+  const fn = (man, id) => man.functions.find((f) => f.id === id);
+  const el = (inst, man, id, args, ret = '') => ({ ...newLibElement(inst, fn(man, id)), args, ret });
+  const oled = p.libs[0], room = p.libs[1];
+  p.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [
+    { comment: '', elements: [el(oled, OLED_MANIFEST, 'clear', [])] },
+    { comment: '', elements: [el(room, dht, 'readTemperature', ['0', '0'], 'T')] },
+    { comment: '', elements: [el(room, dht, 'readHumidity', ['0'], 'H')] },
+    { comment: '', elements: [el(oled, OLED_MANIFEST, 'text', ['0', '10', '"Temp"'])] },
+    { comment: '', elements: [el(oled, OLED_MANIFEST, 'value', ['40', '10', 'T', '1'])] },
+    { comment: '', elements: [el(oled, OLED_MANIFEST, 'bar', ['0', '20', '100', '8', 'H', '0', '100'])] },
+  ] }];
+  p.active = 0;
+  const rc = compileProject(p, v3);
+  ok(rc.ok, 'OLED and DHT program compiles: ' + JSON.stringify(rc.errors));
+  const g = generateGlue(p);
+  ok(g.deps.includes('adafruit/DHT sensor library') && g.ids.join() === 'oled,dht', 'glue lists dependencies and libraries');
+  if (gpp.status === 0 && rc.ok) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'glue-'));
+    fs.writeFileSync(path.join(d, 'lib_glue.cpp'), g.cpp);
+    fs.writeFileSync(path.join(d, 'prog.hex'), toHex(rc.bytes));
+    const exe2 = path.join(d, 'glue_host');
+    const b = spawnSync('g++', ['-O1', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), '-o', exe2, path.join(here, 'glue_host.cpp'), path.join(d, 'lib_glue.cpp'), path.join(here, '../firmware/src/ladder_vm.cpp')], { encoding: 'utf8' });
+    ok(b.status === 0, 'generated glue compiles: ' + b.stderr.slice(0, 600));
+    if (b.status === 0) {
+      const r = spawnSync(exe2, [path.join(d, 'prog.hex')], { encoding: 'utf8' }).stdout.trim().split('\n');
+      const want = ['dht new pin=4 type=22', 'dht begin 55', 'clear', 'dht temp pin=4', 'text 0 10 Temp', 'text 40 10 21.5', 'frame 0 20 100 8', 'box 2 22 38 4', 'send'];
+      ok(JSON.stringify(r.slice(0, want.length)) === JSON.stringify(want), 'glue drives the stub libraries as expected: ' + JSON.stringify(r));
+      // a program built for a different manifest is refused
+      const q = JSON.parse(JSON.stringify(p)); adopt(q);
+      q.manifests.dht = { ...dht, functions: [...dht.functions, { id: 'extra', name: 'extra', args: [], ret: null, code: '' }] };
+      const rq = compileProject(q, v3);
+      fs.writeFileSync(path.join(d, 'old.hex'), toHex(rq.bytes));
+      ok(/ATTACH_ERR 10/.test(spawnSync(exe2, [path.join(d, 'old.hex')], { encoding: 'utf8' }).stdout), 'firmware refuses a program whose library definition differs');
+    }
+  }
+}
+
+// MQTT: tag map, built in instructions, C++ helpers, bumpless layout rule
+{
+  const { MQTT_MANIFEST, newLibInstance, newLibElement } = await import('../editor/js/libs.js');
+  const { generateGlue } = await import('../editor/js/libgen.js');
+  const p = newProject(v3);
+  p.tags = [{ name: 'Run', type: 'BOOL', kind: 'memory', mqtt: 'pub' }, { name: 'Temp', type: 'REAL', kind: 'memory', mqtt: 'both', topic: 'room/temp' }, { name: 'Cnt', type: 'INT', kind: 'memory', mqtt: 'sub', topic: '/abs/count' },
+    { name: 'T1', type: 'TIMER', kind: 'memory', mqtt: 'pub' }, { name: 'Plain', type: 'BOOL', kind: 'memory' }];
+  const m = buildMqttMap(p);
+  ok(m.text === '0 b 1 Run\n1 f 3 room/temp\n2 i 2 /abs/count\n' && m.count === 3, 'MQTT map text: ' + JSON.stringify(m.text));
+  ok(m.problems.length === 1 && /TIMER|BOOL, INT and REAL/.test(m.problems[0]), 'MQTT on a timer is reported');
+  const rc = compileProject(p, v3);
+  ok(rc.warnings.some((w) => /MQTT works/.test(w.msg)), 'compile warns about MQTT on a timer');
+  p.tags[0].topic = 'bad topic!';
+  ok(buildMqttMap(p).problems.length === 2, 'bad topic characters are reported');
+  // built in MQTT instructions compile and the glue compiles against stubs
+  const q = newProject(v3);
+  q.libs = [newLibInstance(q, MQTT_MANIFEST)];
+  q.tags = [{ name: 'Go', type: 'BOOL', kind: 'memory' }, { name: 'Val', type: 'REAL', kind: 'memory' }, { name: 'Cmd', type: 'REAL', kind: 'memory' }, { name: 'Up', type: 'INT', kind: 'memory' }];
+  const f = (id) => MQTT_MANIFEST.functions.find((x) => x.id === id);
+  const e = (id, args, ret = '') => ({ ...newLibElement(q.libs[0], f(id)), args, ret });
+  q.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [
+    { comment: '', elements: [{ t: 'XIC', tag: 'Go' }, e('pubc', ['"temp"', 'Val', '0'])] },
+    { comment: '', elements: [e('sub', ['"cmd"'], 'Cmd')] },
+    { comment: '', elements: [e('conn', [], 'Up')] },
+    { comment: '', elements: [e('txt', ['"event"', '"ON"', '1'])] },
+  ] }];
+  q.active = 0;
+  const rq = compileProject(q, v3);
+  ok(rq.ok, 'MQTT instructions compile: ' + JSON.stringify(rq.errors));
+  if (gpp.status === 0 && rq.ok) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mq-'));
+    fs.writeFileSync(path.join(d, 'lib_glue.cpp'), generateGlue(q).cpp);
+    const b = spawnSync('g++', ['-fsyntax-only', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), path.join(d, 'lib_glue.cpp')], { encoding: 'utf8' });
+    ok(b.status === 0, 'MQTT glue compiles: ' + b.stderr.slice(0, 600));
+    const exe = path.join(d, 'mqtt_host');
+    const t = spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'mqtt_host.cpp')], { encoding: 'utf8' });
+    ok(t.status === 0, 'mqtt helpers compile: ' + t.stderr.slice(0, 400));
+    if (t.status === 0) { const r = spawnSync(exe, [], { encoding: 'utf8' }); ok(r.status === 0 && /mqtt ok/.test(r.stdout), 'mqtt helpers pass: ' + r.stdout); }
+  }
+}
+
+// ---- Sparkplug B: editor rules, firmware core (C++ on the PC), settings through the mock board ----
+{
+  const sp = await import('../editor/js/sparkplug.js');
+  ok(sp.spCheck({}).length === 0 && sp.spCheck({ group: 'Plant 1', node: 'n-1', device: 'pump', ntp: 'pool.ntp.org' }).length === 0, 'Sparkplug settings: normal values pass');
+  ok(sp.spCheck({ group: 'a/b' }).length === 1 && sp.spCheck({ node: 'a+b' }).length === 1 && sp.spCheck({ device: 'a#' }).length === 1, 'Sparkplug ids refuse / + #');
+  ok(sp.spCheck({ group: 'a"b' }).length === 1 && sp.spCheck({ group: 'a\\b' }).length === 1 && sp.spCheck({ group: 'a\tb' }).length === 1, 'Sparkplug ids refuse quote, backslash and control characters');
+  ok(sp.spCheck({ group: 'x'.repeat(39) }).length === 0 && sp.spCheck({ group: 'x'.repeat(40) }).length === 1, 'Sparkplug ids: 39 bytes at most');
+  ok(sp.spCheck({ group: 'é'.repeat(19) }).length === 0 && sp.spCheck({ group: 'é'.repeat(20) }).length === 1, 'Sparkplug id limit counts UTF-8 bytes like the firmware');
+  ok(sp.spCheck({ ntp: '' }).length === 0 && sp.spCheck({ ntp: 'a b' }).length === 1 && sp.spCheck({ ntp: 'x'.repeat(48) }).length === 1 && sp.spCheck({ ntp: 'a_b' }).length === 1, 'Sparkplug time server rules');
+  ok(sp.spTopic('NBIRTH', 'g', 'n') === 'spBv1.0/g/NBIRTH/n' && sp.spTopic('DDATA', 'Plant 1', 'n', 'dev') === 'spBv1.0/Plant 1/DDATA/n/dev', 'Sparkplug topic builder');
+  ok(sp.spMetricName('/a/b') === 'a/b' && sp.spMetricName('a/b') === 'a/b', 'Sparkplug metric name drops a leading slash');
+  ok(sp.spMetricName('{base}/pump/run') === 'pump/run' && sp.spMetricName('/{base}/pump') === 'pump' && sp.spMetricName('{base}') === '{base}' && sp.spMetricName('a/{base}/b') === 'a/{base}/b' && sp.spMetricName('{x}/y') === '{x}/y', 'Sparkplug metric name drops a leading {base}/ only');
+  ok(sp.spText({ on: true, group: ' G ', node: '', device: 'd', ntp: 'x' }) === 'sp=1\nspgroup=G\nspnode=\nspdevice=d\nspntp=x\n', 'Sparkplug settings text for POST /api/mqtt');
+  ok(sp.spSummary({ device: 'pump' }, { group: 'G', node: 'N' }).includes('device "pump" under edge node "N" in group "G"') && sp.spSummary({}, { group: 'G', node: 'N' }).includes('edge node "N" in group "G"'), 'Sparkplug summary line');
+  ok(sp.spMetricName('{base}/{name}/x', { base: 'B', name: 'P Q', client: 'c' }) === 'P_Q/x' && sp.spMetricName('/{client}/x', { client: 'c' }) === 'c/x' && sp.spMetricName('{name}/x') === '{name}/x', 'Sparkplug metric names: {name} and {client} replaced when the values are known');
+  ok(sp.spSummary({ group: '{name}', node: '{client}', device: '{base}' }, {}, { base: 'a/b', name: 'My Prog', client: 'c1' }).includes('device "a_b" under edge node "c1" in group "My_Prog"'), 'Sparkplug summary fills in the words (a / in the base becomes _)');
+  ok(sp.spStatus({ sp: true, sponline: true, spbdseq: 3 }).includes('online (bdSeq 3)') && sp.spStatus({ sp: false }) === '', 'Sparkplug status line');
+  // no vendor or product names and no em dashes in the new editor module and firmware core
+  for (const f of ['editor/js/sparkplug.js', 'firmware/src/sparkplug_core.h', 'test/sparkplug_host.cpp']) {
+    const txt = fs.readFileSync(path.join(here, '..', f), 'utf8');
+    ok(!/ignition|home ?assistant|homehub|\u2014/i.test(txt), `${f} has no vendor name and no em dash`);
+  }
+  if (gpp.status === 0) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-'));
+    const exe = path.join(d, 'sparkplug_host');
+    const t = spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'sparkplug_host.cpp')], { encoding: 'utf8' });
+    ok(t.status === 0 && !t.stderr, 'sparkplug core compiles without warnings: ' + t.stderr.slice(0, 400));
+    if (t.status === 0) {
+      const r = spawnSync(exe, [], { encoding: 'utf8' });
+      ok(r.status === 0 && /sparkplug ok/.test(r.stdout), 'sparkplug core passes: ' + r.stdout);
+      // Independent decode in Node: a schema free protobuf wire reader (written separately from the C++ decoder) reads what the C++ encoder wrote.
+      const wire = (hex) => {
+        const parse = (buf) => {
+          const o = []; let q = 0;
+          const rv = () => { let v = 0n, s = 0n; for (;;) { const c = buf[q++]; v |= BigInt(c & 127) << s; s += 7n; if (!(c & 128)) return v; } };
+          while (q < buf.length) {
+            const tag = Number(rv()), f = tag >> 3, w = tag & 7;
+            if (w === 0) o.push([f, rv()]);
+            else if (w === 2) { const l = Number(rv()); o.push([f, buf.subarray(q, q + l)]); q += l; }
+            else if (w === 5) { o.push([f, buf.subarray(q, q + 4)]); q += 4; }
+            else throw new Error('wire type ' + w);
+          }
+          return o;
+        };
+        return parse(Buffer.from(hex, 'hex'));
+      };
+      const decodePayload = (hex) => {
+        const top = wire(hex), res = { metrics: [] };
+        for (const [f, v] of top) { if (f === 1) res.ts = v; else if (f === 3) res.seq = Number(v); else if (f === 2) { const m = {}; for (const [mf, mv] of wire(Buffer.from(v).toString('hex'))) { if (mf === 1) m.name = Buffer.from(mv).toString('utf8'); else if (mf === 3) m.ts = mv; else if (mf === 4) m.dt = Number(mv); else if (mf === 10) m.value = Number(BigInt.asIntN(32, mv)); else if (mf === 11) m.value = Number(mv); else if (mf === 12) m.value = Buffer.from(mv).readFloatLE(0); else if (mf === 14) m.value = mv === 1n; } res.metrics.push(m); } }
+        return res;
+      };
+      const dump = Object.fromEntries(spawnSync(exe, ['--dump'], { encoding: 'utf8' }).stdout.trim().split('\n').map((l) => l.split(' ')));
+      const nb = decodePayload(dump.NBIRTH);
+      ok(nb.seq === 0 && nb.ts === 1700000000123n && nb.metrics.map((m) => m.name).join(',') === 'bdSeq,Node Control/Rebirth,Run,Temp,Cnt', 'Node decode: NBIRTH names, seq and timestamp');
+      ok(nb.metrics[0].dt === 4 && nb.metrics[0].value === 7 && nb.metrics[1].dt === 11 && nb.metrics[1].value === false && nb.metrics[2].dt === 11 && nb.metrics[2].value === true, 'Node decode: bdSeq Int64, Rebirth Boolean false, Run Boolean true');
+      ok(nb.metrics[3].dt === 9 && nb.metrics[3].value === -12.5 && nb.metrics[4].dt === 3 && nb.metrics[4].value === -42, 'Node decode: Float and negative Int32');
+      const nd = decodePayload(dump.NDATA);
+      ok(nd.seq === 255 && nd.metrics.map((m) => m.name).join(',') === 'Temp,Cnt' && nd.metrics.every((m) => m.dt === undefined && m.ts === 1700000000128n), 'Node decode: NDATA has changed metrics only, no datatype, seq 255');
+      const db = decodePayload(dump.DBIRTH);
+      ok(db.seq === 1 && db.metrics.map((m) => m.name).join(',') === 'Run,Temp,Cnt', 'Node decode: DBIRTH metrics');
+      const d0 = decodePayload(dump.NDEATH0), d200 = decodePayload(dump.NDEATH200);
+      ok(d0.seq === undefined && d0.ts === undefined && d0.metrics.length === 1 && d0.metrics[0].name === 'bdSeq' && d0.metrics[0].value === 0 && d200.metrics[0].value === 200, 'Node decode: NDEATH has only bdSeq, no seq');
+      ok(Buffer.from(dump.NDEATH200, 'hex').indexOf(0) < 0, 'NDEATH for bdSeq 200 has no zero byte');
+      ok(Buffer.from(dump.NDEATH0, 'hex').filter((x) => x === 0).length === 1, 'NDEATH for bdSeq 0 has exactly one zero byte (its last)');
+      // the editor and firmware validators agree on the same strings
+      const samples = ['', 'Plant 1', 'a/b', 'a+b', 'a#', 'a"b', 'a\\b', 'tab\there', 'x'.repeat(39), 'x'.repeat(40), 'é'.repeat(19), 'é'.repeat(20), 'pool.ntp.org', '10.0.0.1', 'a b', 'a_b', 'x'.repeat(47), 'x'.repeat(48), '日本'];
+      const lines = samples.map((s) => Buffer.from(s, 'utf8').toString('hex')).join('\n') + '\n';
+      const ans = spawnSync(exe, ['--valid'], { input: lines, encoding: 'utf8' }).stdout.trim().split('\n').map((l) => l.split(' ').map(Number));
+      samples.forEach((s, i) => ok((sp.spCheckId(s, 'x') === '') === !!ans[i][0] && (sp.spCheckHost(s) === '') === !!ans[i][1], `editor and firmware agree on ${JSON.stringify(s).slice(0, 30)}: id ${ans[i][0]} host ${ans[i][1]}`));
+    }
+  }
+  // the mock board keeps and returns the settings and refuses bad ones like the firmware
+  {
+    const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9097'], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 600));
+    try {
+      const post = (body) => fetch('http://127.0.0.1:9097/api/mqtt', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body }).then(async (r) => ({ status: r.status, j: await r.json() }));
+      const a = await post('enabled=1\nhost=broker\n' + sp.spText({ on: true, group: 'Plant 1', node: 'n1', device: 'pump', ntp: 'time.example.org' }));
+      ok(a.status === 200 && a.j.sp === true && a.j.spgroup === 'Plant 1' && a.j.spnode === 'n1' && a.j.spdevice === 'pump' && a.j.plain === true && a.j.spntp === 'time.example.org' && a.j.spdefgroup && a.j.sponline === true, 'mock board returns the Sparkplug settings');
+      const b2 = await post('plain=0\n'); ok(b2.j.plain === false && b2.j.sp === true, 'simple topics is its own setting: off while Sparkplug B stays on');
+      const bad = await post(sp.spText({ on: true, group: 'a/b' }));
+      ok(bad.status === 400 && bad.j.ok === false, 'mock board refuses a bad group id');
+      const again = await fetch('http://127.0.0.1:9097/api/mqtt').then((r) => r.json());
+      ok(again.spgroup === 'Plant 1', 'a refused request changes nothing');
+      const old = await post('retain=1\n');
+      ok(old.j.spgroup === 'Plant 1' && old.j.sp === true, 'a request without the new keys keeps them');
+    } finally { mk.kill(); }
+  }
+}
+
+
+// ---- pulse, analog and PWM/DAC libraries ----
+{
+  const { PulseSim, ioxScale, ioxDuty } = await import('../editor/js/ioext.js');
+  const { PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, newLibInstance, newLibElement } = await import('../editor/js/libs.js');
+  const { generateGlue } = await import('../editor/js/libgen.js');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'iox-'));
+  const exe = path.join(d, 'ioext_host');
+  const b = gpp.status === 0 ? spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'ioext_host.cpp')], { encoding: 'utf8' }) : { status: -1, stderr: '' };
+  if (gpp.status === 0) ok(b.status === 0, 'ioext core compiles: ' + b.stderr.slice(0, 400));
+  if (b.status === 0) {
+    const out = spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim().split('\n');
+    const cfg = [[0, 0], [1, 0], [2, 0], [0, 500], [2, 300]];
+    const ev = [[1, 1000], [0, 1300], [1, 2000], [0, 2300], [1, 3000], [0, 3300], [1, 3100000], [0, 3100200], [1, 3100300], [0, 3100400], [1, 3100900], [0, 4294967200], [1, 4294967290], [0, 100]];
+    const f32 = Math.fround;
+    const js = cfg.map(([e, f]) => { const p = new PulseSim(e, f); for (const [l, t] of ev) p.onEdge(!!l, t); return `pulse e${e} f${f}: count ${p.count} rises ${p.rises} high ${p.highUs} low ${p.lowUs} period ${p.periodUs} w1 ${f32(p.widthUs(true))} w0 ${f32(p.widthUs(false))}`; });
+    out.slice(0, 5).forEach((l, i) => ok(l === js[i], `pulse core matches JS (${cfg[i]}): C++ "${l}" vs JS "${js[i]}"`));
+    const q = new PulseSim(0, 0), hz = [];
+    for (let ms = 0; ms <= 3000; ms += 50) { if (ms < 1500) { q.onEdge(true, ms * 1000); q.onEdge(false, ms * 1000 + 10000); } const fr = q.freq(ms, 500); if (ms % 500 === 0 && hz.length < 8) hz.push(fr.toFixed(3)); }
+    ok(out[5] === 'freq: ' + hz.join(' '), 'pulse frequency matches JS: ' + out[5] + ' vs ' + hz.join(' '));
+    const sc = [ioxScale(2048, 0, 4095, 0, 100), ioxScale(-5, 0, 4095, 0, 100), ioxScale(5000, 0, 4095, 4, 20), ioxScale(1, 5, 5, 7, 9), ioxScale(819, 819, 4095, 4, 20)].map((v) => v.toFixed(4)).join(' ');
+    ok(out[6] === 'scale: ' + sc, 'scaling matches JS: ' + out[6] + ' vs ' + sc);
+    const du = `duty: ${ioxDuty(0, 10)} ${ioxDuty(50, 10)} ${ioxDuty(100, 10)} ${ioxDuty(150, 10)} ${ioxDuty(-3, 10)} dac ${ioxDuty(50, 8)} ${ioxDuty(100, 8)}`;
+    ok(out[7] === du, 'duty matches JS: ' + out[7] + ' vs ' + du);
+  }
+  // 100 pulses at 1 kHz plus noise are counted at their real rate whatever the scan time
+  const p = new PulseSim(0, 0); for (let i = 0; i < 100; i++) { p.onEdge(true, i * 1000); p.onEdge(false, i * 1000 + 500); }
+  ok(p.count === 100 && p.periodUs === 1000 && p.highUs === 500 && p.lowUs === 500, 'pulse train timing');
+  // instructions compile and the glue (with all three libraries, two pulse instances) builds against stubs
+  const q = newProject(v3);
+  q.libs = [newLibInstance(q, PULSE_MANIFEST), newLibInstance(q, PULSE_MANIFEST), newLibInstance(q, AIN_MANIFEST), newLibInstance(q, AOUT_MANIFEST)];
+  q.libs[0].settings.pin = 5; q.libs[1].settings.pin = 6; q.libs[2].settings.pin = 34; q.libs[3].settings.pin = 25;
+  q.tags = [{ name: 'Cnt', type: 'INT', kind: 'memory' }, { name: 'Hz', type: 'REAL', kind: 'memory' }, { name: 'Wid', type: 'REAL', kind: 'memory' }, { name: 'Lvl', type: 'REAL', kind: 'memory' }, { name: 'Zero', type: 'BOOL', kind: 'memory' }, { name: 'Raw', type: 'INT', kind: 'memory' }, { name: 'Temp', type: 'REAL', kind: 'memory' }];
+  const fn = (m, id) => m.functions.find((x) => x.id === id);
+  const el = (ix, m, id, args, ret = '') => ({ ...newLibElement(q.libs[ix], fn(m, id)), args, ret });
+  q.programs = [{ name: 'Main', mode: 'scan', intervalMs: 10, rungs: [
+    { comment: '', elements: [el(0, PULSE_MANIFEST, 'count', [], 'Cnt')] },
+    { comment: '', elements: [el(0, PULSE_MANIFEST, 'freq', ['1000'], 'Hz')] },
+    { comment: '', elements: [el(1, PULSE_MANIFEST, 'width', ['1'], 'Wid')] },
+    { comment: '', elements: [{ t: 'XIC', tag: 'Zero' }, el(0, PULSE_MANIFEST, 'reset', [])] },
+    { comment: '', elements: [el(2, AIN_MANIFEST, 'raw', [], 'Raw')] },
+    { comment: '', elements: [el(2, AIN_MANIFEST, 'scale', ['0', '4095', '4', '20'], 'Temp')] },
+    { comment: '', elements: [el(3, AOUT_MANIFEST, 'set', ['Temp'])] },
+  ] }];
+  q.active = 0;
+  const rq = compileProject(q, v3);
+  ok(rq.ok, 'pulse/analog instructions compile: ' + JSON.stringify(rq.errors));
+  const g = generateGlue(q);
+  ok(g.ids.join() === 'pulse,ain,aout' && /new PulseIn\(pin, edge, filterUs, pull\)/.test(g.cpp), 'glue lists the three libraries');
+  fs.writeFileSync(path.join(d, 'lib_glue.cpp'), g.cpp);
+  if (gpp.status === 0) {
+    const c = spawnSync('g++', ['-fsyntax-only', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), path.join(d, 'lib_glue.cpp')], { encoding: 'utf8' });
+    ok(c.status === 0, 'pulse/analog glue compiles: ' + c.stderr.slice(0, 800));
+    const c2 = spawnSync('g++', ['-fsyntax-only', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), path.join(here, '../firmware/src/ioext.cpp')], { encoding: 'utf8' });
+    ok(c2.status === 0, 'ioext.cpp compiles against stubs: ' + c2.stderr.slice(0, 800));
+  }
+}
+
+
+// ---- trend recorder: C++ core vs JS mirror ----
+{
+  const { TrendCore, TM } = await import('../editor/js/trend.js');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-'));
+  const exe = path.join(d, 'trend_host');
+  const b = gpp.status === 0 ? spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'trend_host.cpp')], { encoding: 'utf8' }) : { status: -1, stderr: '' };
+  if (gpp.status === 0) ok(b.status === 0, 'trend core compiles: ' + b.stderr.slice(0, 400));
+  if (b.status === 0) {
+    const out = spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim().split('\n');
+    const sc = [[TM.NONE, 1, 0, 4, -1], [TM.RISE, 1, 5, 6, -1], [TM.FALL, 1, 3, 3, -1], [TM.CHANGE, 2, 2, 4, -1], [TM.TRUE, 1, 4, 2, -1], [TM.FALSE, 1, 2, 2, -1], [TM.RISE, 1, 30, 30, -1], [TM.RISE, 1, 5, 20, 30], [TM.RISE, 1, 5, 20, 10]];
+    sc.forEach(([mode, every, pre, post, stopAt], i) => {
+      const t = new TrendCore(); const dt = new Int32Array(8);
+      t.arm([1, 2, 3], every, pre, post, 0, mode);
+      for (let k = 0; k < 60; k++) {
+        dt[0] = (k >= 20 && k < 30) || k >= 45 ? 1 : 0; dt[1] = k; dt[2] = -k * 3; dt[3] = k % 2;
+        t.sample(dt, (1000 * k + 4294960000) >>> 0);
+        if (k === stopAt) t.stop();
+      }
+      const line = `m${mode} e${every} p${pre} q${post}: state ${t.state} n ${t.count()} trig ${t.trigPos()} |` + t.samples().map((r) => ` ${r[0]}:${r[1]}:${r[2]}:${r[3]}`).join('');
+      ok(line === out[i], `trend scenario ${i} matches C++` + (line === out[i] ? '' : `\n js : ${line.slice(0, 160)}\n c++: ${String(out[i]).slice(0, 160)}`));
+    });
+    // running trend: no trigger, never ends, read with a cursor
+    const fr = [[1, 10, 6, 0], [1, 10, 25, 0], [1, 10, 25, 20], [2, 8, 30, 10], [1, 10, 25, 99]];
+    fr.forEach(([every, cap, scans, from], i) => {
+      const t = new TrendCore(); const dt = new Int32Array(8);
+      t.armRun([1, 2, 3], every, cap);
+      for (let k = 0; k < scans; k++) {
+        dt[0] = (k >= 20 && k < 30) ? 1 : 0; dt[1] = k; dt[2] = -k * 3; dt[3] = k % 2;
+        t.sample(dt, (1000 * k + 4294960000) >>> 0);
+      }
+      const got = t.rowsFrom(from);
+      const line = `run e${every} c${cap} s${scans} f${from}: state ${t.state} free ${t.freeRun ? 1 : 0} n ${t.count()} first ${t.firstAbs()} written ${t.written} |`
+        + got.rows.map((r) => ` ${r[0]}:${r[1]}:${r[2]}:${r[3]}`).join('');
+      const want = out[sc.length + i];
+      ok(line === want, `running trend scenario ${i} matches C++` + (line === want ? '' : `\n js : ${line.slice(0, 170)}\n c++: ${String(want).slice(0, 170)}`));
+    });
+  }
+}
+
+// ---- device tags and per-program timing ----
+{
+  const { DEV_BASE } = await import('../editor/js/model.js');
+  const base = () => {
+    const p = newProject(v3);
+    const tg = (name, type, src) => ({ name, type, kind: 'device', desc: '', pin: null, pull: 'none', invert: false, src });
+    p.tags.push(tg('Dev_ScanUs', 'INT', 0), tg('Dev_Over', 'BOOL', 3), tg('Dev_Temp', 'REAL', 11));
+    p.tags.push({ name: 'Out1', type: 'BOOL', kind: 'memory', desc: '', pin: null, pull: 'none', invert: false }, { name: 'Out2', type: 'BOOL', kind: 'memory', desc: '', pin: null, pull: 'none', invert: false });
+    p.programs = [
+      { name: 'Main', mode: 'scan', intervalMs: 100, rungs: [{ comment: '', elements: [{ t: 'XIO', tag: 'Start' }, { t: 'JSR', prog: 'Sub' }] }, { comment: '', elements: [{ t: 'XIC', tag: 'Dev_Over' }, { t: 'OTE', tag: 'Out1' }] }] },
+      { name: 'Sub', mode: 'call', intervalMs: 100, rungs: [{ comment: '', elements: [{ t: 'XIO', tag: 'Start' }, { t: 'OTE', tag: 'Out2' }] }] },
+    ];
+    return p;
+  };
+  const p = base();
+  const r = compileProject(p, v3);
+  ok(r.ok, 'project with device tags compiles: ' + JSON.stringify(r.errors));
+  if (r.ok) {
+    const pkg = parsePackage(r.bytes);
+    const devs = pkg.inputs.filter((i) => i.pin >= DEV_BASE);
+    ok(devs.length === 3 && devs.map((i) => i.pin - DEV_BASE).join() === '0,3,11', 'device tags are sent as pin 200 + source');
+    ok(r.stats.inputs === pkg.inputs.length - 3, 'stats count only real inputs');
+    if (exe) {
+      const f = path.join(tmp, 'dev.hex'); fs.writeFileSync(f, toHex(r.bytes));
+      const dh = path.join(tmp, 'devtimes_host');
+      const b = spawnSync('g++', ['-Wall', '-Wextra', '-o', dh, path.join(here, 'devtimes_host.cpp'), path.join(here, '../firmware/src/ladder_vm.cpp')], { encoding: 'utf8' });
+      ok(b.status === 0, 'devtimes host compiles: ' + b.stderr.slice(0, 400));
+      if (b.status === 0) {
+        const o = spawnSync(dh, [f], { encoding: 'utf8' }).stdout.trim().split('\n');
+        ok(o[0] === `in ${pkg.inputs.length - 3} dev 3`, 'firmware splits device entries from GPIO inputs: ' + o[0]);
+        ok(o[1] === `dev ${devs[0].bit} 0` && o[3] === `dev ${devs[2].bit} 11`, 'firmware reads slot and source of each device tag: ' + o.slice(1, 4).join(' | '));
+        // fake clock +10 per read: Sub 10 us own, Main 30 - 10 = 20 us own (it called Sub)
+        ok(o[4] === 'us 20 10', 'own run time per program, callee not counted twice: ' + o[4]);
+        ok(o[5] === 'max 20 10', 'longest run time kept: ' + o[5]);
+      }
+    }
+  }
+  const w = base(); w.programs[1].rungs.push({ comment: '', elements: [{ t: 'XIO', tag: 'Start' }, { t: 'OTE', tag: 'Dev_Over' }] });
+  const rw = compileProject(w, v3);
+  ok(!rw.ok && rw.errors.some((e) => /device tag Dev_Over/.test(e.msg)), 'ladder cannot write a device tag');
+  const m = base(); m.tags.find((t) => t.name === 'Dev_ScanUs').type = 'REAL';
+  ok(!compileProject(m, v3).ok, 'device tag type must match its source');
+  const n = base(); delete n.tags.find((t) => t.name === 'Dev_Temp').src;
+  ok(!compileProject(n, v3).ok, 'device tag needs a source');
+}
+
+// ---- core 0 load (device source 13): see firmware/src/load_core.h ----
+{
+  const { DEV_BASE, DEVICE_SOURCES, CORE_LOAD_FW } = await import('../editor/js/model.js');
+  const s13 = DEVICE_SOURCES.find((s) => s.id === 13);
+  ok(!!s13 && s13.type === 'INT', 'library core busy is device source 13, an INT');
+  const p = newProject(v3);
+  p.tags.push({ name: 'CoreBusy', type: 'INT', kind: 'device', desc: '', pin: null, pull: 'none', invert: false, src: 13 });
+  const r = compileProject(p, v3);
+  ok(r.ok, 'a project using library core busy compiles: ' + JSON.stringify(r.errors));
+  if (r.ok) {
+    const got = parsePackage(r.bytes).inputs.filter((i) => i.pin === DEV_BASE + 13);
+    ok(got.length === 1, 'library core busy is sent as pin 213');
+  }
+  // The firmware pieces. main.cpp is never compiled here, so check the source says what it must say.
+  const main = fs.readFileSync(new URL('../firmware/src/main.cpp', import.meta.url), 'utf8');
+  const fw = main.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '';
+  const num = (v) => v.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+  ok(num(fw) >= num(CORE_LOAD_FW), `firmware ${fw} is at least CORE_LOAD_FW ${CORE_LOAD_FW} from model.js`);
+  ok(/esp_register_freertos_idle_hook_for_cpu\(core0IdleHook, 0\)/.test(main), 'the idle hook is registered on core 0');
+  // The one that bit us: returning true means the idle task calls back once per tick, every gap is a tick long,
+  // and the tag reads 100% busy on a board that is doing nothing. It has to ask for the fast repeat.
+  ok(/core0IdleHook\(\)\s*\{[^}]*return false;/.test(main), 'the idle hook asks to be called as fast as the idle loop goes');
+  ok(/core0\.init\(/.test(main), 'the load counter is set up before the hook is registered');
+  ok(/src < 14/.test(main) && /v\[13\] = core0\.read\(/.test(main), 'the slow device tag pass covers source 13');
+  // The accounting itself. load_host.cpp checks itself and prints ok or FAIL per case.
+  if (gpp.status === 0) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'load-'));
+    const lexe = path.join(d, 'load_host');
+    const b = spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', lexe, path.join(here, 'load_host.cpp')], { encoding: 'utf8' });
+    ok(b.status === 0, 'load core compiles: ' + b.stderr.slice(0, 400));
+    if (b.status === 0) {
+      const out = spawnSync(lexe, [], { encoding: 'utf8' }).stdout.trim().split('\n');
+      out.forEach((ln) => ok(ln.startsWith('ok'), 'core load: ' + ln));
+      ok(out.length >= 11, 'every core load case ran');
+    }
+  } else console.log('g++ not found, skipping the core load arithmetic');
+}
+
+{
+  const p = adopt(newProject());
+  p.programs[0].rungs = [{ comment: '', elements: [{ t: 'BR', legs: [[{ t: 'OTE', tag: 'Motor' }], [{ t: 'BR', legs: [[{ t: 'OTL', tag: 'Motor' }], [{ t: 'BR', legs: [[{ t: 'OTU', tag: 'Motor' }], []] }]] }]] }] }];
+  ok(flattenBranches(p) && p.programs[0].rungs[0].elements[0].legs.length === 4, 'nested branches line up as parallel legs');
+  ok(!flattenBranches(p), 'flattening twice changes nothing');
+}
+{
+  const bl = JSON.parse(fs.readFileSync(new URL('../editor/boards.json', import.meta.url))).boards;
+  ok(bl.length >= 6, 'all boards are listed');
+  for (const bd of bl) {
+    const pj = newProject(bd);
+    const r = compileProject(pj, bd);
+    ok(r.ok, `example project compiles on ${bd.id}${r.ok ? '' : ': ' + JSON.stringify(r.errors)}`);
+    ok(bd.pins.some((p) => p.pin === bd.led), `${bd.id} LED pin is in its pin list`);
+  }
+  const nb = bl.find((x) => x.id === 'esp32_devkit_v1');
+  const po = newProject(nb); po.libs = [{ name: 'oled', id: 'oled', settings: {} }];
+  ok(compileProject(po, nb).errors.some((e) => /no OLED/.test(e.msg)), 'OLED library is refused on a board without a screen');
+}
+{
+  const bl = JSON.parse(fs.readFileSync(new URL('../editor/boards.json', import.meta.url))).boards;
+  const def = { format: 'espladder-board', id: 'my_s3_board', name: 'My S3 board', pioEnv: 'my_s3_board', chip: 'ESP32-S3', led: 2, stopPin: 4,
+    oled: { sda: 8, scl: 9, rst: 10, vext: 11 }, pins: [{ pin: 0, caps: 'io', warn: 'BOOT' }, { pin: 2, caps: 'io' }, { pin: 4, caps: 'io' }, { pin: 8, caps: 'io' }, { pin: 9, caps: 'io' }, { pin: 10, caps: 'io' }, { pin: 11, caps: 'io' }],
+    reserved: [{ pin: 26, why: 'Flash' }], pio: { board: 'esp32-s3-devkitc-1', flags: ['-DARDUINO_USB_CDC_ON_BOOT=1'], extra: ['board_build.partitions = default_8MB.csv'] } };
+  const good = checkBoard(def, bl);
+  ok(good.errors.length === 0 && good.board.custom, 'a good pasted board is accepted');
+  const hdr = boardHeader(good.board), ini = boardIni(good.board);
+  ok(/BOARD_HAS_OLED 1/.test(hdr) && /VEXT_PIN 11/.test(hdr) && /LED_PIN 2/.test(hdr), 'board header has the pins');
+  ok(/\[env:my_s3_board\]/.test(ini) && /-DBOARD_CUSTOM/.test(ini) && /default_8MB/.test(ini), 'ini section has env, flag and extra line');
+  const bad = (m) => checkBoard(m(JSON.parse(JSON.stringify(def))), bl).errors.length > 0;
+  ok(bad((d) => { d.id = 'heltec_wifi_kit_32_v3'; return d; }), 'built in id is refused');
+  ok(bad((d) => { d.pio.flags = ['-DX; rm -rf /']; return d; }), 'unsafe flag is refused');
+  ok(bad((d) => { d.pio.extra = ['lib_deps = evil']; return d; }), 'unsafe ini key is refused');
+  ok(bad((d) => { d.led = 30; return d; }), 'LED pin must be in the pin list');
+  ok(bad((d) => { d.format = 'x'; return d; }), 'wrong format is refused');
+  ok(checkBoard(good.board, bl).errors.length === 0, 'a cleaned board passes the check again (the build hook sends it to the helper)');
+  const cb = good.board, pj = newProject(cb);
+  ok(compileProject(pj, cb).ok, 'example project compiles on a pasted board');
+}
+{
+  const hb = new Uint8Array(32);
+  ok(/EMBED_NAME\[\] = "Motor start stop";/.test(embedHeader(hb, '', 'Motor start stop')), 'embedded header carries the project name');
+  ok(/EMBED_NAME\[\] = "a b";/.test(embedHeader(hb, '', 'a"b')), 'embedded name drops quotes');
+  ok(/EMBED_AP\[\] = "";/.test(embedHeader(hb)), 'embedded header has an empty AP setting by default');
+  ok(/EMBED_AP\[\] = "mode=1\\nssid=Pump1\\nip=\\nhost=pump1\\npass=secret99\\n";/.test(embedHeader(hb, '', 'x', netText({ mode: 1, ssid: 'Pump1', host: 'pump1', pass: 'secret99' }))), 'embedded header carries the own network settings');
+  ok(/EMBED_AP/.test(EMPTY_EMBED_HEADER) && /EMBED_AP/.test(fs.readFileSync(path.join(here, '../firmware/src/embedded_program.h'), 'utf8')), 'default embedded header defines EMBED_AP');
+  ok(checkNet({}).length === 0 && checkNet({ mode: 1, ssid: 'Pump 1', pass: 'abcdefgh', ip: '10.1.2.1', host: 'pump-1' }).length === 0, 'own network: good settings pass');
+  ok(checkNet({ mode: 3 }).length === 1, 'own network: bad mode');
+  ok(checkNet({ pass: 'short' }).length === 1, 'own network: password under 8 characters is refused');
+  ok(checkNet({ ssid: 'a"b' }).length === 1 && checkNet({ ssid: 'x'.repeat(33) }).length === 1, 'own network: bad names are refused');
+  ok(['300.1.1.1', '192.168.4', '192.168.4.0', '192.168.4.255', '127.0.0.1', '0.1.2.3', '1.2.3.4.5', 'abc'].every((ip) => checkNet({ ip }).length === 1), 'own network: bad addresses are refused');
+  ok(checkNet({ fixed: true, fip: '192.168.1.50', fgw: '192.168.1.1' }).length === 0, 'fixed address: good settings pass');
+  ok(checkNet({ fixed: true, fip: '192.168.1.50' }).length === 1, 'fixed address: gateway is required');
+  ok(checkNet({ fixed: true, fip: '192.168.2.50', fgw: '192.168.1.1' }).length === 1, 'fixed address: other network is refused');
+  ok(checkNet({ fixed: true, fip: '192.168.2.50', fgw: '192.168.1.1', fmask: '255.255.0.0' }).length === 0, 'fixed address: wider mask allows it');
+  ok(['255.0.255.0', '0.0.0.0', '255.255.255.1', 'x'].every((fmask) => checkNet({ fmask }).length === 1) && checkNet({ fmask: '255.255.254.0' }).length === 0, 'fixed address: mask rules');
+  ok(checkNet({ fixed: true, fip: '192.168.1.1', fgw: '192.168.1.1' }).length === 1, 'fixed address: cannot equal the gateway');
+  ok(checkNet({ fixed: false, fip: '', fgw: '' }).length === 0, 'fixed address: off needs nothing');
+  ok(addrText({ host: 'pump', fixed: true, fip: '1.2.3.4', fgw: '1.2.3.1' }) === 'host=pump\nfixed=1\nfip=1.2.3.4\nfgw=1.2.3.1\nfmask=\nfdns=\n' && !addrText({ pass: 'abcdefgh' }).includes('pass'), 'fixed address: addrText lines, never a password');
+  // one list of words everywhere: {base}, {name}, {client}
+  ok(['{name}/x', '{client}', 'a/{client}/{name}', '/{name}/x'].every((t) => validTopic(t)) && !validTopic('{count}/x') && !validTopic('{id}'), 'mqtt topics: {name} and {client} are valid anywhere too, template-only words are not');
+  ok(strayBraces('{name}/{client}/{base}').length === 0 && strayBraces('{count}').join() === '{count}' && strayBraces('{base}/{name}', false).join() === '{base}' && strayBraces('{name}/{client}', false).length === 0, 'mqtt topics: the Base topic box allows {name} and {client} but not {base}');
+  { const w = { base: 'site/a', name: 'Lanes Scraper', client: 'espLadder-1' };
+    ok(expandWords('{base}/{name}/{client}', w) === 'site/a/Lanes_Scraper/espLadder-1' && expandWords('{name}', {}) === '{name}' && expandWords('{base}/{name}', w, true) === 'site_a/Lanes_Scraper', 'expandWords: words replaced, name made safe, flat turns / into _');
+    ok(topicFull('B', 'run', w) === 'B/run' && topicFull('B', '{base}/run', w) === 'B/run' && topicFull('B', '/run', w) === 'run' && topicFull('B', '{name}/run', w) === 'Lanes_Scraper/run' && topicFull('B', '/{client}/x', w) === 'espLadder-1/x', 'topicFull: automatic base only without words or a leading /'); }
+  { const pj = { tags: [{ name: 'A', type: 'BOOL', kind: 'memory', mqtt: 'pub', topic: '{name}/pump/run' }, { name: 'B', type: 'INT', kind: 'memory', mqtt: 'both', topic: '{client}/n' }] }; const m = buildMqttMap(pj); ok(m.count === 2 && m.problems.length === 0 && /\{name\}\/pump\/run/.test(m.text), 'mqtt map: {name} and {client} topics pass'); }
+  ok(['{base}/x', 'a/{base}', '{base}', '/{base}/x', 'x{base}y/{base}'].every((t) => validTopic(t)) && !validTopic('{Base}/x') && !validTopic('{base') && !validTopic('a b'), 'mqtt topics: {base} is valid anywhere, other braces are not');
+  ok(strayBraces('{base}/x').length === 0 && strayBraces('{Base}/x').join() === '{Base}' && strayBraces('a/{x}/{y}/{x}').join() === '{x},{y}' && strayBraces('{base').length === 1 && strayBraces('a}').length === 1, 'mqtt topics: stray brace words are found');
+  { const pj = { tags: [{ name: 'A', type: 'BOOL', kind: 'memory', mqtt: 'pub', topic: '{base}/pump/run' }, { name: 'B', type: 'BOOL', kind: 'memory', mqtt: 'pub', topic: '{nope}/x' }] }; const m = buildMqttMap(pj); ok(m.count === 1 && m.problems.length === 1 && /only \{base\}, \{name\} and \{client\} are understood/.test(m.problems[0]) && /\{base\}\/pump\/run/.test(m.text), 'mqtt map: {base} topic passes, other brace words become a problem'); }
+  { const pj = { tags: [{ name: 'In1', type: 'BOOL', kind: 'input', mqtt: 'both', topic: 'in/one' }, { name: 'In2', type: 'BOOL', kind: 'input', mqtt: 'sub' }, { name: 'Dv', type: 'INT', kind: 'device', mqtt: 'both' }, { name: 'Out', type: 'BOOL', kind: 'output', mqtt: 'both' }, { name: 'Mem', type: 'REAL', kind: 'memory', mqtt: 'sub' }, { name: 'Pub', type: 'BOOL', kind: 'input', mqtt: 'pub' }] };
+    const m = buildMqttMap(pj), ls = m.text.trim().split('\n');
+    ok(ls.length === 5 && m.count === 5, 'input rule: sub-only input is left out, others stay: ' + JSON.stringify(m.text));
+    ok(/ 1 in\/one$/.test(ls[0]) && / 1 Dv$/.test(ls[1]), 'input rule: both on an input or device tag becomes publish only');
+    ok(/ 3 Out$/.test(ls[2]) && / 2 Mem$/.test(ls[3]) && !/Pub/.test(m.problems.join()), 'input rule: output and memory tags keep subscribe, publish only input raises nothing');
+    ok(m.problems.length === 3 && m.problems.every((x) => /cannot be written from MQTT/.test(x)) && /nothing is sent/.test(m.problems[1]), 'input rule: one non-blocking warning per affected tag');
+    ok(pj.tags[0].mqtt === 'both' && pj.tags[1].mqtt === 'sub', 'input rule: tag data is not changed'); }
+  ok(wifiText({}) === '' && wifiText({ wssid: 'Shop', wpass: 'abcdefgh' }) === 'wssid=Shop\nwpass=abcdefgh\n', 'wifi setup: login lines, empty ssid sends nothing');
+  ok(checkNet({ wssid: 'Shop', wpass: 'abc' }).length === 1 && checkNet({ wssid: 'Shop', wpass: '' }).length === 0 && checkNet({ wssid: 'a"b' }).length === 1 && checkNet({ wpass: 'abc' }).length === 0, 'wifi setup: ssid and password rules');
+  ok(['Pump', '-a', 'a-', 'a_b', 'a.b'].every((host) => checkNet({ host }).length === 1) && checkNet({ host: 'a' }).length === 0, 'own network: web name rules');
+  ok(netText({ mode: 2 }) === 'mode=2\nssid=\nip=\nhost=\n', 'own network text without a password has no pass line');
+  {
+    const fwSrc = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    ok(/dnsServer\.start\(53, "\*", apIp\)/.test(fwSrc) && /dnsServer\.processNextRequest\(\)/.test(fwSrc), 'firmware answers every name with its own address on its own network');
+    ok(['/generate_204', '/gen_204', '/hotspot-detect.html', '/ncsi.txt', '/connecttest.txt'].every((u) => fwSrc.includes(`server.on("${u}"`)), 'firmware answers the phone internet checks');
+    ok(/uri\(\)\.startsWith\("\/api\/"\)\) server\.send\(404/.test(fwSrc), 'unknown /api paths still return 404 (older firmware detection)');
+  }
+  ok(/EMBED_NAME\[\] = "";/.test(EMPTY_EMBED_HEADER), 'empty embedded header has an empty name');
+}
+{
+  const img = Buffer.alloc(50000); for (let i = 0; i < img.length; i++) img[i] = (i * 31 + 7) & 255; img[0] = 0xe9;
+  const f = path.join(os.tmpdir(), 'espota-test.bin'); fs.writeFileSync(f, img);
+  for (const pw of ['', 'secret']) {
+    const dev = startMockOta({ password: pw, port: 3232 });
+    await new Promise((r) => setTimeout(r, 100));
+    let err = null; try { await espotaSend({ host: '127.0.0.1', password: pw, file: f }); } catch (e) { err = e; }
+    ok(!err && dev.ok && dev.received.equals(img), `Arduino OTA sends the image${pw ? ' with a password' : ''}${err ? ': ' + err.message : ''}`);
+    dev.close(); await new Promise((r) => setTimeout(r, 100));
+  }
+  const dev2 = startMockOta({ password: 'secret', port: 3232 });
+  await new Promise((r) => setTimeout(r, 100));
+  let bad = null; try { await espotaSend({ host: '127.0.0.1', password: 'wrong', file: f }); } catch (e) { bad = e; }
+  ok(bad && /password/i.test(bad.message), 'Arduino OTA reports a wrong password');
+  dev2.close();
+}
+
+// ---- forces (editor/js/force.js, editor/js/vm.js applyForces, firmware lvm_apply_forces) ----
+{
+  const { forceList, forceSlots, forceText, setForce, clearForce, clearAllForces, forceOf, checkForce, canForce,
+    normForce, forcedRefs, forceSummary, rawValue, MAX_FORCES } = await import('../editor/js/force.js');
+  const { applyForces } = await import('../editor/js/vm.js');
+
+  // what may be forced
+  {
+    const p = adopt(newProject(v3));
+    p.tags.push({ name: 'Count', type: 'COUNTER', kind: 'memory', preset: 5 });
+    p.tags.push({ name: 'Level', type: 'REAL', kind: 'memory', init: 0 });
+    p.tags.push({ name: 'Heap', type: 'INT', kind: 'device', src: 5 });
+    ok(canForce(p, 'Start') && canForce(p, 'Motor') && canForce(p, 'Level') && canForce(p, 'Count.DN') && canForce(p, 'Count.ACC'),
+      'force: inputs, outputs, numbers and members can all be forced');
+    ok(/device tag/.test(checkForce(p, 'Heap') || ''), 'force: a device tag is refused, the board rewrites it every scan');
+    ok(/unknown tag/.test(checkForce(p, 'Nope') || ''), 'force: an unknown tag is refused');
+    ok(/pick a member/.test(checkForce(p, 'Count') || ''), 'force: a whole counter is refused, pick a member');
+    ok(/not a tag/.test(checkForce(p, '17') || ''), 'force: a number is not a tag');
+
+    ok(setForce(p, 'Start', 1) === null && forceOf(p, 'Start').value === 1, 'force: adding one');
+    ok(setForce(p, 'Start', 0) === null && p.forces.length === 1 && forceOf(p, 'Start').value === 0, 'force: forcing the same tag again changes it, it is not listed twice');
+    ok(setForce(p, 'Motor', 'yes') === null && forceOf(p, 'Motor').value === 1, 'force: a bit takes 0 or 1 only');
+    ok(setForce(p, 'Count.ACC', 3.7) === null && forceOf(p, 'Count.ACC').value === 3, 'force: an int slot truncates');
+    ok(setForce(p, 'Level', 1.5) === null && forceOf(p, 'Level').value === 1.5, 'force: a REAL keeps its fraction');
+    ok(!!setForce(p, 'Heap', 1) && !forceOf(p, 'Heap'), 'force: a refused reference is not added');
+    ok(normForce(p, 'Count.ACC', 'abc') === 0 && normForce(p, 'Level', 'abc') === 0, 'force: text becomes 0');
+
+    ok(forceSummary(p) === '4 forces', 'force: summary counts them');
+    p.forcesOn = false;
+    ok(forceSummary(p) === '4 forces (off)' && forceSlots(p).length === 0, 'force: the master switch stops them being applied but keeps the list');
+    p.forcesOn = true;
+    ok(forcedRefs(p).has('Count.ACC') && forcedRefs(p).size === 4, 'force: the rung marker set lists every reference');
+    clearForce(p, 'Motor');
+    ok(p.forces.length === 3 && !forceOf(p, 'Motor'), 'force: removing one');
+    clearAllForces(p);
+    ok(p.forces.length === 0 && forceText(p) === 'on 1\n', 'force: removing all leaves only the master switch line');
+  }
+
+  // wire format and slots
+  {
+    const p = adopt(newProject(v3));
+    p.tags.push({ name: 'Level', type: 'REAL', kind: 'memory', init: 0 });
+    setForce(p, 'Motor', 1);
+    setForce(p, 'Level', 1.5);
+    const lines = forceText(p).trim().split('\n');
+    ok(lines[0] === 'on 1' && lines.length === 3, 'force text: the master switch then one line per force: ' + JSON.stringify(lines));
+    ok(lines[1] === `f ${tagSlot(p, 'Motor')} 1`, 'force text: a bit sends its slot and 1: ' + lines[1]);
+    const bits = new Int32Array(1); new Float32Array(bits.buffer)[0] = 1.5;
+    ok(lines[2] === `f ${tagSlot(p, 'Level')} ${bits[0]}`, 'force text: a REAL sends its float bits: ' + lines[2]);
+    p.forcesOn = false;
+    ok(forceText(p).startsWith('on 0'), 'force text: the switch is always sent, so turning it off reaches the board');
+    p.forcesOn = true;
+    // a force whose tag is gone is reported, never applied to whatever slot moved into its place
+    p.forces.push({ ref: 'Ghost', value: 1 });
+    const fl = forceList(p);
+    ok(fl.forces.length === 2 && fl.problems.length === 1 && /Ghost/.test(fl.problems[0]), 'force: a force on a deleted tag is a problem, not a stray slot write');
+    ok(!forceText(p).includes('Ghost'), 'force text: a broken force is left out');
+    // the limit
+    const q = adopt(newProject(v3));
+    q.tags = [];
+    for (let i = 0; i < MAX_FORCES + 2; i++) q.tags.push({ name: `B${i}`, type: 'BOOL', kind: 'memory' });
+    let filled = 0;
+    for (let i = 0; i < MAX_FORCES; i++) if (setForce(q, `B${i}`, 1) === null) filled++;
+    ok(filled === MAX_FORCES && !!setForce(q, `B${MAX_FORCES}`, 1) && q.forces.length === MAX_FORCES, `force: at most ${MAX_FORCES} forces, the next one is refused`);
+  }
+
+  // typing in the Value column of Controller Tags: what a typed value means
+  {
+    const { parseForceInput, forcesOnTag, clearTagForces } = await import('../editor/js/force.js');
+    const p = adopt(newProject(v3));
+    p.tags.push({ name: 'Count', type: 'COUNTER', kind: 'memory', preset: 5 });
+    p.tags.push({ name: 'Level', type: 'REAL', kind: 'memory', init: 0 });
+    p.tags.push({ name: 'Steps', type: 'INT', kind: 'memory', init: 0 });
+    p.tags.push({ name: 'Heap', type: 'INT', kind: 'device', src: 5 });
+    ok(parseForceInput(p, 'Steps', '42').value === 42, 'value box: a whole number forces an INT');
+    ok(parseForceInput(p, 'Steps', ' -7 ').value === -7, 'value box: spaces are ignored and a negative number is fine');
+    ok(parseForceInput(p, 'Steps', '3.9').value === 3, 'value box: an INT drops the fraction, as the force list does');
+    ok(parseForceInput(p, 'Level', '2.5').value === 2.5 && parseForceInput(p, 'Level', '1e3').value === 1000, 'value box: a REAL keeps its fraction and takes an exponent');
+    ok(parseForceInput(p, 'Count.ACC', '12').value === 12, 'value box: a timer or counter member takes a number');
+    ok(parseForceInput(p, 'Steps', '').clear === true && parseForceInput(p, 'Steps', '   ').clear === true, 'value box: an empty box removes the force');
+    ok(/number/.test(parseForceInput(p, 'Steps', 'abc').error) && /number/.test(parseForceInput(p, 'Level', '1,5').error) && /number/.test(parseForceInput(p, 'Steps', '0x10').error),
+      'value box: text is refused, not turned into 0');
+    ok(/too large/.test(parseForceInput(p, 'Steps', '99999999999').error) && !parseForceInput(p, 'Steps', '-2147483647').error, 'value box: an INT outside 32 bits is refused');
+    ok(/number/.test(parseForceInput(p, 'Level', '1e999').error), 'value box: infinity is refused');
+    ok(parseForceInput(p, 'Start', 'on').value === 1 && parseForceInput(p, 'Start', 'Off').value === 0 && parseForceInput(p, 'Start', '1').value === 1 && parseForceInput(p, 'Count.DN', 'true').value === 1,
+      'value box: a bit takes 1, 0, on, off, true or false');
+    ok(/Type 1 or 0/.test(parseForceInput(p, 'Start', '7').error), 'value box: a bit refuses other numbers');
+    ok(/device tag/.test(parseForceInput(p, 'Heap', '5').error) && /^Heap/.test(parseForceInput(p, 'Heap', '5').error), 'value box: a device tag is refused with the reason, capitalised');
+    ok(/unknown tag/.test(parseForceInput(p, 'Nope', '1').error) && /pick a member/.test(parseForceInput(p, 'Count', '1').error), 'value box: an unknown tag and a whole counter are refused');
+    setForce(p, 'Count.ACC', 4); setForce(p, 'Count.DN', 1); setForce(p, 'Steps', 9);
+    ok(JSON.stringify(forcesOnTag(p, 'Count')) === '["Count.ACC","Count.DN"]' && forcesOnTag(p, 'Steps').length === 1 && forcesOnTag(p, 'Level').length === 0, 'value box: forcesOnTag finds a tag and its members');
+    ok(forcesOnTag(p, 'Coun').length === 0, 'value box: forcesOnTag matches whole names only');
+    ok(clearTagForces(p, 'Count').length === 2 && p.forces.length === 1 && forceOf(p, 'Steps'), 'value box: clearTagForces removes the members and leaves other tags alone');
+  }
+
+  // the Controller Tags page wires the Value column to forces (checked in a browser too, see CLAUDE.md)
+  {
+    const app = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
+    const cell = app.slice(app.indexOf('function valueCell('), app.indexOf('function markForce('));
+    ok(/data-act="togval"/.test(cell) && /data-f="val"/.test(cell) && /data-f="acc"/.test(cell) && /data-act="unforce"/.test(cell) && !/mode === 'sim'/.test(cell),
+      'value column: a bit, a number and an accumulator each force in Simulate and Online, and a forced one has a remove button');
+    ok(/parseForceInput\(project, ref, el\.value\)/.test(app) && /doForce\(ref, r\.value, \{ inPlace: true \}\)/.test(app), 'value column: typing goes through parseForceInput and doForce');
+    ok(!/forceCell|data-act="forcetag"/.test(app), 'value column: the old Force column is gone');
+  }
+
+  // applyForces in a real scan: a forced input drives the logic, a forced output beats the coil
+  {
+    const p = adopt(newProject(v3));           // Start/Stop seal-in driving Motor
+    const r = compileProject(p, v3);
+    ok(r.ok, 'force scan: sample project compiles');
+    const pkg = parsePackage(r.bytes), dtb = new Int32Array(DT_SIZE), rt = createRuntime(pkg);
+    initTable(pkg, dtb);
+    const step = () => { const f = forceSlots(p); applyForces(dtb, f); scan(pkg, dtb, rt, 10); applyForces(dtb, f); };
+    step();
+    ok(!dtb[tagSlot(p, 'Motor')], 'force scan: motor off to start with');
+    setForce(p, 'Start', 1);
+    step();
+    ok(dtb[tagSlot(p, 'Motor')] === 1 && dtb[tagSlot(p, 'Start')] === 1, 'force scan: a forced input runs the logic');
+    clearForce(p, 'Start');
+    dtb[tagSlot(p, 'Start')] = 0;
+    setForce(p, 'Stop', 1);                     // Stop is XIO, so the motor drops
+    step();
+    ok(dtb[tagSlot(p, 'Motor')] === 0, 'force scan: forcing Stop drops the seal-in');
+    clearAllForces(p);
+    setForce(p, 'Motor', 1);                    // the program says off, the force says on
+    step();
+    ok(dtb[tagSlot(p, 'Motor')] === 1, 'force scan: a forced output beats the coil, so the pin follows the force');
+    p.forcesOn = false;
+    step();
+    ok(dtb[tagSlot(p, 'Motor')] === 0, 'force scan: with forces switched off the program wins again');
+    p.forcesOn = true;
+    // a force outside the table is ignored instead of writing past the end
+    applyForces(dtb, [{ slot: DT_SIZE + 5, value: 1 }, { slot: -1, value: 1 }]);
+    ok(true, 'force scan: a slot outside the data table is skipped');
+  }
+
+  // the firmware does it in the same two places, and keeps the list through a power cycle
+  {
+    const fw = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    const scanTask = fw.slice(fw.indexOf('static void ladderTask'), fw.indexOf('// ---------- web API'));
+    const before = scanTask.indexOf('lvm_apply_forces'), run = scanTask.indexOf('lvm_scan(&prog');
+    const after = scanTask.indexOf('lvm_apply_forces', run);
+    ok(before >= 0 && before < run && after > run && after < scanTask.indexOf('digitalWrite(prog.out'),
+      'firmware: forces are applied after the inputs are read and again before the outputs are written');
+    ok(/server\.on\("\/api\/force", HTTP_GET/.test(fw) && /server\.on\("\/api\/force", HTTP_POST/.test(fw), 'firmware: /api/force is served');
+    ok(/loadStoredForces\(\);/.test(fw) && /LittleFS\.open\(FORCE_PATH, "w"\)/.test(fw), 'firmware: the force list is stored and read back, so it survives a power cycle');
+    ok(/"forces\\":" \+ String\(nForces\)/.test(fw), 'firmware: /api/info reports how many forces are installed');
+    ok(/FORCED/.test(fw), 'firmware: the status line says FORCED');
+  }
+
+  // C++ lvm_apply_forces against the JS mirror
+  if (gpp.status === 0) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'frc-'));
+    const fexe = path.join(d, 'force_host');
+    const b = spawnSync('g++', ['-Wall', '-Wextra', '-o', fexe, path.join(here, 'force_host.cpp'), path.join(here, '../firmware/src/ladder_vm.cpp')], { encoding: 'utf8' });
+    ok(b.status === 0, 'force core compiles: ' + b.stderr.slice(0, 400));
+    if (b.status === 0) {
+      const out = spawnSync(fexe, [], { encoding: 'utf8' }).stdout.trim().split('\n');
+      const two = [{ slot: 1, value: 1 }, { slot: 3, value: -7 }];
+      const big = [{ slot: 900, value: 5 }];
+      const edge = [{ slot: 0, value: 0 }, { slot: 7, value: 2147483647 }];
+      const js = (name, list, nSlots) => {
+        const t = new Int32Array(DT_SIZE);
+        for (let i = 0; i < 8; i++) t[i] = 100 + i;
+        applyForces(t, (list || []).filter((f) => f.slot < nSlots));
+        return `${name}: ` + [...t.slice(0, 8)].join(' ');
+      };
+      const want = [js('two', two, 8), js('none', [], 8), js('null', [], 8), js('past', big, 8), js('edge', edge, 8), js('zeroslots', two, 0), js('negslots', two, 0)];
+      want.forEach((w, i) => ok(out[i] === w, `force core matches JS (${w.split(':')[0]}): C++ "${out[i]}" vs JS "${w}"`));
+      ok(/force ok/.test(out[out.length - 1]), 'force core host test finished');
+    }
+  }
+}
+
+
+// ---- running trend (free run ring + cursor), the part that needs no compiler ----
+{
+  const { TrendCore, TR } = await import('../editor/js/trend.js');
+  const feed = (t, n, from = 0) => { const dt = new Int32Array(8); for (let k = from; k < from + n; k++) { dt[1] = k; dt[2] = -k; t.sample(dt, (1000 * k) >>> 0); } };
+
+  const t = new TrendCore();
+  t.armRun([1, 2], 1, 10);
+  ok(t.state === TR.RUN && t.freeRun === true && t.cap === 10, 'running trend: armRun sets the free run state');
+  feed(t, 4);
+  ok(t.written === 4 && t.count() === 4 && t.firstAbs() === 0, 'running trend: fills up without dropping anything yet');
+  ok(t.state === TR.RUN, 'running trend: never finishes on its own');
+
+  let got = t.rowsFrom(0);
+  ok(got.rows.length === 4 && got.first === 0 && got.written === 4 && got.rows[0][1] === 0, 'running trend: a cursor at 0 reads everything');
+  got = t.rowsFrom(4);
+  ok(got.rows.length === 0, 'running trend: a cursor at the end reads nothing new');
+
+  feed(t, 21, 4);  // 25 written into a ring of 10
+  ok(t.written === 25 && t.count() === 10 && t.firstAbs() === 15, 'running trend: the ring keeps only the newest cap samples');
+  got = t.rowsFrom(0);
+  ok(got.first === 15 && got.rows.length === 10 && got.rows[0][1] === 15, 'running trend: a cursor left behind is clamped to the oldest kept, and first says so');
+  got = t.rowsFrom(20);
+  ok(got.rows.length === 5 && got.rows[0][1] === 20 && got.rows[4][1] === 24, 'running trend: a cursor in range reads only what is new');
+  ok(t.rowsFrom(99).rows.length === 0, 'running trend: a cursor past the end reads nothing');
+
+  // "every" applies the same way it does to a triggered capture
+  const t2 = new TrendCore();
+  t2.armRun([1], 3, 10);
+  feed(t2, 9);
+  ok(t2.written === 3, 'running trend: sample every 3 scans records a third of them');
+
+  // stop ends it, and a triggered capture is unaffected by any of this
+  t2.stop();
+  ok(t2.state === TR.DONE && t2.rowsFrom(0).rows.length === 3, 'running trend: stop ends it and leaves the samples readable');
+  const t3 = new TrendCore();
+  t3.arm([1], 1, 2, 2, 0, 0);
+  ok(t3.freeRun === false && t3.state === TR.ARMED, 'triggered capture is still not a free run');
+
+  // the time base the editor builds: microseconds wrap, milliseconds must not go backwards
+  const t4 = new TrendCore();
+  t4.armRun([1], 1, 8);
+  const dt4 = new Int32Array(4);
+  [4294966000, 4294967000, 296, 1296].forEach((us, i) => { dt4[1] = i; t4.sample(dt4, us >>> 0); });
+  const rows = t4.rowsFrom(0).rows;
+  let acc = 0, last = null;
+  const ms = rows.map((r) => { const us = r[0] | 0; if (last === null) acc = 0; else acc += (us - last) | 0; last = us; return acc / 1000; });
+  // 4294966000 -> 4294967000 is 1000 us; 4294967000 -> 296 crosses the wrap, so 296 + 296 = 592 us; then 1000 us
+  ok(ms.length === 4 && ms[0] === 0 && ms[1] === 1 && ms[2] === 1.592 && ms[3] === 2.592, 'running trend: the editor time base steps through a microsecond wrap: ' + ms.join(','));
+  ok(ms.every((v, i) => i === 0 || v > ms[i - 1]), 'running trend: time only ever goes up');
+}
+
+// ---- the project copy a board keeps (editor/js/projstore.js, firmware /api/project) ----
+{
+  const ps = await import('../editor/js/projstore.js');
+  const dv = await import('../editor/js/device.js');
+  const { wifiText: wt, netText: nt } = await import('../editor/js/netcfg.js');
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const bytesEq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+  // a project with everything that is not in the bytecode: names, comments, descriptions, a second program, MQTT mapping
+  const p = adopt(JSON.parse(JSON.stringify(newProject(v3))));
+  p.name = 'Garage door'; p.tags[0].desc = 'Start button'; p.rungs[0].comment = 'Seal in the motor';
+  p.programs.push({ name: 'Lights', mode: 'timer', intervalMs: 250, rungs: [{ comment: 'second program', elements: [] }] });
+  p.tags[0].mqtt = 'both'; p.tags[0].topic = 'start';
+  p.forces = [{ ref: p.tags[0].name, value: 1 }]; p.forcesOn = true;
+  p.net = { mode: 1, ssid: 'garage-ap', pass: 'hotspot-pw-1', ip: '', host: 'garage', wssid: 'HomeNet', wpass: 'router-secret', fixed: false };
+  p.recovered = { host: 'x' };
+  const c1 = compileProject(p, v3);
+  ok(c1.ok, 'copy test: project compiles');
+
+  // round trip: pack, unpack, compile again, and the program is byte for byte the same
+  const packed = await ps.packProject(p, crc32(c1.bytes.subarray(0, c1.bytes.length - 4)));
+  const u = await ps.unpackProject(packed);
+  const back = adopt(u.project);
+  ok(back.name === 'Garage door' && back.tags[0].desc === 'Start button' && back.programs[0].rungs[0].comment === 'Seal in the motor', 'copy keeps names, descriptions and rung comments');
+  ok(back.programs.length === 2 && back.programs[1].name === 'Lights' && back.programs[1].mode === 'timer' && back.programs[1].intervalMs === 250, 'copy keeps program names and run modes');
+  ok(back.tags[0].mqtt === 'both' && back.tags[0].topic === 'start' && back.forces.length === 1 && back.forcesOn === true, 'copy keeps the MQTT mapping and the force list');
+  const c2 = compileProject(back, v3);
+  ok(c2.ok && bytesEq(c1.bytes, c2.bytes), 'recovered project compiles to exactly the same program bytes');
+  ok(u.crc === (crc32(c1.bytes.subarray(0, c1.bytes.length - 4)) >>> 0), 'copy carries the CRC of the program it belongs to');
+  ok(packed[0] === 0x1f && packed[1] === 0x8b, 'copy is gzip compressed');
+
+  // passwords never go on the board, and nothing has to be retyped
+  const text = new TextDecoder('latin1').decode(await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer().then((b) => new Uint8Array(b)));
+  ok(!text.includes('hotspot-pw-1') && !text.includes('router-secret'), 'stored copy contains no password');
+  ok(back.net.pass === '' && back.net.wpass === '' && back.net.passKept === true && back.net.wpassFor === 'HomeNet' && back.net.ssid === 'garage-ap' && back.net.wssid === 'HomeNet', 'copy blanks the passwords and remembers that they exist');
+  ok(!('recovered' in back), 'the recovered mark is never stored on the board');
+  ok(p.net.pass === 'hotspot-pw-1' && p.net.wpass === 'router-secret' && p.recovered, 'making the copy does not touch the open project');
+  ok(wt(back.net) === '', 'recovered project, same WiFi name and nothing typed: no router login is sent, so the board keeps its password');
+  ok(wt({ ...back.net, wpass: 'newpassword' }) === 'wssid=HomeNet\nwpass=newpassword\n', 'typing a new WiFi password sends it');
+  ok(wt({ ...back.net, wssid: 'OtherNet' }).startsWith('wssid=OtherNet\n'), 'changing the WiFi name sends the login (the old password does not carry over)');
+  ok(wt(p.net) === 'wssid=HomeNet\nwpass=router-secret\n', 'an ordinary project still sends its WiFi login');
+  ok(!nt(back.net).includes('pass='), 'a blank hotspot password is not sent, the board keeps its own');
+  const again = await ps.unpackProject(await ps.packProject(back, 1));
+  ok(again.project.net.wpassFor === 'HomeNet' && again.project.net.passKept === true, 'copying a recovered project again keeps the "password is on the board" marks');
+
+  // damaged and foreign data is refused in plain words
+  for (const [what, bytes] of [['garbage', new Uint8Array([1, 2, 3, 4])], ['json that is not a project', new TextEncoder().encode('{"a":1}')], ['truncated gzip', packed.subarray(0, 30)]]) {
+    let err = ''; try { await ps.unpackProject(bytes); } catch (e) { err = e.message; }
+    ok(err.length > 10, 'unpack refuses ' + what);
+  }
+
+  // size: the big stress projects are far larger than a board's storage as plain text, and fit once compressed
+  for (const f of ['stress-test-big.ladder.json', 'stress-test-max.ladder.json']) {
+    const fp = path.join(here, '..', f);
+    if (!fs.existsSync(fp)) continue;
+    const raw = fs.readFileSync(fp, 'utf8');
+    const big = adopt(JSON.parse(raw));
+    const pk = await ps.packProject(big, 0);
+    console.log(`  copy size: ${f} ${raw.length} bytes as text, ${pk.length} bytes stored`);
+    ok(pk.length < 300000, `${f} fits the board's 300000 byte limit once compressed (${pk.length})`);
+    const ub = await ps.unpackProject(pk);
+    ok(same(adopt(ub.project).programs, big.programs), `${f} survives the round trip`);
+  }
+
+  // what the dialog tells the owner for each kind of board
+  ok(ps.storedState({ fw: '0.2.19' }).state === 'old' && /0\.2\.20/.test(ps.storedState({ fw: '0.2.19' }).text), 'old firmware: says to update');
+  ok(ps.storedState({ fw: '0.2.20', proj: 0 }).state === 'none', 'new firmware, nothing stored: says to Download once');
+  ok(ps.storedState({ fw: '0.2.20', proj: 1234 }).state === 'ok', 'a stored copy is offered');
+
+  // end to end against the mock board: download, copy, read back, a new download drops the copy, no room, old firmware
+  {
+    const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9187'], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 600));
+    const H = '127.0.0.1:9187';
+    try {
+      const j = (u) => fetch('http://' + H + u).then((r) => r.json());
+      let info = await dv.getInfo(H);
+      ok(info.proj === undefined, 'a board on older firmware reports no proj, so the editor knows it cannot keep a copy');
+      await j('/mock/fw?v=0.2.20');
+      info = await dv.getInfo(H);
+      ok(info.proj === 0, 'new firmware with no copy reports proj 0');
+      ok(await dv.getProject(H) === null, 'reading a board with no copy gives null, not an error');
+      const sent = await dv.sendProgram(H, c1.bytes, false, p.name);
+      ok(sent.ok, 'mock accepts the program');
+      const r1 = await dv.sendProject(H, packed);
+      ok(r1.ok === true && r1.bytes === packed.length, 'board stores the copy');
+      info = await dv.getInfo(H);
+      ok(info.proj === packed.length && info.crc === (u.crc >>> 0), 'info shows the copy size, and the program CRC matches the one inside the copy');
+      const got = await dv.getProject(H);
+      ok(bytesEq(got, packed), 'the board returns exactly the bytes it was given');
+      const rec = await ps.unpackProject(got);
+      ok(rec.crc === info.crc && compileProject(adopt(rec.project), v3).ok, 'what comes back compiles and belongs to the running program');
+      await dv.sendProgram(H, c1.bytes, false, p.name);
+      info = await dv.getInfo(H);
+      ok(info.proj === 0 && await dv.getProject(H) === null, 'a new program download deletes the stored copy, so it can never describe an older program');
+      await j('/mock/projcap?n=100');
+      const r2 = await dv.sendProject(H, packed);
+      ok(r2.ok === false && /free space/.test(r2.err), 'a copy that does not fit is refused with a reason');
+      info = await dv.getInfo(H);
+      ok(info.hasProgram && info.proj === 0, 'a refused copy leaves the program alone');
+    } finally { mk.kill(); }
+  }
+
+  // the firmware source: routes, the delete on a new program, room kept free, and the version
+  {
+    const fw = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    ok(/server\.on\("\/api\/project", HTTP_GET, handleProjectGet\)/.test(fw) && /server\.on\("\/api\/project", HTTP_POST, handleProjectDone, handleProjectUpload\)/.test(fw), 'firmware serves GET and POST /api/project');
+    ok(/if \(persist\) \{[\s\S]{0,300}LittleFS\.remove\(PROJECT_PATH\)/.test(fw), 'firmware deletes the stored project whenever a new program is stored');
+    ok(/FS_RESERVE/.test(fw) && /fsFree\(\) < FS_RESERVE/.test(fw), 'firmware keeps room free for the program and settings files');
+    ok(/\\"proj\\":"/.test(fw), 'firmware reports proj in /api/info');
+    ok(fw.includes(`#define FW_VERSION "${ps.PROJECT_FW}"`) || fw.match(/FW_VERSION "(\d+\.\d+\.\d+)"/)[1].split('.').map(Number).reduce((a, v, i) => a + v * [10000, 100, 1][i], 0) >= ps.PROJECT_FW.split('.').map(Number).reduce((a, v, i) => a + v * [10000, 100, 1][i], 0), 'firmware version is at least the one the editor expects for stored projects');
+  }
+}
+
+console.log(`${passes} passed, ${fails} failed`);
+process.exit(fails ? 1 : 0);

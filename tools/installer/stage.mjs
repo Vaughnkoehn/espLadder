@@ -1,0 +1,69 @@
+// Builds the platform independent part of an install: the app folder (helper, editor, launcher, clean firmware project).
+// Used by tools/build_installer.mjs and by test/installer_test.mjs.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { sha256 } from './lib/fetch.mjs';
+
+const read = (p) => fs.readFileSync(p);
+function put(file, data) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, data); }
+function copyTree(src, dest, skip = () => false) {
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    if (skip(e.name)) continue;
+    const s = path.join(src, e.name), d = path.join(dest, e.name);
+    if (e.isDirectory()) copyTree(s, d, skip); else { fs.mkdirSync(dest, { recursive: true }); fs.copyFileSync(s, d); }
+  }
+}
+
+// The firmware project as a new user should get it: this folder's source, but none of the owner's own state
+// (library glue and the LIBS block, the custom board and its BOARD block, libraries in firmware/lib, the build cache).
+export async function buildFirmwareTemplate(repo, out) {
+  const fw = path.join(repo, 'firmware');
+  fs.rmSync(out, { recursive: true, force: true });
+  copyTree(path.join(fw, 'src'), path.join(out, 'src'));
+  copyTree(path.join(fw, 'include'), path.join(out, 'include'));
+  fs.mkdirSync(path.join(out, 'lib'), { recursive: true });
+  fs.copyFileSync(path.join(fw, 'lib', 'README.md'), path.join(out, 'lib', 'README.md'));
+
+  const mod = (rel) => import(pathToFileURL(path.join(repo, rel)).href);
+  const { generateGlue } = await mod('editor/js/libgen.js');
+  const { emptyProject } = await mod('editor/js/model.js');
+  const { EMPTY_EMBED_HEADER } = await mod('editor/js/exportcpp.js');
+  const boards = JSON.parse(read(path.join(repo, 'editor/boards.json'), 'utf8')).boards;
+  const glue = generateGlue(emptyProject(boards[0]));
+  put(path.join(out, 'src', 'lib_glue.cpp'), glue.cpp);
+  put(path.join(out, 'src', 'lib_glue.h'), glue.header);
+  put(path.join(out, 'src', 'embedded_program.h'), EMPTY_EMBED_HEADER);
+  put(path.join(out, 'include', 'board_custom.h'), '// Written by the espLadder helper when a board definition is added (Properties, Board, Add board). Not used until then.\n#pragma once\n');
+  let ini = read(path.join(fw, 'platformio.ini'), 'utf8').toString();
+  for (const n of ['LIBS', 'BOARD']) {
+    const re = new RegExp(`(; ${n}-BEGIN[^\\n]*\\n)([\\s\\S]*?)(\\s*; ${n}-END)`);
+    if (!re.test(ini)) throw new Error(`platformio.ini has no ${n}-BEGIN / ${n}-END markers`);
+    ini = ini.replace(re, (m, a, _inner, c) => a + (n === 'LIBS' ? '    ' : '') + c.trimStart());
+  }
+  put(path.join(out, 'platformio.ini'), ini);
+
+  // what the helper needs from every file in it, so an upgrade can tell which ones the user changed
+  const files = {};
+  const walkRel = (d, b = d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const a = path.join(d, e.name); if (e.isDirectory()) walkRel(a, b); else files[path.relative(b, a).split(path.sep).join('/')] = sha256(read(a)); } };
+  walkRel(out);
+  const id = crypto.createHash('sha256').update(JSON.stringify(Object.entries(files).sort())).digest('hex').slice(0, 12);
+  put(path.join(out, 'TEMPLATE.json'), JSON.stringify({ id, files }, null, 1));
+  return { id, files };
+}
+
+// repo = this project, out = the app folder to create. Returns { version, templateId }.
+export async function stageApp({ repo, out, version }) {
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
+  put(path.join(out, 'package.json'), JSON.stringify({ name: 'espladder', private: true, type: 'module', version }, null, 2) + '\n');
+  copyTree(path.join(repo, 'helper'), path.join(out, 'helper'));
+  copyTree(path.join(repo, 'editor'), path.join(out, 'editor'));
+  const L = path.join(repo, 'tools', 'installer');
+  for (const f of ['launch.mjs', 'paths.mjs', 'sync-firmware.mjs']) put(path.join(out, 'launcher', f), read(path.join(L, f)));
+  for (const f of ['install-platformio.ps1', 'install-platformio.sh']) put(path.join(out, 'tools', f), read(path.join(L, f)));
+  const t = await buildFirmwareTemplate(repo, path.join(out, 'firmware-template'));
+  put(path.join(out, 'VERSION.json'), JSON.stringify({ version, built: new Date().toISOString(), node: process.version, firmwareTemplate: t.id }, null, 2) + '\n');
+  return { version, templateId: t.id };
+}
