@@ -293,6 +293,10 @@ body:not([data-tab="program"]) .progchip.active::before { background: var(--slot
 .tagdlg .prow > span { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
 .libtab { border-collapse: collapse; width: 100%; margin: 6px 0; }
 .libtab th, .libtab td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+/* The action column: buttons sit against the right edge, never wrap, and get a real gap between them
+   rather than the width of a space character */
+.libtab th.r, .libtab td.r { text-align: right; white-space: nowrap; }
+.libtab td.r button + button { margin-left: 8px; }
 .fnpick { max-height: 200px; overflow: auto; margin: 6px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
 .autowrap { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted, #667); margin-right: 6px; }
 .mqttcell { display: flex; gap: 4px; align-items: center; }

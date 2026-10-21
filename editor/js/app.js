@@ -2790,8 +2790,8 @@ function openAddLibrary() {
     const list = rows.filter((r) => !k || `${r.man.name} ${r.man.id} ${r.desc} ${(r.man.functions || []).map((f) => f.name).join(' ')}`.toLowerCase().includes(k));
     $('#alRows').innerHTML = list.map((r) => {
       const added = r.once && has(r.man.id);
-      return `<tr><td><b>${esc(manName(r.man))}</b><div class="muted small">${(r.man.functions || []).length} instructions</div></td><td class="small">${esc(r.desc)}</td><td>${added ? '<span class="muted small">Added</span>' : `<button class="primary" data-al="${esc(r.man.id)}">Add</button>`}</td></tr>`;
-    }).join('') + `<tr><td><b>Your own library</b><div class="muted small">Arduino or PlatformIO</div></td><td class="small">Ask your AI to write a manifest with the espladder-library-manifest skill, then paste it here.</td><td><button data-al="__paste">Paste a manifest...</button> <button data-al="__skill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button></td></tr>`;
+      return `<tr><td><b>${esc(manName(r.man))}</b></td><td class="small">${esc(r.desc)}</td><td class="r">${added ? '<span class="muted small">Added</span>' : `<button class="primary" data-al="${esc(r.man.id)}">Add</button>`}</td></tr>`;
+    }).join('') + `<tr><td><b>Your own library</b><div class="muted small">Arduino or PlatformIO</div></td><td class="small">Ask your AI to write a manifest with the espladder-library-manifest skill, then paste it here.</td><td class="r"><button data-al="__paste">Paste a manifest...</button><button data-al="__skill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button></td></tr>`;
   };
   m.innerHTML = `<div class="dlbox" style="max-width:720px;width:92vw"><h3>Add a library</h3>
     <div class="row"><input id="alSearch" placeholder="Search libraries" spellcheck="false" autocomplete="off" style="width:100%"></div>
