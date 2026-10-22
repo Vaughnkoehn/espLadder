@@ -342,7 +342,9 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
 /* Mode, port and Download/Run/Stop are one group: it pins to the right, and when the bar wraps
    it wraps as a whole rather than leaving the buttons stranded on their own line. */
 .devgrp { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
-#portSel { max-width: 110px; }
+/* Wide enough to read a WiFi entry with its address, in smaller type so it still fits the bar.
+   Run and Stop left the toolbar, which is where the room came from. */
+#portSel { max-width: 230px; font-size: 11px; }
 .top { gap: 6px; padding: 8px 12px; }
 .projlabel { border: 0; background: transparent; font-weight: 600; color: var(--ink); max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; padding: 4px 6px; border-radius: 6px; }
 .projlabel:hover { background: var(--sel); }

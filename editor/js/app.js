@@ -3132,6 +3132,8 @@ function setMode(m) {
     liveTimer = setInterval(pollLive, 250);
   }
   mode = m;
+  // Remembered so a browser refresh can put you back in Online (see restoreMode).
+  try { localStorage.setItem('esp32-ladder-mode', m); } catch { /* storage may be blocked */ }
   sel = null;
   $('#btnDownload').title = m === 'live' ? 'Compile and load your changes into the running ESP32 (values and timers are kept)' : 'Compile and send the program to the ESP32';
   renderAll();
@@ -3785,8 +3787,7 @@ async function init() {
     fillFwPort();
   });
   refreshHelper();
-  $('#btnRun').addEventListener('click', () => runStop(true));
-  $('#btnStop').addEventListener('click', () => runStop(false));
+  // Run and Stop are Controller menu items only (owner: "almost never use"). Download stays on the toolbar.
   $('#fileIn').addEventListener('change', (e) => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
   $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
@@ -3913,6 +3914,25 @@ async function init() {
   $('#progbar').addEventListener('dblclick', (e) => { const c = e.target.closest('.progchip'); if (c && ed()) renameProgram(+c.dataset.pi, e.clientX, e.clientY); });
   initConsole();
   changed(true);
+  restoreMode();
+}
+
+// Online is remembered across a reload (owner: a refresh dropped him back to Edit and he lost the live view).
+// It is not entered blind: the board has to answer first, otherwise a page load would start polling something
+// that is not there. Simulate is NOT restored, a reload would silently start running the program.
+async function restoreMode() {
+  let want = null;
+  try { want = localStorage.getItem('esp32-ladder-mode'); } catch { /* storage may be blocked */ }
+  if (want !== 'live' || HOSTED || !project.deviceHost) return;
+  try {
+    await dev.getInfo(project.deviceHost);
+  } catch {
+    cons('info', `Was in Online mode last time, but ${project.deviceHost} did not answer, so this opened in Edit mode.`);
+    return;
+  }
+  $('#modeSeg').value = 'live';
+  setMode('live');
+  cons('info', `Back in Online mode with ${project.deviceHost}.`);
 }
 
 init();
