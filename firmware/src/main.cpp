@@ -391,7 +391,7 @@ button{width:100%;margin-top:8px;padding:10px;border:0;border-radius:6px;backgro
 progress{width:100%;margin-top:10px;display:none}#m{margin-top:10px;min-height:20px;font-size:13px}.ok{color:var(--ok)}.er{color:var(--er)}</style></head><body><main><div class="c">
 <h1>espLadder firmware update</h1><p id="i">Reading the board...</p>
 <p>Choose the firmware .bin built for this board type. The program stops while it loads and the board restarts when done.</p>
-<input type="file" id="f" accept=".bin"><input type="password" id="p" placeholder="Update password" hidden>
+<input type="file" id="f" accept=".bin"><input type="password" id="p" placeholder="OTA password" hidden>
 <button id="b">Upload and restart</button><progress id="g" max="100" value="0"></progress><div id="m"></div></div></main>
 <script>
 var $=function(i){return document.getElementById(i)};
@@ -835,7 +835,7 @@ static void handleRoot() {
   cors();
   server.send(200, "text/html",
               "<html><body style='font-family:sans-serif'><h3>espLadder runtime " FW_VERSION "</h3>"
-              "<p>Board " BOARD_ID ". Open the ladder editor and set this device address to <b>" + ipString() + "</b>.</p><p><a href='/update'>Update the firmware</a></p></body></html>");
+              "<p>Board " BOARD_ID ". Open espLadder and set the device address to <b>" + ipString() + "</b>.</p><p><a href='/update'>Update the firmware</a></p></body></html>");
 }
 // Phones test a new WiFi network by asking a well known address (Android generate_204, Apple hotspot-detect, Windows ncsi).
 // With the board's DNS answering every name, these land here. Answering them the way the real site would makes the phone

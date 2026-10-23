@@ -16,6 +16,7 @@ import { SKILLS } from './skilltext.js';
 import { OLED_MANIFEST, MQTT_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
 import { generateGlue } from './libgen.js';
 import { libFilesSummary } from './libfiles.js';
+import { updateInfo, updateCheck, updateApply, setAutoCheck, setUpdateSource, updateMenuLabel, MANUAL as UPD_MANUAL } from './update.js';
 import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
@@ -359,7 +360,7 @@ function editInline(path, field) {
       const isNew = q && q.error && /unknown tag/.test(q.error) && field === 'dest' && validName(t);
       if (q && q.error && !isNew) return toast(q.error.replace(/^uses /, ''));
       snap(); el[field] = t;
-      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in the Tags tab if it should be a real.`); }
+      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in Controller Tags if it should be a real.`); }
       changed(); return;
     }
     if (save && field === 'tag') return commitTag(path, v);
@@ -1168,7 +1169,7 @@ function forceMemberMenu(tagName, x, y) {
 // Menu entries added to an instruction's right-click menu.
 function forceMenuItems(el, x, y) {
   const refs = forceRefsOf(el);
-  if (!refs.length) return [{ sep: true }, { label: 'Forces...', fn: () => goTab('forces') }];
+  if (!refs.length) return [{ sep: true }, { label: 'All forces...', fn: () => goTab('forces') }];
   const items = [{ sep: true }];
   if (refs.length === 1) {
     const ref = refs[0], r = parseRef(project, ref), cur = forceOf(project, ref);
@@ -1639,7 +1640,7 @@ function renderTags() {
   }).join('');
   $('#tab-tags').innerHTML = `
     <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
-    <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">Programs use tags by name. A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
+    <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
     <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     <button class="addrow" data-act="addtag">+ Add row</button>`;
   syncLists();
@@ -1809,7 +1810,7 @@ function renderDevice() {
       <div id="netStatus" class="small"></div>
       <p class="muted small">Leave a box empty for its default. Send writes everything on this card, so read from the device first if you are not sure what it already has. Passwords are saved in the project file in plain text, and in a .bin built with the box ticked. When a board with hotspot settings baked in boots that .bin for the first time it adopts them; a later change from this card sticks until you load a .bin with different settings.</p></div>
     <div class="card"><h3>MQTT</h3>
-      <p class="muted small">Broker settings are stored on the device, so changing them needs no firmware build. Mark tags to publish or subscribe in the Tags tab (MQTT column), or use the MQTT instructions from the Library menu.</p>
+      <p class="muted small">Broker settings are stored on the device, so changing them needs no firmware build. Mark tags to publish or subscribe in Controller Tags (MQTT column), or use the MQTT instructions from the Library menu.</p>
       <div class="fg"><label for="mqEn">Enabled</label><span class="inl"><input type="checkbox" id="mqEn" ${mq.cfg?.enabled ? 'checked' : ''}></span></div>
       <div id="mqRest" ${mq.cfg?.enabled ? '' : 'hidden'}>
       <div class="fg"><label for="mqHost">Broker</label><input id="mqHost" value="${esc(mq.cfg?.host || '')}" placeholder="192.168.1.10 or host name" spellcheck="false">
@@ -1867,13 +1868,17 @@ function renderDevice() {
 }
 
 let portKeep = '';
+// What the helper last said about updates: the kind of copy this is, its version, and whatever the once a day
+// background check found. Read once at startup so the Help menu can be built without waiting for the network.
+let updState = null;
 async function refreshHelper() {
   helper = await helperEnv();
+  if (helper && !HOSTED) updState = await updateInfo();
   const el = $('#helperState');
   if (el) {
     if (!helper) el.textContent = 'Local helper not detected. Start it with: node helper/serve.js and open http://localhost:9091. Firmware build and flash need it.';
     else if (!helper.pio) el.textContent = 'Helper is running but PlatformIO was not found. Install the PlatformIO extension in VS Code, or pip install platformio.';
-    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 7 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
+    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 8 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
   }
   usbPorts = helper ? await helperPorts() : [];
   drawPortList();
@@ -1901,7 +1906,8 @@ function askAota(ip0 = '') {
       <div class="row"><button class="primary" id="aoOk">Use this board</button><button id="aoNo">Cancel</button></div></div>`;
     m.classList.remove('hidden');
     const close = (v) => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); resolve(v); };
-    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(null); } else if (e.key === 'Enter') { e.preventDefault(); go(); } };
+    // Enter on a focused button presses that button, not the default one (see the Download confirm).
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(null); } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); go(); } };
     const go = () => {
       const ip = $('#aoIp').value.trim();
       if (!/^[A-Za-z0-9.\-]{1,100}$/.test(ip)) { $('#aoErr').textContent = 'Type an IP address or a host name.'; return; }
@@ -2076,7 +2082,7 @@ async function fw(action) {
   if (action === 'upload' && via.startsWith('aota:')) { const ok = await installViaAota(via.slice(5)); if (ok) drawPortList(); return; }
   if (action === 'upload' && via.startsWith('wifi:')) { project.deviceHost = via.slice(5); persist(); drawPortList(); await otaAct('otabuild'); return; }
   const code = await helperRun(action, board().pioEnv, via, logFw);
-  if (code === 0) toast(`${action} finished`); else fail(`Firmware ${action} failed (exit ${code}). See the log in the Firmware card.`);
+  if (code === 0) toast(`${action} finished`); else fail(`Firmware ${action} failed (exit ${code}). See the Firmware log in Controller Properties.`);
 }
 
 async function checkDevice() {
@@ -2105,7 +2111,7 @@ async function checkDevice() {
 
 async function runStop(on) {
   if (HOSTED) return fail('Run and Stop need the local app at http://localhost:9091 to reach the ESP32');
-  try { await dev.setRun(project.deviceHost, on); toast(on ? 'Running' : 'Stopped'); } catch { fail(`Could not reach ${project.deviceHost}`); }
+  try { await dev.setRun(project.deviceHost, on); toast(on ? 'Running' : 'Stopped'); } catch { fail(`Could not reach ${project.deviceHost}. Check power and that this computer is on the same network.`); }
   checkDevice();
 }
 
@@ -2125,8 +2131,8 @@ function explainReset(host) {
     } catch { cons('warn', `The board still does not answer at ${host}.`); }
   }, 6000);
 }
-const errText = (err) => err === 9 ? 'The device firmware lacks a library this program uses. Libraries tab, build and upload.'
-  : err === 10 ? 'A library on the device is an older version. Libraries tab, build and upload.' : `Device rejected the program (error ${err})`;
+const errText = (err) => err === 9 ? 'The device firmware lacks a library this program uses. Press Download again and accept the offer to build and upload the firmware.'
+  : err === 10 ? 'A library on the device is an older version. Press Download again and accept the offer to build and upload the firmware.' : `Device rejected the program (error ${err})`;
 
 let deviceMap = null;  // MQTT tag map last sent to the device
 const mapDirty = () => buildMqttMap(project).text !== deviceMap;
@@ -2348,7 +2354,9 @@ function confirmDownload() {
       if (ok) { project.deviceHost = host || project.deviceHost; persist(); }
       resolve(ok);
     };
-    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
+    // Enter is the default button, EXCEPT on a focused button: there it presses THAT button. Without the
+    // check, tabbing to Cancel and pressing Enter sent the program to the board.
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
     const go = () => { const h = $('#dlHost').value.trim() || project.deviceHost; if ($('#dlSkip').checked) dlSetSkip(true, mode); done(true, h); };
     document.addEventListener('keydown', key, true);
     $('#dlGo').onclick = go; $('#dlNo').onclick = () => done(false);
@@ -2492,7 +2500,7 @@ async function mqttAct(a) {
     const c = mq.cfg;
     mq.msg = `${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${warn}${spStatus(c)}`;
     renderDevice();
-  } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT (build and upload from this tab).`); }
+  } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT. Build and upload the firmware from the Firmware section of this window.`); }
 }
 
 // ---------- export ----------
@@ -2518,7 +2526,7 @@ async function buildBin(bytes, map, glue) {
     apText = netText(project.net);
   }
   const code = await exportBin(env, { 'src/embedded_program.h': embedHeader(bytes, map, project.name, apText) }, logFw);
-  if (code !== 0) { fail(`Firmware build failed (exit ${code}). See the Firmware log.`); return null; }
+  if (code !== 0) { fail(`Firmware build failed (exit ${code}). See the Firmware log in Controller Properties.`); return null; }
   return { blob: await exportBinFile(env), env };
 }
 
@@ -2793,6 +2801,88 @@ function openSkillPopup(startId, extra) {
     try { await navigator.clipboard.writeText(t.value); $('#skCopy').textContent = 'Copied'; } catch { t.focus(); t.select(); toast('Press Ctrl+C to copy'); }
   };
   show();
+}
+// Help > Check for updates. The helper does the asking, the fetching and the checksum; this window only shows it.
+// An install replaces the helper under this page, so the stream simply stops: that is what success looks like.
+function openUpdatePopup() {
+  const m = $('#fwModal');
+  const info = updState || { kind: 'dev', version: '', canApply: false, auto: true, last: null };
+  const where = UPD_MANUAL[info.kind] || '';
+  m.innerHTML = `<div class="dlbox" style="max-width:620px;width:92vw"><h3>Updates</h3>
+    <p class="muted small">${info.version ? `This copy is espLadder <b>${esc(info.version)}</b>.` : 'This copy runs from the source folder.'}${where ? ' ' + esc(where) : ''}</p>
+    <div id="upResult" class="small"></div>
+    <pre id="upLog" hidden style="max-height:220px;overflow:auto;white-space:pre-wrap;font:12px ui-monospace,Menlo,Consolas,monospace"></pre>
+    <p class="small"><label><input type="checkbox" id="upAuto"> Look for updates when espLadder starts (once a day, it downloads nothing)</label></p>
+    <details class="small"><summary>Where updates come from</summary>
+      <p class="muted small">An https address, or a folder on this computer, a share or a synced folder. A folder is the way to keep new versions to yourself: point it at the <b>dist/installer</b> that <code>node tools/build_installer.mjs</code> writes, and that folder is your release channel. Nothing is uploaded anywhere.</p>
+      <div class="fg"><label for="upUrl">Look in</label><input id="upUrl" spellcheck="false" value="${esc(info.url || '')}"></div>
+      <div class="row"><button id="upSave">Save</button></div>
+      <p id="upUrlMsg" class="muted small"></p>
+    </details>
+    <div class="row"><button class="primary" id="upCheck">Check now</button><button id="upGo" hidden>Download and install</button><button id="upClose">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const say = (html) => { $('#upResult').innerHTML = html; };
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  $('#upClose').onclick = close;
+  $('#upAuto').checked = info.auto !== false;
+  $('#upSave').onclick = async () => {
+    const want = $('#upUrl').value.trim();
+    $('#upSave').disabled = true;
+    try {
+      const saved = await setUpdateSource(want);
+      info.url = saved;
+      if (updState) { updState.url = saved; updState.last = null; }
+      $('#upUrlMsg').className = 'muted small';
+      $('#upUrlMsg').textContent = 'Saved. Press Check now to look there.';
+      say('');
+      $('#upGo').hidden = true;
+    } catch (err) {
+      $('#upUrlMsg').className = 'warn small';
+      $('#upUrlMsg').textContent = String(err.message || err);
+    }
+    $('#upSave').disabled = false;
+  };
+  $('#upAuto').onchange = async (e) => { try { await setAutoCheck(e.target.checked); } catch (err) { toast(String(err.message || err)); e.target.checked = !e.target.checked; } };
+
+  let found = null;
+  const show = (r) => {
+    found = r;
+    if (!r.newer) {
+      say(r.current ? `<p>You have the newest version (${esc(r.latest)}).</p>`
+        : `<p>The newest version there is <b>${esc(r.latest)}</b>. This copy runs from the source folder, so there is no version to compare it with.</p>`);
+      $('#upGo').hidden = true; return;
+    }
+    const mb = r.file && r.file.size ? ` (${(r.file.size / 1048576).toFixed(1)} MB)` : '';
+    const notes = r.notes ? `<p class="muted small" style="white-space:pre-wrap">${esc(r.notes)}</p>` : '';
+    const link = r.notesUrl ? ` <a href="${esc(r.notesUrl)}" target="_blank" rel="noreferrer">Release notes</a>` : '';
+    if (r.canApply) say(`<p><b>espLadder ${esc(r.latest)} is available${mb}.</b>${link}</p>${notes}<p class="muted small">Your project is kept and your firmware folder, libraries and boards are kept. espLadder closes and opens again on the new version.</p>`);
+    else if (r.file) say(`<p><b>espLadder ${esc(r.latest)} is available${mb}.</b>${link}</p>${notes}<p><a href="${esc(r.file.url)}">Download it</a></p><p class="muted small">${esc(where)}</p>`);
+    else say(`<p><b>espLadder ${esc(r.latest)} is available.</b>${link}</p>${notes}<p class="muted small">That release has no download for this kind of copy.</p>`);
+    $('#upGo').hidden = !r.canApply;
+  };
+  if (info.last) show(info.last);
+
+  $('#upCheck').onclick = async () => {
+    $('#upCheck').disabled = true;
+    say('<p class="muted">Asking...</p>');
+    try { const r = await updateCheck(); updState = { ...info, last: r.newer ? r : null }; show(r); }
+    catch (e) { say(`<p class="warn">Could not check for updates: ${esc(String(e.message || e))}</p>`); }
+    $('#upCheck').disabled = false;
+  };
+  $('#upGo').onclick = async () => {
+    if (!found || !found.canApply) return;
+    if (!confirm(`Install espLadder ${found.latest}?\n\nespLadder closes and opens again by itself. Your project, firmware folder, libraries and boards are kept.`)) return;
+    $('#upGo').disabled = true; $('#upCheck').disabled = true; $('#upAuto').disabled = true;
+    const log = $('#upLog');
+    log.hidden = false; log.textContent = '';
+    cons('info', `Installing espLadder ${found.latest}.`);
+    const code = await updateApply((t) => { log.textContent += t; log.scrollTop = log.scrollHeight; });
+    if (code === 0) say('<p>The installer is running. This window stops working in a moment and espLadder opens again.</p>');
+    else { say('<p class="warn">The update did not finish. The reason is in the log below.</p>'); $('#upGo').disabled = false; $('#upCheck').disabled = false; $('#upAuto').disabled = false; }
+  };
 }
 function openAddBoard() {
   const m = $('#fwModal');
@@ -3310,7 +3400,7 @@ function libraryItems() {
     items.push({ label: `${esc(manName(man))} <span class="muted">${esc(names.join(', '))}</span>`,
       sub: man.functions.map((f) => ({ label: `${esc(f.name)}&nbsp; <span class="muted">${esc(f.label || '')}</span>`, fn: () => insertInstr('LIB', newLibElement(inst, f)), dr: { type: 'LIB', mk: () => newLibElement(inst, f), name: f.name } })) });
   }
-  if (!items.length) items.push({ label: 'No libraries yet. Open the Libraries tab to add one.', fn: () => goTab('libs') });
+  if (!items.length) items.push({ label: 'No libraries yet. Open Library Manager to add one.', fn: () => goTab('libs') });
   return items;
 }
 // The instruction list. The group families are submenus, so the menu stays short enough to read.
@@ -3363,6 +3453,7 @@ function openHelpMenu() {
     { label: 'Help topics', fn: () => openHelp() },
     { sep: true },
     { label: 'Skills for your AI...', fn: () => openSkillPopup('espladder-program-writer') },
+    { label: updateMenuLabel(updState), fn: openUpdatePopup, disabled: HOSTED || !helper },
   ]);
 }
 
@@ -3601,7 +3692,7 @@ function openParamDialog(path) {
         toast(`Created ${type.toLowerCase()} tag ${mk}`);
       } else if (mk && f === 'dest' && !/^[+-]?[\d.]/.test(v) && !v.includes('.')) {
         project.tags.push({ ...newTag(project, 'memory', 'INT'), name: mk });
-        toast(`Created integer tag ${mk}. Change its type in the Tags tab if it should be a real.`);
+        toast(`Created integer tag ${mk}. Change its type in Controller Tags if it should be a real.`);
       }
     }
     changed();
@@ -3751,7 +3842,7 @@ async function init() {
   $('#btnInsert').addEventListener('click', openInsertMenu);
   $('#btnCtl').addEventListener('click', openControllerMenu);
   $('#btnHelp').addEventListener('click', openHelpMenu);
-  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check pin assignments in the Tags tab.'); });
+  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check the pin assignments in Controller Tags.'); });
   $('#btnAddBoard').addEventListener('click', openAddBoard);
   $('#btnBoardSkill').addEventListener('click', () => openSkillPopup('espladder-board-definition'));
   $('#modeSeg').addEventListener('change', (e) => setMode(e.target.value));
@@ -3887,7 +3978,10 @@ async function init() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); return; }
     if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
-    if (!devModal().classList.contains('hidden')) return;
+    // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
+    // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
+    // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
+    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg')) return;
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(e.shiftKey); return; }

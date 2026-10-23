@@ -10,12 +10,17 @@ import { fileURLToPath } from 'node:url';
 import { espotaSend } from './espota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
 import { checkLibFiles, planLibFiles, folderList, topFolder, MARKER } from '../editor/js/libfiles.js';
+import { checkForUpdate, downloadFile, cleanOldDownloads, installKind, appVersion, readSettings, writeSettings, canApply, checkSource, RUN_LINE, DEFAULT_URL } from './update.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EDITOR = path.join(ROOT, 'editor');
 // The installer keeps the firmware project in the user's data folder (it is edited and built in place) and points here with ESPLADDER_FIRMWARE.
 const FIRMWARE = process.env.ESPLADDER_FIRMWARE ? path.resolve(process.env.ESPLADDER_FIRMWARE) : path.join(ROOT, 'firmware');
 const LIBDIR = path.join(FIRMWARE, 'lib');
+// The user's data folder, set by the launcher in an installed copy. A dev copy has none and nothing to update.
+const DATA = process.env.ESPLADDER_DATA ? path.resolve(process.env.ESPLADDER_DATA) : null;
+const KIND = installKind({ app: ROOT });
+const VERSION = appVersion(ROOT);
 const PORT = +process.env.PORT || 9091;
 const HOST = '127.0.0.1';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -52,6 +57,7 @@ function findPio() {
 }
 let pio = findPio();
 let busy = false;
+let updating = false;
 
 const hostOk = (req) => {
   const h = (req.headers.host || '').toLowerCase();
@@ -64,7 +70,7 @@ const originOk = (req) => {
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
 
 function runPio(res, args) {
-  if (!pio) return json(res, 503, { error: 'PlatformIO not found. Install the PlatformIO extension in VS Code or `pip install platformio`.' });
+  if (!pio) return json(res, 503, { error: 'PlatformIO not found. Install the PlatformIO extension in VS Code, or run pip install platformio.' });
   if (busy) return json(res, 409, { error: 'A build is already running' });
   busy = true;
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -180,7 +186,7 @@ const SAFE_PATH = /^[A-Za-z0-9_.\-]+(\/[A-Za-z0-9_.\-]+)*$/;
 // Builds firmware with a program embedded, streams the build log, keeps firmware.bin for download.
 const EXPORT_DIR = path.join(os.tmpdir(), 'espLadder-export');
 function exportBin(res, env, files) {
-  if (!pio) return json(res, 503, { error: 'PlatformIO not found.' });
+  if (!pio) return json(res, 503, { error: 'PlatformIO not found. Install the PlatformIO extension in VS Code, or run pip install platformio.' });
   if (busy) return json(res, 409, { error: 'A build is already running' });
   const keep = new Map();
   try {
@@ -222,7 +228,62 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
     if (url.pathname === '/api/env') {
       if (!pio) pio = findPio();
-      return json(res, 200, { helper: true, ver: 7, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR });
+      return json(res, 200, { helper: true, ver: 8, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
+    }
+    // ---------- updates (helper/update.mjs) ----------
+    if (url.pathname === '/api/update/info') {
+      const st = DATA ? readSettings(DATA) : { url: DEFAULT_URL, auto: true, last: null };
+      return json(res, 200, { kind: KIND, version: VERSION, canApply: canApply(KIND), auto: st.auto, url: st.url, last: st.last });
+    }
+    if (url.pathname === '/api/update/auto' && req.method === 'POST') {
+      if (!DATA) return json(res, 400, { error: 'this copy keeps no settings folder' });
+      const on = url.searchParams.get('on') === '1';
+      writeSettings(DATA, { auto: on });
+      return json(res, 200, { ok: true, auto: on });
+    }
+    // Where to look: an https address, or a folder on this computer (the build's own dist/installer, a share,
+    // a synced folder). Checked before it is saved, so a typo says so now instead of at the next check.
+    if (url.pathname === '/api/update/source' && req.method === 'POST') {
+      if (!DATA) return json(res, 400, { error: 'this copy keeps no settings folder' });
+      const want = (await readBody(req, 4000)).trim();
+      const bad = checkSource(want);
+      if (bad) return json(res, 400, { error: bad });
+      writeSettings(DATA, { url: want, lastCheck: 0, last: null });
+      return json(res, 200, { ok: true, url: want });
+    }
+    if (url.pathname === '/api/update/check' && req.method === 'POST') {
+      try { return json(res, 200, await checkForUpdate({ app: ROOT, data: DATA })); }
+      catch (e) { return json(res, 502, { error: String(e.message || e) }); }
+    }
+    // Fetches the new setup, checks it against the manifest's SHA-256, then prints one line for the tray program,
+    // which is the only process here that can start the installer and let it outlive the helper it replaces.
+    if (url.pathname === '/api/update/apply' && req.method === 'POST') {
+      if (!canApply(KIND)) return json(res, 400, { error: `a ${KIND} copy cannot install an update over itself, see the update window for what to do instead` });
+      if (updating) return json(res, 409, { error: 'an update is already running' });
+      updating = true;
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      try {
+        const info = await checkForUpdate({ app: ROOT, data: DATA });
+        if (!info.newer) { res.end(`espLadder ${info.current} is already the newest version.\n[exit code 0]`); return; }
+        if (!info.file) throw new Error('that release has no download for this kind of copy');
+        const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
+        res.write(`espLadder ${info.latest} is available (you have ${info.current || 'an unknown version'}).\n`);
+        res.write(`Downloading ${path.basename(new URL(info.file.url).pathname)}${info.file.size ? `, ${mb(info.file.size)}` : ''}\n`);
+        let step = 0;
+        const got = await downloadFile(info.file, path.join(DATA, 'updates'), (n, total) => {
+          const pct = total ? Math.floor((n / total) * 10) : 0;
+          if (pct > step) { step = pct; res.write(`  ${pct * 10}%\n`); }
+        });
+        res.write(`Checksum verified (${mb(got.bytes)}).\n`);
+        cleanOldDownloads(path.join(DATA, 'updates'), got.path);
+        console.log(`${RUN_LINE} ${got.path}`);
+        res.write('Starting the installer. espLadder closes now and opens again on the new version.\n');
+        res.write(`If it does not, run this yourself: ${got.path}\n`);
+        res.end('\n[exit code 0]');
+      } catch (e) {
+        res.end(`\n${String(e.message || e)}\n[exit code 1]`);
+      } finally { updating = false; }
+      return;
     }
     if (url.pathname === '/api/discover') {
       // find espLadder boards: ask every address in this computer's /24 networks for /api/info (plus any ?extra=ip list)

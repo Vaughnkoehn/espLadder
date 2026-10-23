@@ -56,6 +56,9 @@ Name: "{autodesktop}\espLadder"; Filename: "{app}\espLadder.exe"; Tasks: desktop
 Filename: "{app}\runtime\espLadder-helper.exe"; Parameters: """{app}\app\launcher\launch.mjs"" --prepare"; Flags: runhidden; StatusMsg: "Preparing your firmware folder..."
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\app\tools\install-platformio.ps1"" -Pause"; Check: WantPio; StatusMsg: "Installing PlatformIO (this can take several minutes)..."
 Filename: "{app}\espLadder.exe"; Description: "Open espLadder now"; Flags: postinstall nowait skipifsilent
+; an update installing itself passes /RELAUNCH=1, so espLadder comes back by itself. The line above is skipped
+; in a silent install, which is what an update is.
+Filename: "{app}\espLadder.exe"; Flags: nowait; Check: WantRelaunch
 
 [UninstallRun]
 Filename: "{app}\espLadder.exe"; Parameters: "--quit"; Flags: runhidden; RunOnceId: "QuitEspLadder"
@@ -75,6 +78,11 @@ end;
 function WantPio: Boolean;
 begin
   Result := Assigned(PioBox) and PioBox.Checked and PioBox.Enabled;
+end;
+
+function WantRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 procedure StopRunningApp;
@@ -107,7 +115,7 @@ begin
   PioBox.Width := ToolsPage.SurfaceWidth;
   PioBox.Checked := False;
   if PioFound then begin
-    note.Caption := 'PlatformIO was found on this computer, so firmware builds and USB flashing will work.' + #13#10#13#10 + 'Writing ladder logic and downloading it to a board over WiFi needs nothing else.';
+    note.Caption := 'PlatformIO was found on this computer, so firmware builds and USB flashing will work.' + #13#10#13#10 + 'Writing ladder logic and downloading it to a board over WiFi needs nothing more.';
     PioBox.Caption := 'PlatformIO is already installed';
     PioBox.Enabled := False;
   end else if PythonFound then begin

@@ -6,8 +6,9 @@ espLadder for Mac
    This copy is not signed with an Apple developer certificate, so a double click is blocked once.
    On macOS 15 and later, if you only see "cannot be opened", open System Settings, Privacy and Security,
    scroll down and choose Open Anyway next to espLadder.
-3. espLadder opens in your web browser. It keeps running in the background so you can close the browser
-   tab and open it again. Use "Quit espLadder.command" (double click) to stop it. It also stops when you log out.
+3. espLadder opens in a window of its own, using the browser you already use. It keeps running in the
+   background so you can close the window and open it again. Use "Quit espLadder.command" (double click)
+   to stop it. It also stops when you log out.
 
 Your firmware folder, libraries and board definitions live in:
   ~/Library/Application Support/espLadder

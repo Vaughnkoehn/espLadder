@@ -5,7 +5,7 @@ description: "Turn an Arduino/PlatformIO library, or an idea with no library yet
 
 # espLadder library manifest writer
 
-Use this when Vaughn (or anyone using espLadder, the tag based ladder editor for ESP32) gives you an Arduino or PlatformIO library and wants to call it from ladder logic, or describes something that has no library yet (see "When there is no existing library" below). You read the library and write ONE JSON manifest. The espLadder app does not import or scan libraries for this flow. The user pastes your manifest into Library Manager > "Paste a manifest...", then writes glue and flashes once. Never ask the user to change editor or firmware code.
+Use this when someone using espLadder (the tag based ladder editor for ESP32) gives you an Arduino or PlatformIO library and wants to call it from ladder logic, or describes something that has no library yet (see "When there is no existing library" below). You read the library and write ONE JSON manifest. The espLadder app does not import or scan libraries for this flow. The user pastes your manifest into Library Manager > "Paste a manifest...", then builds and uploads the firmware once. Never ask the user to change editor or firmware code.
 
 ## Inputs
 A library name, a GitHub or PlatformIO registry URL, or pasted header/source/README. If you have web access, read the README, the main header, the .cpp and one example. If you cannot read the library, say so and ask for the header and README. Do not guess method behavior from names alone: read what each argument really does (for DHT, `readTemperature(bool S)` means S = Fahrenheit).
@@ -83,7 +83,7 @@ espLadder writes these into the firmware project's `lib` folder. Never tell the 
 
 Rules the app enforces, so get them right or the paste is refused:
 - Every path starts with the library folder name, then the file: `LibName/library.json`, `LibName/src/LibName.h`. Forward slashes only, at most 4 levels deep, 120 characters per path.
-- Folder name: starts with a letter, then letters, digits and underscores (32 characters at most). CamelCase, unique, and not the name of a registry library (do not call it DHT or Adafruit_anything) or of one the user may already have (RatgdoGdo, DoorEncoder). Not `src`, `include` or `lib`.
+- Folder name: starts with a letter, then letters, digits and underscores (32 characters at most). CamelCase, unique, and not the name of a registry library (do not call it DHT or Adafruit_anything) or of one already in the user's firmware lib folder. Not `src`, `include` or `lib`.
 - Every folder needs its own `LibName/library.json`: `{ "name": "LibName", "version": "0.1.0", "frameworks": "arduino", "platforms": "espressif32" }`
 - Only `.h .hpp .hh .c .cc .cpp .json .md .txt`. At most 24 files, 4 folders, 128 KB per file and 512 KB in all.
 - The contents are JSON strings, so newlines are `\n` and quotes are escaped. Write real, complete code, never a placeholder or an ellipsis: whatever you put there is what gets compiled.

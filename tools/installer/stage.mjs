@@ -61,7 +61,7 @@ export async function stageApp({ repo, out, version }) {
   copyTree(path.join(repo, 'helper'), path.join(out, 'helper'));
   copyTree(path.join(repo, 'editor'), path.join(out, 'editor'));
   const L = path.join(repo, 'tools', 'installer');
-  for (const f of ['launch.mjs', 'paths.mjs', 'sync-firmware.mjs']) put(path.join(out, 'launcher', f), read(path.join(L, f)));
+  for (const f of ['launch.mjs', 'openapp.mjs', 'paths.mjs', 'sync-firmware.mjs']) put(path.join(out, 'launcher', f), read(path.join(L, f)));
   for (const f of ['install-platformio.ps1', 'install-platformio.sh']) put(path.join(out, 'tools', f), read(path.join(L, f)));
   const t = await buildFirmwareTemplate(repo, path.join(out, 'firmware-template'));
   put(path.join(out, 'VERSION.json'), JSON.stringify({ version, built: new Date().toISOString(), node: process.version, firmwareTemplate: t.id }, null, 2) + '\n');

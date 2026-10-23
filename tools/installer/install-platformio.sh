@@ -29,7 +29,7 @@ if [ -z "$PY" ]; then
   exit 10
 fi
 echo "Installing PlatformIO into $PENV (about 100 MB now, about 1 GB more on the first firmware build)."
-"$PY" -m venv "$PENV" || { echo "Could not create the Python environment."; exit 11; }
+"$PY" -m venv "$PENV" || { echo "Could not create the Python environment. Check that Python 3.8 or newer is installed, then run this again."; exit 11; }
 "$PENV/bin/python" -m pip install --upgrade pip setuptools wheel
 "$PENV/bin/python" -m pip install platformio || { echo "pip could not install PlatformIO. Check the internet connection and try again."; exit 12; }
 echo "Done: $("$PIO" --version)"
