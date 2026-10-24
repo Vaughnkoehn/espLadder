@@ -43,7 +43,6 @@ let helper = null;
 const dt = new Int32Array(DT_SIZE);
 const fdt = new Float32Array(dt.buffer);
 const undoStack = [], redoStack = [];
-let lastErrSig = '';
 let pendingNewTags = [];   // tags created in the current inline-edit session, shown in table on Enter
 let isTabCommit = false;   // true while Tab is moving between fields (suppress popup until the last field)
 let newTagSessionDepth = 0; // undo depth at the start of the edit session, for Cancel
@@ -241,12 +240,6 @@ function changed(skipPersist) {
   if (flattenBranches(project)) sel = null;
   if (!skipPersist) persist();
   compileResult = compileProject(project, board());
-  const sig = compileResult.errors.map((e) => e.msg).join('|');
-  // A brand new instruction is incomplete until it has a tag, so do not raise the Console over it while the
-  // name or parameters are still being typed; the red pill still counts it.
-  const justInserted = !!(sel && sel.editField);
-  if (sig && sig !== lastErrSig && !con.pinned && !justInserted) { con.open = true; armConsoleHide(); }
-  if (!justInserted) lastErrSig = sig;
   renderConsole();
   renderAll();
   if (mode === 'live') schedulePush();
@@ -4056,7 +4049,6 @@ function openParamDialog(path) {
       <label class="prow"><span>Instruction</span><input data-f="fn" data-sug="list" data-sug-list="${esc(JSON.stringify(lr.man.functions.map((f) => ({ v: f.name, k: f.label || '' }))))}" value="${esc(lr.fn.name)}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"></label><datalist id="dlgFns">${lr.man.functions.map((f) => `<option value="${esc(f.name)}">${esc(f.label || '')}</option>`).join('')}</datalist>`)
       : `<h4>${el.t} <span class="muted">${esc(INSTR_NAMES[el.t])}</span></h4>`;
     d.innerHTML = `${head}
-      ${group.length > 1 && !['JSR', 'RET'].includes(el.t) ? `<label class="prow"><span>Instruction</span><input data-f="t" value="${el.t}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"><small class="perr muted" data-e="t">${esc(INSTR_NAMES[el.t])}</small></label>` : ''}
       ${rows}${pre}
       <div class="row"><button class="primary" data-a="ok">OK</button></div>`;
     hints();
@@ -4360,6 +4352,28 @@ async function init() {
   $('#tab-tags').addEventListener('change', onTagsChange);
   $('#tab-tags').addEventListener('click', onTagsClick);
   $('#tab-tags').addEventListener('keydown', onTagsKey);
+  $('#tab-tags').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('tr[data-ti]');
+    if (!row) return;
+    e.preventDefault();
+    const i = +row.dataset.ti, tg = project.tags[i];
+    if (!tg) return;
+    const struct = ['TIMER', 'COUNTER'].includes(tg.type);
+    openMenu([
+      { label: 'Cross reference...', fn: () => goXref(tg.name) },
+      { sep: true },
+      { label: struct ? 'Force a member...' : forceOf(project, tg.name) ? 'Change the force...' : 'Force...', fn: () => (struct ? forceMemberMenu(tg.name, e.clientX, e.clientY) : forcePrompt(tg.name, e.clientX, e.clientY)), disabled: tg.kind === 'device' },
+      ...(forcesOnTag(project, tg.name).length ? [{ label: struct ? `Remove forces on ${tg.name}` : `Remove force on ${tg.name}`, fn: () => doUnforceTag(tg.name) }] : []),
+      { sep: true },
+      { label: `Delete ${tg.name}`, danger: true, disabled: !ed(), fn: async () => {
+        const uses = xrefUses(tg.name).length;
+        if (uses && !(await askConfirm(`Delete ${tg.name}`, `${tg.name} is used ${uses === 1 ? 'once' : `${uses} times`} in the program. Delete it anyway? Those instructions will show errors.`, 'Delete', true))) return;
+        if (project.tags[i] !== tg) return;
+        snap(); project.tags.splice(i, 1); changed();
+        toast(uses ? `Deleted ${tg.name}. ${uses === 1 ? 'The instruction that used it shows' : 'The instructions that used it show'} an error. Ctrl+Z brings it back.` : `Deleted ${tg.name}`);
+      } },
+    ], e.clientX, e.clientY);
+  });
   $('#tab-tags').addEventListener('focusin', (e) => { if (e.target.matches && e.target.matches('input[data-f]')) e.target.dataset.orig = e.target.value; });  // what Escape goes back to
   $('#tab-xref').addEventListener('click', onXrefClick);
   // The search bar is a combobox: the list drops down while it has focus, and a pick puts it away.
