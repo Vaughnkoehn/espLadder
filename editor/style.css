@@ -209,6 +209,7 @@ body.dragging { user-select: none; -webkit-user-select: none; cursor: grabbing; 
 
 .rungsvg .brgrab { fill: transparent; cursor: grab; touch-action: none; }
 .rungsvg .brgrab:hover { fill: var(--sel); }
+.rungsvg .brgrab.jsel { fill: var(--sel); stroke: var(--accent); stroke-width: 1.5; }
 .rungsvg .brh { cursor: grab; }
 .panel h4.sub { margin: 10px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 /* Sub-headings inside a Properties card (the Network card has two halves) */

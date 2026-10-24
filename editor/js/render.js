@@ -204,8 +204,9 @@ export function renderRung(project, ri, ctx) {
       // Height = 3/8 of leg height so adjacent leg boxes never touch each other.
       if (ctx.edit) {
         const jh = Math.min(leg.h * 3 / 8, RH * 0.75);
+        const jsel = sel && sel.kind === 'leg' && sel.path === key && sel.leg === li;
         for (const [gx, side] of [[x, 'L'], [x + it.w, 'R']])
-          late.push(`<rect class="brgrab" data-side="${side}" data-act="el" data-path="${key}" x="${gx - 8}" y="${by - jh / 2}" width="16" height="${jh}" rx="3"/>`);
+          late.push(`<rect class="brgrab${jsel ? ' jsel' : ''}" data-side="${side}" data-act="leg" data-path="${key}" data-leg="${li}" x="${gx - 8}" y="${by - jh / 2}" width="16" height="${jh}" rx="3"/>`);
       }
       yOff += leg.h;
     });

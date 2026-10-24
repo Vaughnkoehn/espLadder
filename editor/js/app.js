@@ -776,6 +776,20 @@ function commitTag(path, value) {
 
 function deleteSelected() {
   if (sel && sel.kind === 'rung') return deleteRungs();
+  if (sel && sel.kind === 'leg') {
+    const br = getEl(project, sel.path);
+    snap();
+    br.legs.splice(sel.leg, 1);
+    if (br.legs.length === 0) {
+      const { seqPath, idx } = splitElPath(sel.path);
+      getSeq(project, seqPath).splice(idx, 1);
+      sel = { kind: 'slot', seq: seqPath, idx };
+    } else {
+      sel = null;
+    }
+    changed();
+    return;
+  }
   if (!sel || sel.kind !== 'el') return;
   const { seqPath, idx } = splitElPath(sel.path);
   snap();
@@ -800,6 +814,7 @@ function onRungsClick(e) {
   if (act === 'rungsel' && ed()) { const a = +t.dataset.ri; sel = e.shiftKey && sel && sel.kind === 'rung' ? { kind: 'rung', a: sel.a, b: a } : { kind: 'rung', a, b: a }; renderAll(); }
   else if (act === 'brcorner' && ed()) { sel = { kind: 'el', path: t.dataset.path }; renderAll(); }
   else if (act === 'slot' && ed()) { sel = { kind: 'slot', seq: t.dataset.seq, idx: +t.dataset.idx }; renderAll(); }
+  else if (act === 'leg' && ed()) { sel = { kind: 'leg', path: t.dataset.path, leg: +t.dataset.leg }; renderAll(); }
   else if (act === 'el') {
     if (ed()) {
       // the rung is redrawn on the first click, so the browser's own dblclick never fires: time two clicks instead
