@@ -475,7 +475,15 @@ function editInline(path, field) {
     if (!TYPE_LIST.includes(v)) return toast(`Unknown instruction ${v}. Use ${TYPE_LIST.join(', ')}.`);
     snap(); setInstrType(el, v); sel = { kind: 'el', path }; changed();
   };
-  inp.addEventListener('input', () => { typed = true; hi = -1; drawSug(); });
+  inp.addEventListener('input', () => {
+    typed = true; hi = -1;
+    sug.style.display = 'none'; // close dropdown if open via arrow click
+    if (inp.value && field !== 'pre' && field !== 'acc') {
+      const ql = inp.value.toLowerCase(), numLike = /^[+-]?[\d.]/.test(ql);
+      const m = all.find((x) => (!x.n || !numLike) && x.v.toLowerCase().startsWith(ql));
+      if (m && m.v.length > inp.value.length) { inp.value = m.v; inp.setSelectionRange(ql.length, m.v.length); }
+    }
+  });
   sug.addEventListener('mousedown', (e) => {
     const it = e.target.closest('.sugitem');
     if (!it) return;
@@ -488,6 +496,8 @@ function editInline(path, field) {
     else if (e.key === 'Enter') { e.preventDefault(); if (hi >= 0 && items[hi]) inp.value = items[hi].v; finish(true); }
     else if (e.key === 'Escape') { e.stopPropagation(); finish(false); }
     else if (e.key === 'Tab') {
+      // If autofill is pending, Tab accepts it and keeps focus in this field
+      if (inp.selectionStart < inp.selectionEnd) { e.preventDefault(); inp.setSelectionRange(inp.value.length, inp.value.length); return; }
       // Tab commits and moves to the next line of the same instruction (Shift+Tab the one before), like a grid cell
       e.preventDefault();
       if (hi >= 0 && items[hi]) inp.value = items[hi].v;
@@ -1753,7 +1763,19 @@ function gsugDraw(inp, typed) {
   box.style.display = 'block'; box.style.left = `${ir.left}px`; box.style.top = `${ir.bottom + 2}px`; box.style.width = `${Math.max(ir.width, 170)}px`;
 }
 document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; } else if (gsug.inp) gsugClose(); });
-document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; gsugDraw(e.target, true); } });
+document.addEventListener('input', (e) => {
+  if (e.target.dataset && e.target.dataset.sug) {
+    gsug.hi = -1; gsugClose(); // close dropdown if open via arrow click
+    const inp = e.target, v = inp.value;
+    if (v) {
+      const { all, needMatch } = gsugSource(inp), ql = v.toLowerCase();
+      if (!needMatch || !/^[+-]?[\d.]/.test(ql)) {
+        const m = all.find((x) => x.v.toLowerCase().startsWith(ql));
+        if (m && m.v.length > v.length) { inp.value = m.v; inp.setSelectionRange(v.length, m.v.length); }
+      }
+    }
+  }
+});
 document.addEventListener('focusout', (e) => { if (e.target === gsug.inp) gsugClose(); });
 document.addEventListener('click', (e) => {
   if (e.target.dataset && e.target.dataset.sug) {
@@ -1762,6 +1784,10 @@ document.addEventListener('click', (e) => {
   }
 });
 document.addEventListener('keydown', (e) => {
+  // Tab accepts inline autofill for data-sug inputs
+  if (e.key === 'Tab' && e.target.dataset && e.target.dataset.sug && e.target.selectionStart < e.target.selectionEnd) {
+    e.preventDefault(); e.target.setSelectionRange(e.target.value.length, e.target.value.length); return;
+  }
   if (!gsug.inp || e.target !== gsug.inp || !gsug.items.length) return;
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); gsug.hi = (gsug.hi + (e.key === 'ArrowDown' ? 1 : -1) + gsug.items.length) % gsug.items.length; gsugDraw(gsug.inp, true); }
   else if (e.key === 'Enter' && gsug.hi >= 0) {
