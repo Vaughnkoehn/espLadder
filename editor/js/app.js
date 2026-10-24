@@ -2962,8 +2962,8 @@ function renderLibs() {
   }).join('');
   $('#tab-libs').innerHTML = `
     <div class="card"><h3>Libraries in this project</h3>
-      <p class="muted small">Each library gets an instance name. To add a new Arduino or PlatformIO library, ask your AI to write a manifest with the espladder-library-manifest skill, then use Paste a manifest. Its functions appear under Library in the insert bar. Settings are sent with the program, no firmware change needed for those. A new library (or new functions) needs one firmware build: Download notices when the board does not have it yet and offers to build and upload it for you.</p>
-      ${inst.length ? `<table class="libtab"><tr><th>Instance</th><th>Library</th><th>Settings</th><th></th><th></th></tr>${rows}</table>` : '<p class="muted">No libraries added yet.</p>'}
+      <p class="muted small">Each library gets a name. To add a new Arduino or PlatformIO library, ask your AI to write a manifest with the espladder-library-manifest skill, then use Paste a manifest. Its functions appear under Library in the insert bar. Settings are sent with the program, no firmware change needed for those. A new library (or new functions) needs one firmware build: Download notices when the board does not have it yet and offers to build and upload it for you.</p>
+      ${inst.length ? `<table class="libtab"><tr><th>Name</th><th>Library</th><th>Settings</th><th></th><th></th></tr>${rows}</table>` : '<p class="muted">No libraries added yet.</p>'}
       ${libDir() ? `<p class="muted small">A library that brings its own C++ is written into <code>${esc(libDir())}</code> for you, so there is nothing to copy by hand. <button class="mini" data-lact="libopen">Open folder</button></p>` : ''}
       <div class="row"><button class="primary" data-lact="addlib">+ Add library...</button></div>
       <div id="manbox" class="hidden"><p class="muted small">Paste a manifest your AI wrote. It describes the library's settings and the instructions it adds to the insert bar.</p>
