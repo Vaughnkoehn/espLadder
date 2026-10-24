@@ -35,7 +35,6 @@ jobs:
 
       - name: Install npm dev dependencies
         run: npm install
-        working-directory: esp32-ladder
 
       # Run the full test suite before building. The C++ cross-check is skipped
       # automatically when g++ is absent (which it is on windows-latest).
@@ -43,7 +42,6 @@ jobs:
         run: |
           node test/run.js
           node test/installer_test.mjs
-        working-directory: esp32-ladder
         env:
           ESPLADDER_NO_UPDATE_CHECK: '1'
 
@@ -59,7 +57,7 @@ jobs:
           } elseif ($tag -match '^v') {
             $v = $tag -replace '^v', ''
           } else {
-            $v = (Get-Content esp32-ladder/package.json | ConvertFrom-Json).version
+            $v = (Get-Content package.json | ConvertFrom-Json).version
           }
           echo "Building version $v"
           "version=$v" >> $env:GITHUB_OUTPUT
@@ -74,7 +72,6 @@ jobs:
           --mac
           --version ${{ steps.ver.outputs.version }}
           --skip-tests
-        working-directory: esp32-ladder
         env:
           ESPLADDER_NO_UPDATE_CHECK: '1'
 
@@ -83,7 +80,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: espLadder-${{ steps.ver.outputs.version }}-installers
-          path: esp32-ladder/dist/installer/
+          path: dist/installer/
           retention-days: 30
 
       # On a tag push, create a draft release and attach all installer files.
@@ -96,9 +93,9 @@ jobs:
           draft: true
           generate_release_notes: true
           files: |
-            esp32-ladder/dist/installer/espLadder-Setup-*.exe
-            esp32-ladder/dist/installer/espLadder-*-windows-portable.zip
-            esp32-ladder/dist/installer/espLadder-*-mac-arm64.zip
-            esp32-ladder/dist/installer/espLadder-*-mac-x64.zip
-            esp32-ladder/dist/installer/SHA256SUMS.txt
-            esp32-ladder/dist/installer/latest.json
+            dist/installer/espLadder-Setup-*.exe
+            dist/installer/espLadder-*-windows-portable.zip
+            dist/installer/espLadder-*-mac-arm64.zip
+            dist/installer/espLadder-*-mac-x64.zip
+            dist/installer/SHA256SUMS.txt
+            dist/installer/latest.json
