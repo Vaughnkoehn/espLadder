@@ -33,8 +33,6 @@ let project;
 let mode = 'edit'; // edit | sim | live
 let tab = 'program';
 let sel = null;
-let abbrevBuf = '';   // accumulates typed instruction abbreviation (XIC, TON, …)
-let abbrevTimer = null;
 let compileResult = null;
 let trendUI = null;
 let libView = null, libViewIx = 0; // library viewer tab (libview.js) and which library instance it shows
@@ -4417,10 +4415,90 @@ async function init() {
   });
   $('#tab-libs').addEventListener('click', onLibsClick);
   $('#tab-libs').addEventListener('change', onLibsChange);
+
+  // Open a floating input at the selected slot so the user can type an instruction abbreviation.
+  // The selection is resolved to a concrete slot first, so Enter inserts at exactly that position.
+  function openAbbrevInput(firstChar) {
+    if (!sel || !ed() || tab !== 'program') return;
+    let seq, idx;
+    if (sel.kind === 'slot') {
+      seq = sel.seq; idx = sel.idx;
+    } else if (sel.kind === 'el') {
+      const sp = splitElPath(sel.path);
+      seq = sp.seqPath; idx = sp.idx + 1;
+    } else if (sel.kind === 'rung') {
+      const ri = Math.max(sel.a, sel.b);
+      seq = `r${ri}`; idx = project.rungs[ri].elements.length;
+    } else { return; }
+    const slotEl = document.querySelector(`.slothit[data-seq="${seq}"][data-idx="${idx}"]`);
+    if (!slotEl) return;
+    sel = { kind: 'slot', seq, idx };
+    const r = slotEl.getBoundingClientRect();
+    const inp = document.createElement('input');
+    inp.id = 'tagedit';
+    inp.className = 'tagedit';
+    inp.value = firstChar.toUpperCase();
+    inp.style.left = `${r.left}px`;
+    inp.style.width = `${Math.max(r.width, 80)}px`;
+    inp.style.top = `${r.top}px`;
+    inp.setAttribute('autocomplete', 'off');
+    inp.spellcheck = false;
+    document.body.appendChild(inp);
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.focus();
+    const abbrevs = TYPE_LIST.concat(['BR']);
+    const sug = document.createElement('div');
+    sug.id = 'tagsug';
+    sug.className = 'tagsug';
+    document.body.appendChild(sug);
+    let items = [], hi = 0;
+    const drawSug = () => {
+      const q = inp.value.trim().toUpperCase();
+      const byStart = abbrevs.filter((a) => a.startsWith(q));
+      const byName = abbrevs.filter((a) => !a.startsWith(q) && (INSTR_NAMES[a] || '').toLowerCase().includes(q.toLowerCase()));
+      items = [...byStart, ...byName].slice(0, 8).map((v) => ({ v, k: INSTR_NAMES[v] || '' }));
+      hi = items.length ? Math.min(hi, items.length - 1) : -1;
+      if (!items.length) { sug.style.display = 'none'; return; }
+      sug.innerHTML = items.map((x, i) => `<div class="sugitem ${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.v)}</b><span>${esc(x.k)}</span></div>`).join('');
+      const ir = inp.getBoundingClientRect();
+      sug.style.display = 'block';
+      sug.style.left = `${ir.left}px`; sug.style.top = `${ir.bottom + 2}px`; sug.style.width = `${Math.max(ir.width, 170)}px`;
+    };
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      sug.remove(); inp.remove();
+      if (save) {
+        const chosen = hi >= 0 && items[hi] ? items[hi].v : inp.value.trim().toUpperCase();
+        if (abbrevs.includes(chosen)) insertInstr(chosen);
+        else if (items.length === 1) insertInstr(items[0].v);
+        else toast(`Unknown instruction: ${inp.value.trim().toUpperCase()}`);
+      }
+    };
+    inp.addEventListener('input', () => { hi = 0; drawSug(); });
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); finish(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); }
+      else if (ev.key === 'ArrowDown') { ev.preventDefault(); hi = Math.min(items.length - 1, hi + 1); drawSug(); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); hi = Math.max(0, hi - 1); drawSug(); }
+      else if (ev.key === 'Tab') { ev.preventDefault(); if (items.length) { inp.value = items[hi >= 0 ? hi : 0].v; inp.setSelectionRange(inp.value.length, inp.value.length); drawSug(); } }
+    }, true);
+    sug.addEventListener('mousedown', (ev) => {
+      const d = ev.target.closest('[data-i]');
+      if (!d) return;
+      ev.preventDefault();
+      inp.value = items[+d.dataset.i].v;
+      finish(true);
+    });
+    inp.addEventListener('blur', () => { if (!done) setTimeout(() => finish(false), 120); });
+    drawSug();
+  }
+
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (e.shiftKey) saveAsFile(); else saveFile(); return; }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'o' && !document.querySelector('.modal:not(.hidden)')) { e.preventDefault(); openProjectFile(); return; }
-    if (e.key === 'Escape') { abbrevBuf = ''; clearTimeout(abbrevTimer); const ah = document.getElementById('abbrevHint'); if (ah) ah.hidden = true; cancelDrag(); closeMenu(); if (!$('#helpModal').classList.contains('hidden')) { $('#hpClose')?.click(); return; } if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
+    if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#helpModal').classList.contains('hidden')) { $('#hpClose')?.click(); return; } if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
     // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
     // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
     // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
@@ -4450,30 +4528,12 @@ async function init() {
       return;
     }
     if ((k === 'enter' || k === 'f2') && sel?.kind === 'el' && !(e.target.closest && e.target.closest('button, [role="button"], summary'))) { e.preventDefault(); const c = getEl(project, sel.path); if (c && c.t !== 'BR') return editInline(sel.path, isBox(c.t) ? 'params' : 'tag'); }
-    const map = { i: 'XIC', n: 'XIO', e: 'OTE', l: 'OTL', u: 'OTU', b: 'BR' };
-    const clearAbbrev = () => { abbrevBuf = ''; clearTimeout(abbrevTimer); const ah = document.getElementById('abbrevHint'); if (ah) ah.hidden = true; };
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/.test(k)) {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/.test(k) && sel) {
       e.preventDefault();
-      // Single-letter shortcut fires immediately only when nothing is buffered yet
-      if (!abbrevBuf && map[k]) { insertInstr(map[k]); return; }
-      // Accumulate into the abbreviation buffer
-      abbrevBuf += k.toUpperCase();
-      clearTimeout(abbrevTimer);
-      const abbrevs = TYPE_LIST.concat(['BR']);
-      const ah = document.getElementById('abbrevHint');
-      if (ah) { ah.textContent = abbrevBuf; ah.hidden = false; }
-      const match = abbrevs.find((a) => a === abbrevBuf);
-      if (match) {
-        clearAbbrev();
-        insertInstr(match);
-      } else if (!abbrevs.some((a) => a.startsWith(abbrevBuf))) {
-        clearAbbrev();
-      } else {
-        abbrevTimer = setTimeout(clearAbbrev, 1500);
-      }
-    } else if (k === 'delete' || k === 'backspace') { e.preventDefault(); clearAbbrev(); deleteSelected(); }
-    else if (k === 'arrowleft') { e.preventDefault(); clearAbbrev(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
-    else if (k === 'arrowright') { e.preventDefault(); clearAbbrev(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
+      openAbbrevInput(k);
+    } else if (k === 'delete' || k === 'backspace') { e.preventDefault(); deleteSelected(); }
+    else if (k === 'arrowleft') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
+    else if (k === 'arrowright') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
   });
 
   let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(refreshRungs, 120); });

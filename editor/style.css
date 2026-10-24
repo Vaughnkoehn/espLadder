@@ -534,7 +534,6 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
 .forcestate.idle { border-color: var(--line); color: var(--muted); font-weight: 400; }
 .pill.forced { color: var(--warn); border-color: var(--warn); }
 #forcePill { cursor: pointer; margin-left: 8px; }
-.abbrev-hint { margin-left: auto; font-size: 11px; font-family: monospace; letter-spacing: .06em; color: var(--acc); opacity: .85; }
 .valcell .fbtn { min-width: 46px; }
 .fbtn.set { border-color: var(--warn); color: var(--warn); font-weight: 600; }
 .treeitem.forced small { color: var(--warn); }
