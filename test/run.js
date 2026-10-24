@@ -1303,7 +1303,7 @@ function crossCheck(name, proj, vectors, hooks) {
   const undoSrc = app.slice(app.indexOf('function undo('), app.indexOf('function changed('));
   ok(/changed\(\)/.test(undoSrc) && !/changed\(true\)/.test(undoSrc), 'Undo and Redo are saved, not only drawn');
   ok(/helpModal'\)\.classList\.contains\('hidden'\)\) \{ \$\('#hpClose'\)/.test(app), 'Escape closes the Help window');
-  ok(/document\.querySelector\('\.modal:not\(\.hidden\)'\) \|\| document\.getElementById\('tagdlg'\) \|\| menuEls\.length/.test(app), 'editor shortcuts stay quiet while a dialog or menu is open');
+  ok(/document\.querySelector\('\.modal:not\(\.hidden\)'\) \|\| document\.getElementById\('tagdlg'\) \|\| document\.getElementById\('tagstbl'\) \|\| menuEls\.length/.test(app), 'editor shortcuts stay quiet while a dialog or menu is open');
   ok(/function initModals\(\)/.test(app) && /initModals\(\);/.test(app), 'dialogs share one set of manners (focus in, Tab kept inside, focus back)');
   ok(/function initMenuBar\(\)/.test(app) && /pointerover', \(\) => \{ if \(barOwner/.test(app), 'the menu bar opens the next menu when you move onto it');
   ok(/e\.key === 'Enter' && e\.target\.tagName !== 'BUTTON'/.test(app), 'Enter on a focused button presses that button, not the default one');

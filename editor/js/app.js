@@ -44,6 +44,9 @@ const dt = new Int32Array(DT_SIZE);
 const fdt = new Float32Array(dt.buffer);
 const undoStack = [], redoStack = [];
 let lastErrSig = '';
+let pendingNewTags = [];   // tags created in the current inline-edit session, shown in table on Enter
+let isTabCommit = false;   // true while Tab is moving between fields (suppress popup until the last field)
+let newTagSessionDepth = 0; // undo depth at the start of the edit session, for Cancel
 
 // Editing is allowed in Edit mode and in Online mode (online edit pushes changes to the running device).
 const ed = () => mode === 'edit' || mode === 'live';
@@ -76,7 +79,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && t && t.getAttribute && t.getAttribute('role') === 'button' && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) { e.preventDefault(); t.click(); }
 });
 function initModals() {
-  document.addEventListener('focusin', (e) => { if (!e.target.closest('.modal, .ctxmenu, .tagdlg, #tagsug, #dlgsug')) lastOutsideFocus = e.target; });
+  document.addEventListener('focusin', (e) => { if (!e.target.closest('.modal, .ctxmenu, .tagdlg, #tagstbl, #tagsug, #dlgsug')) lastOutsideFocus = e.target; });
   const openers = new WeakMap(), was = new WeakMap();
   const intoDialog = (m) => {
     if (m.contains(document.activeElement)) return;           // the popup already put focus where it wants it
@@ -353,8 +356,16 @@ function boxFields(t) {
   if (t === 'JSR') return ['prog'];
   return [];
 }
-function editInline(path, field) {
+function maybeShowNewTagsTable() {
+  if (isTabCommit || pendingNewTags.length === 0) return;
+  const toShow = [...pendingNewTags];
+  pendingNewTags = [];
+  setTimeout(() => openNewTagsTable(toShow), 0);
+}
+
+function editInline(path, field, opts = {}) {
   closeTagEditor();
+  if (!opts.continuation) { pendingNewTags = []; newTagSessionDepth = undoStack.length; }
   if (field === 'params') return openParamDialog(path);
   const hit = document.querySelector(`.elhit[data-path="${path}"]`);
   const el = getEl(project, path);
@@ -432,9 +443,9 @@ function editInline(path, field) {
         if (t && validName(t) && !tagByName(project, t) && project.tags.length < DT_SIZE) {
           const ty = lrr.fn.ret === 'float' ? 'REAL' : lrr.fn.ret === 'bool' ? 'BOOL' : 'INT';
           project.tags.push({ ...newTag(project, 'memory', ty), name: t });
-          toast(`Created ${ty} tag ${t}`);
+          pendingNewTags.push(t);
         }
-        changed(); return;
+        changed(); maybeShowNewTagsTable(); return;
       }
       const ch = argDef.choices ? argDef.choices.find((c) => c.t.toLowerCase() === t.toLowerCase()) : null;
       const nv = ch ? String(ch.v) : t;
@@ -461,8 +472,8 @@ function editInline(path, field) {
       const isNew = q && q.error && /unknown tag/.test(q.error) && field === 'dest' && validName(t);
       if (q && q.error && !isNew) return toast(q.error.replace(/^uses /, ''));
       snap(); el[field] = t;
-      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in Controller Tags if it should be a real.`); }
-      changed(); return;
+      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); pendingNewTags.push(t); }
+      changed(); maybeShowNewTagsTable(); return;
     }
     if (save && field === 'tag') return commitTag(path, v);
     if (save && lrr) {
@@ -501,10 +512,12 @@ function editInline(path, field) {
       // Tab commits and moves to the next line of the same instruction (Shift+Tab the one before), like a grid cell
       e.preventDefault();
       if (hi >= 0 && items[hi]) inp.value = items[hi].v;
+      isTabCommit = true;
       finish(true);
+      isTabCommit = false;
       const order = lf || (el.t === 'LIB' && lrr && !lrr.error) ? ['ldev', ...lrr.fn.args.map((_, i) => `larg:${i}`), ...(lrr.fn.ret ? ['lret'] : [])] : bfl;
       const ix = order.indexOf(field), next = ix >= 0 ? order[ix + (e.shiftKey ? -1 : 1)] : undefined;
-      if (next) requestAnimationFrame(() => { if (!document.getElementById('tagdlg')) editInline(path, next); });
+      if (next) requestAnimationFrame(() => { if (!document.getElementById('tagstbl')) editInline(path, next, { continuation: true }); });
     }
   });
   inp.addEventListener('blur', () => finish(true));
@@ -755,8 +768,9 @@ function commitTag(path, value) {
     const want = TIMERS.includes(el.t) || el.t === 'RES' ? 'TIMER' : COUNTERS.includes(el.t) ? 'COUNTER' : null;
     const [kind, why] = want ? ['memory', `${el.t} needs a ${want.toLowerCase()}`] : el.t === 'ONS' ? ['memory', 'a one shot remembers its last state in a memory tag'] : guessKind(value, el.t);
     project.tags.push({ ...newTag(project, kind, want || 'BOOL'), name: value });
+    pendingNewTags.push(value);
     changed();
-    openNewTagDialog(value, `Guessed ${want || kind} because ${why}`, path);
+    maybeShowNewTagsTable();
     return;
   }
   changed();
@@ -1587,6 +1601,84 @@ function guessKind(name, instr) {
   if (/(motor|pump|valve|lamp|light|led|relay|horn|siren|fan|heater|output|^out_|contactor|solenoid|buzzer|coil|run|open|close)/.test(n)) return ['output', 'the name looks like something you switch'];
   if (COILS.includes(instr)) return ['output', 'it is set by a coil'];
   return ['input', 'it is read by a contact and nothing sets it yet'];
+}
+
+function openNewTagsTable(tagNames) {
+  document.getElementById('tagstbl')?.remove();
+  const tags = tagNames.map((n) => tagByName(project, n)).filter(Boolean);
+  if (!tags.length) return;
+  const d = document.createElement('div');
+  d.id = 'tagstbl';
+  d.className = 'tagstbl';
+  const drawRow = (tg) => {
+    const ty = tg.type || 'BOOL';
+    const phys = ty === 'BOOL' && tg.kind !== 'memory';
+    const hasPre = ty === 'TIMER' || ty === 'COUNTER';
+    const hasInit = ty === 'INT' || ty === 'REAL';
+    return `<tr data-name="${esc(tg.name)}">
+      <td class="nm">${esc(tg.name)}</td>
+      <td><select data-f="type">${TYPES.map((k) => `<option ${ty === k ? 'selected' : ''}>${k}</option>`).join('')}</select></td>
+      <td>${ty === 'BOOL' ? `<select data-f="kind">${KINDS.filter((k) => k !== 'device').map((k) => `<option ${tg.kind === k ? 'selected' : ''}>${k}</option>`).join('')}</select>` : `<span class="dash">—</span>`}</td>
+      <td>${ty === 'BOOL' ? `<select data-f="pin" ${phys ? '' : 'disabled'}>${phys ? pinOptions(tg.pin, tg.kind, tg) : '<option>internal</option>'}</select>` : `<span class="dash">—</span>`}</td>
+      <td>${ty === 'BOOL' ? `<select data-f="pull" ${tg.kind === 'input' ? '' : 'disabled'}>${['none', 'up', 'down'].map((x) => `<option ${tg.pull === x ? 'selected' : ''}>${x}</option>`).join('')}</select>` : `<span class="dash">—</span>`}</td>
+      <td class="inv">${ty === 'BOOL' && phys ? `<label class="chk"><input type="checkbox" data-f="invert" ${tg.invert ? 'checked' : ''}></label>` : `<span class="dash">—</span>`}</td>
+      <td>${hasPre ? `<input type="number" class="ntval" data-f="preset" value="${tg.preset ?? (ty === 'TIMER' ? 1000 : 10)}">` : hasInit ? `<input type="number" step="any" class="ntval" data-f="init" value="${tg.init ?? 0}">` : `<span class="dash">—</span>`}</td>
+    </tr>`;
+  };
+  const draw = () => {
+    d.innerHTML = `<h4>${tags.length === 1 ? 'New tag' : 'New tags'}</h4>
+      <table class="nttab">
+        <thead><tr><th>Name</th><th>Type</th><th>Kind</th><th>Pin</th><th>Pull</th><th>Invert</th><th>Preset / Init</th></tr></thead>
+        <tbody>${tags.map(drawRow).join('')}</tbody>
+      </table>
+      <div class="row"><button class="primary" id="nttOk">OK</button><button id="nttCancel">Cancel</button></div>`;
+  };
+  draw();
+  document.body.appendChild(d);
+  d.style.left = `${Math.max(16, Math.min((window.innerWidth - d.offsetWidth) / 2, window.innerWidth - d.offsetWidth - 16))}px`;
+  d.style.top = `${Math.max(16, Math.min((window.innerHeight - d.offsetHeight) / 2, window.innerHeight - d.offsetHeight - 16))}px`;
+  const close = () => { d.remove(); renderAll(); };
+  const cancel = () => { d.remove(); while (undoStack.length > newTagSessionDepth && undoStack.length) undo(false); renderAll(); };
+  d.addEventListener('change', (e) => {
+    const row = e.target.closest('tr[data-name]');
+    if (!row) return;
+    const tg = tagByName(project, row.dataset.name);
+    if (!tg) return;
+    const f = e.target.dataset.f;
+    if (!f) return;
+    snap();
+    if (f === 'type') {
+      tg.type = e.target.value;
+      if (tg.type !== 'BOOL') { tg.kind = 'memory'; tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      if (tg.type === 'TIMER') tg.preset = tg.preset ?? 1000;
+      else if (tg.type === 'COUNTER') tg.preset = tg.preset ?? 10;
+      if (tg.type === 'INT' || tg.type === 'REAL') tg.init = tg.init ?? 0;
+    } else if (f === 'preset') tg.preset = Math.trunc(+e.target.value) || 0;
+    else if (f === 'init') tg.init = tg.type === 'INT' ? Math.trunc(+e.target.value) || 0 : +e.target.value || 0;
+    else if (f === 'kind') {
+      tg.kind = e.target.value;
+      if (tg.kind === 'memory') { tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      else if (tg.kind === 'input' && tg.pull === 'none') tg.pull = 'up';
+      else if (tg.kind === 'output') tg.pull = 'none';
+    } else if (f === 'pin') tg.pin = e.target.value === '' ? null : +e.target.value;
+    else if (f === 'pull') tg.pull = e.target.value;
+    else if (f === 'invert') tg.invert = e.target.checked;
+    persist();
+    compileResult = compileProject(project, board());
+    const tbody = d.querySelector('tbody');
+    const rowIx = [...tbody.querySelectorAll('tr[data-name]')].indexOf(row);
+    row.outerHTML = drawRow(tg);
+    tbody.querySelectorAll('tr[data-name]')[rowIx]?.querySelector(`[data-f="${f}"]`)?.focus();
+  });
+  d.addEventListener('click', (e) => {
+    if (e.target.id === 'nttOk') close();
+    else if (e.target.id === 'nttCancel') cancel();
+  });
+  d.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+    else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  d.querySelector('[data-f="type"]')?.focus();
 }
 
 function openNewTagDialog(tagName, hint, path) {
@@ -4329,7 +4421,7 @@ async function init() {
     // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
     // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
     // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
-    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg') || menuEls.length) return;
+    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg') || document.getElementById('tagstbl') || menuEls.length) return;
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(e.shiftKey); return; }

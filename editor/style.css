@@ -251,6 +251,17 @@ input[data-sug] { padding-right: 22px; background-image: url("data:image/svg+xml
 
 #problems:empty { display: none; }
 
+.tagstbl { position: fixed; z-index: 70; padding: 16px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.22); display: grid; gap: 12px; max-width: 90vw; }
+.tagstbl h4 { margin: 0; font-size: 14px; }
+.nttab { border-collapse: collapse; font-size: 12px; }
+.nttab th { padding: 4px 8px; color: var(--muted); font-weight: normal; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.nttab td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.nttab td.nm { font-weight: 600; white-space: nowrap; }
+.nttab td.inv { text-align: center; }
+.nttab .dash { color: var(--muted); }
+.nttab select { font-size: 11px; }
+.nttab .ntval { font-size: 11px; width: 70px; }
+
 .tagsug { position: fixed; z-index: 65; display: none; max-height: 220px; overflow-y: auto; padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.22); }
 .sugitem { display: flex; justify-content: space-between; gap: 10px; padding: 5px 8px; border-radius: 5px; cursor: pointer; font-size: 12px; }
 .sugitem span { color: var(--muted); font-size: 11px; }
