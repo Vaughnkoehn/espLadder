@@ -498,9 +498,12 @@ function editInline(path, field) {
     }
   });
   inp.addEventListener('blur', () => finish(true));
+  inp.addEventListener('click', (e) => {
+    const r = inp.getBoundingClientRect();
+    if (e.clientX > r.right - 22) { typed = false; hi = -1; if (sug.style.display === 'block') sug.style.display = 'none'; else drawSug(); }
+  });
   document.body.appendChild(sug);
   document.body.appendChild(inp);
-  drawSug();
   inp.focus();
   inp.select();
   setTimeout(() => { if (document.activeElement === inp && inp.selectionStart === inp.selectionEnd && !typed) inp.select(); }, 40); // the click that opened it can still move the caret
@@ -1749,9 +1752,15 @@ function gsugDraw(inp, typed) {
   const ir = inp.getBoundingClientRect();
   box.style.display = 'block'; box.style.left = `${ir.left}px`; box.style.top = `${ir.bottom + 2}px`; box.style.width = `${Math.max(ir.width, 170)}px`;
 }
-document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; gsugDraw(e.target, false); } else if (gsug.inp) gsugClose(); });
+document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; } else if (gsug.inp) gsugClose(); });
 document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.sug) { gsug.hi = -1; gsugDraw(e.target, true); } });
 document.addEventListener('focusout', (e) => { if (e.target === gsug.inp) gsugClose(); });
+document.addEventListener('click', (e) => {
+  if (e.target.dataset && e.target.dataset.sug) {
+    const r = e.target.getBoundingClientRect();
+    if (e.clientX > r.right - 22) { gsug.hi = -1; if (gsug.inp === e.target && document.getElementById('dlgsug')) gsugClose(); else gsugDraw(e.target, false); }
+  }
+});
 document.addEventListener('keydown', (e) => {
   if (!gsug.inp || e.target !== gsug.inp || !gsug.items.length) return;
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); gsug.hi = (gsug.hi + (e.key === 'ArrowDown' ? 1 : -1) + gsug.items.length) % gsug.items.length; gsugDraw(gsug.inp, true); }
