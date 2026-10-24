@@ -455,8 +455,8 @@ function editInline(path, field, opts = {}) {
     if (save && (field === 'pre' || field === 'acc')) {
       const n = Math.trunc(+v.trim());
       if (v.trim() === '' || !Number.isFinite(n)) return toast('Type a whole number');
-      if (n === (numTag[field === 'pre' ? 'preset' : 'acc'] ?? 0)) return;
-      snap(); if (field === 'pre') numTag.preset = n; else numTag.acc = n; changed(); return;
+      if (n === (numTag[field === 'pre' ? 'preset' : 'acc'] ?? 0)) { maybeShowNewTagsTable(); return; }
+      snap(); if (field === 'pre') numTag.preset = n; else numTag.acc = n; changed(); maybeShowNewTagsTable(); return;
     }
     if (save && field === 'prog') {
       const t = v.trim();
@@ -518,6 +518,7 @@ function editInline(path, field, opts = {}) {
       const order = lf || (el.t === 'LIB' && lrr && !lrr.error) ? ['ldev', ...lrr.fn.args.map((_, i) => `larg:${i}`), ...(lrr.fn.ret ? ['lret'] : [])] : bfl;
       const ix = order.indexOf(field), next = ix >= 0 ? order[ix + (e.shiftKey ? -1 : 1)] : undefined;
       if (next) requestAnimationFrame(() => { if (!document.getElementById('tagstbl')) editInline(path, next, { continuation: true }); });
+      else maybeShowNewTagsTable();
     }
   });
   inp.addEventListener('blur', () => finish(true));
