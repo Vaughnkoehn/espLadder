@@ -191,6 +191,7 @@ export function renderRung(project, ri, ctx) {
     const key = `${path}.${it.i}`;
     const f = flow ? flow.get(key) : null;
     const x = ox + it.x;
+    const selected = sel && sel.kind === 'el' && sel.path === key;
     let yOff = 0, firstBy = oy + RH / 2, lastBy = firstBy;
     it.legs.forEach((leg, li) => {
       const ly = oy + yOff;
@@ -199,23 +200,23 @@ export function renderRung(project, ri, ctx) {
       wire(x, x + PAD, by, f ? f.in : null);
       const lp = drawSeq(leg, x + PAD, ly, `${key}.${li}`, f ? f.in : null, { l: x + 14, r: x + it.w - 14 });
       wire(x + PAD + leg.w, x + it.w, by, lp);
+      // Small junction box centered where horizontal leg wire meets the vertical upright.
+      // Height = 3/8 of leg height so adjacent leg boxes never touch each other.
+      if (ctx.edit) {
+        const jh = Math.min(leg.h * 3 / 8, RH * 0.75);
+        for (const [gx, side] of [[x, 'L'], [x + it.w, 'R']])
+          late.push(`<rect class="brgrab" data-side="${side}" data-act="el" data-path="${key}" x="${gx - 8}" y="${by - jh / 2}" width="16" height="${jh}" rx="3"/>`);
+      }
       yOff += leg.h;
     });
     if (it.legs.length > 1) {
       out.push(`<line class="wire ${cls(f ? f.in : null)}" x1="${x}" y1="${firstBy}" x2="${x}" y2="${lastBy}"/>`);
       out.push(`<line class="wire ${cls(f ? f.out : null)}" x1="${x + it.w}" y1="${firstBy}" x2="${x + it.w}" y2="${lastBy}"/>`);
     }
-    const selected = sel && sel.kind === 'el' && sel.path === key;
-    out.push(`<rect class="brbox" data-bpath="${key}" x="${x}" y="${oy}" width="${it.w}" height="${it.h}" fill="none" pointer-events="none"/>`);
+    out.push(`<rect class="${selected ? 'brbox brsel' : 'brbox'}" data-bpath="${key}" x="${x}" y="${oy}" width="${it.w}" height="${it.h}" fill="none" pointer-events="none"/>`);
     if (ctx.edit) {
       for (const [cx, side] of [[x, 'L'], [x + it.w, 'R']])
         out.push(`<circle class="brcorner ${selected ? 'sel' : ''}" data-act="brcorner" data-side="${side}" data-path="${key}" cx="${cx}" cy="${lastBy}" r="8"/>`);
-    }
-    // wide grab strips along both side rails (bottom corners stay free for stretching)
-    if (ctx.edit) {
-      const gh = Math.max(it.h - 18, 16);
-      for (const [gx, side] of [[x, 'L'], [x + it.w, 'R']])
-        late.push(`<rect class="brgrab" data-side="${side}" data-act="el" data-path="${key}" x="${gx - 12}" y="${oy + 2}" width="24" height="${gh}" rx="6"><title>Drag sideways to stretch, up or down to move</title></rect>`);
     }
     return f ? f.out : null;
   }
