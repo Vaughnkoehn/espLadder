@@ -1,0 +1,104 @@
+name: Build Installers
+
+# Trigger on version tags (v0.1.0, v1.2.3, etc.) or manually.
+# A tag push creates a draft GitHub Release with the installer files and latest.json attached.
+# A manual run uploads the files as a workflow artifact only (no release created).
+#
+# NOTE: This repo is currently private. GitHub Release download URLs for private repos
+# require authentication, so the in-app "Check for updates" feature won't reach them until
+# the repo is made public or the files are hosted elsewhere. The release is created as a
+# DRAFT so you can review before publishing.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (e.g. 0.1.0). Leave empty to read from package.json.'
+        required: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Pin to Node 24 to match the locally tested build. The bundled node.exe in the
+      # Windows installer is a copy of this exact binary (renamed to espLadder-helper.exe).
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install npm dev dependencies
+        run: npm install
+        working-directory: esp32-ladder
+
+      # Run the full test suite before building. The C++ cross-check is skipped
+      # automatically when g++ is absent (which it is on windows-latest).
+      - name: Run tests
+        run: |
+          node test/run.js
+          node test/installer_test.mjs
+        working-directory: esp32-ladder
+        env:
+          ESPLADDER_NO_UPDATE_CHECK: '1'
+
+      # Resolve the version: explicit input > tag name (strip leading v) > package.json.
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $input_ver = '${{ github.event.inputs.version }}'
+          $tag       = '${{ github.ref_name }}'
+          if ($input_ver -ne '') {
+            $v = $input_ver
+          } elseif ($tag -match '^v') {
+            $v = $tag -replace '^v', ''
+          } else {
+            $v = (Get-Content esp32-ladder/package.json | ConvertFrom-Json).version
+          }
+          echo "Building version $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # Build the Windows installer + portable zip + both Mac zips.
+      # --skip-tests: the tests already ran above.
+      # --mac: downloads the arm64 and x64 Node tarballs from nodejs.org and verifies their
+      #        SHA-256 hashes against nodejs.org's own checksum list before bundling them.
+      - name: Build installers
+        run: >
+          node tools/build_installer.mjs
+          --mac
+          --version ${{ steps.ver.outputs.version }}
+          --skip-tests
+        working-directory: esp32-ladder
+        env:
+          ESPLADDER_NO_UPDATE_CHECK: '1'
+
+      # Always upload as a workflow artifact so you can download the files even without a release.
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: espLadder-${{ steps.ver.outputs.version }}-installers
+          path: esp32-ladder/dist/installer/
+          retention-days: 30
+
+      # On a tag push, create a draft release and attach all installer files.
+      # Draft means it won't be visible on the releases page until you publish it.
+      # The release notes are auto-generated from commits since the last tag.
+      - name: Create draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            esp32-ladder/dist/installer/espLadder-Setup-*.exe
+            esp32-ladder/dist/installer/espLadder-*-windows-portable.zip
+            esp32-ladder/dist/installer/espLadder-*-mac-arm64.zip
+            esp32-ladder/dist/installer/espLadder-*-mac-x64.zip
+            esp32-ladder/dist/installer/SHA256SUMS.txt
+            esp32-ladder/dist/installer/latest.json
