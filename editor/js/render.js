@@ -19,7 +19,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const trunc = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '\u2026' : String(s));
 
 // A library instruction lists its device, every argument and its result tag, so it grows tall enough to edit them all in place.
-const LIB_TOP = 31, LIB_ROW = 13;
+const LIB_TOP = 31, LIB_ROW = 15;
 export const libRows = (project, el) => {
   const r = project ? resolveLib(project, el) : null;
   return r && !r.error ? 1 + r.fn.args.length + (r.fn.ret ? 1 : 0) : 0;
@@ -164,7 +164,7 @@ export function renderRung(project, ri, ctx) {
       out.push(`<text class="boxarg ${ln[2] ? 'missing' : ''}" x="${x2}" y="${y}" text-anchor="end">${esc(ln[2] ? '?' : trunc(ln[1], 14))}</text>`);
     });
     L.forEach((ln, i) => {
-      const y = oy + 31 + i * 13;
+      const y = oy + 31 + i * 15;
       const timerLine = ['PRE', 'ACC'].includes(ln[0]) && ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(el.t);
       if (timerLine) {
         out.push(`<text class="boxlbl" x="${x1}" y="${y}">${ln[0]}</text>`);

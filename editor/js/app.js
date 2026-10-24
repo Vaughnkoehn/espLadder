@@ -792,10 +792,10 @@ function onRungsClick(e) {
         const rel = e.clientY - t.getBoundingClientRect().top, tc = ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(cel.t);
         const lr = cel.t === 'LIB' ? resolveLib(project, cel) : null;
         const nrows = lr && !lr.error ? 1 + lr.fn.args.length + (lr.fn.ret ? 1 : 0) : 0;
-        const row = nrows ? Math.floor((rel - 19) / 13) : -1; // library box: row 0 is the device, then each argument, then the result tag
+        const row = nrows ? Math.floor((rel - 19) / 15) : -1; // library box: row 0 is the device, then each argument, then the result tag
         if (nrows && (again || wasSel) && row >= 0 && row < nrows) ef = row === 0 ? 'ldev' : row <= lr.fn.args.length ? `larg:${row - 1}` : 'lret';
         else if (isBox(cel.t)) {
-          const bf = boxFields(cel.t), brow = Math.floor((rel - 19) / 13);
+          const bf = boxFields(cel.t), brow = Math.floor((rel - 19) / 15);
           ef = (again || wasSel) && rel >= 19 && brow >= 0 && brow < bf.length ? bf[brow] : top && (again || wasSel) ? 't' : again ? 'params' : null;
         }
         else ef = top && (again || wasSel) ? 'tag' : again ? 't' : null;   // like a box: one click on the name of a selected contact edits it
