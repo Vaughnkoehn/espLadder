@@ -52,6 +52,10 @@ export function flowRung(project, rung, rungIdx, dt) {
       map.set(key, { in: inp, out: inp, vals: { a: el.a !== undefined ? valueOf(project, dt, el.a) : null, b: el.b !== undefined ? valueOf(project, dt, el.b) : null, dest: valueOf(project, dt, el.dest) } });
       return inp;
     }
+    if (el.t === 'SCL') {
+      map.set(key, { in: inp, out: inp, vals: { a: valueOf(project, dt, el.a), inLo: valueOf(project, dt, el.inLo), inHi: valueOf(project, dt, el.inHi), outLo: valueOf(project, dt, el.outLo), outHi: valueOf(project, dt, el.outHi), dest: valueOf(project, dt, el.dest) } });
+      return inp;
+    }
     if (['TON', 'TOF', 'RTO', 'CTU', 'CTD', 'RES'].includes(el.t)) {
       const base = el.tag ? tagSlot(project, el.tag) : -1;
       const ok = base >= 0 && ['TIMER', 'COUNTER'].includes(tagByName(project, el.tag)?.type);

@@ -90,6 +90,7 @@ Conditions first, then the output(s) at the right end.
 | `RES` | `tag` | reset a timer or counter |
 | `ONS` | `tag` | one scan pulse on a rung's false to true change. The tag must be a BOOL memory tag used only here |
 | `ADD SUB MUL DIV` | `a`, `b`, `dest` | math, divide by zero gives 0. `dest` must be a tag |
+| `SCL` | `a`, `inLo`, `inHi`, `outLo`, `outHi`, `dest` | scale: maps `a` from [inLo, inHi] to [outLo, outHi], result in `dest`. All operands may be tags or numbers. Uses float math. When inLo == inHi the result is outLo. |
 | `MOV` | `a`, `dest` | copy a number or tag into `dest` |
 | `CLR` | `dest` | set `dest` to 0 |
 | `JSR` | `prog` | run another program (mode `call`) when the rung is true |
@@ -99,7 +100,7 @@ Conditions first, then the output(s) at the right end.
 
 Rules:
 - Contacts (`XIC`, `XIO`) go only on BOOL tags or bit members (`Timer.DN`). To test a number, use a compare.
-- Outputs, timers, counters, math, MOV, CLR, RES, JSR, RET and LIB go at the right end of the rung. Several of them may sit in a row at the end (each runs when the rung is true).
+- Outputs, timers, counters, math, SCL, MOV, CLR, RES, JSR, RET and LIB go at the right end of the rung. Several of them may sit in a row at the end (each runs when the rung is true).
 - Never write to an input tag or a device tag. Never write a number into a BOOL.
 - A timer or counter tag name is not a number. Use `Name.ACC`, `Name.PRE`, `Name.DN`.
 - Unknown `dest` names are created as INT tags by the editor, but you must still declare every tag you use in `tags`.

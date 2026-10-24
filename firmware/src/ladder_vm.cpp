@@ -47,6 +47,9 @@ static bool verify(const uint8_t* code, uint16_t len, int self, int nProg, uint1
       case LVM_ADD: case LVM_SUB: case LVM_MUL: case LVM_DIV:
         if (pc + 15 > len || !okOperand(code + pc, false) || !okOperand(code + pc + 5, false) || !okOperand(code + pc + 10, true)) return false;
         pc += 15; break;
+      case LVM_SCL:
+        if (pc + 30 > len || !okOperand(code + pc, false) || !okOperand(code + pc + 5, false) || !okOperand(code + pc + 10, false) || !okOperand(code + pc + 15, false) || !okOperand(code + pc + 20, false) || !okOperand(code + pc + 25, true)) return false;
+        pc += 30; break;
       case LVM_MOV:
         if (pc + 10 > len || !okOperand(code + pc, false) || !okOperand(code + pc + 5, true)) return false;
         pc += 10; break;
@@ -300,6 +303,17 @@ static void runBody(const LvmProgram* p, int32_t* dt, int idx, uint32_t dtMs, in
           else r = b.i == 0 ? 0 : b.i == -1 ? (int32_t)(0u - ux) : a.i / b.i;
           wrOp(dt, d, r, 0, false);
         }
+        break;
+      }
+      case LVM_SCL: {
+        Opnd a = rdOp(dt, code + pc), iLo = rdOp(dt, code + pc + 5), iHi = rdOp(dt, code + pc + 10), oLo = rdOp(dt, code + pc + 15), oHi = rdOp(dt, code + pc + 20);
+        const uint8_t* d = code + pc + 25; pc += 30;
+        if (!acc) break;
+        float av = asFloat(a), ilo = asFloat(iLo), ihi = asFloat(iHi), olo = asFloat(oLo), ohi = asFloat(oHi);
+        float span = ihi - ilo;
+        float r = (span == 0.0f) ? olo : ((av - ilo) / span) * (ohi - olo) + olo;
+        if (r != r || r > 3.4028234663852886e38f || r < -3.4028234663852886e38f) r = olo;
+        wrOp(dt, d, 0, r, true);
         break;
       }
       case LVM_MOV: {

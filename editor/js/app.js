@@ -336,13 +336,14 @@ function setLibFn(el, nf) { el.fn = nf.id; el.args = nf.args.map((a) => a.defaul
 // Change an element to another instruction: keep the fields both share, add the new ones empty, drop the rest
 function setInstrType(el, v) {
   el.t = v;
-  for (const k of ['tag', 'a', 'b', 'dest', 'prog']) { if (!INSTR[v].includes(k)) delete el[k]; else if (el[k] === undefined) el[k] = ''; }
+  for (const k of ['tag', 'a', 'b', 'inLo', 'inHi', 'outLo', 'outHi', 'dest', 'prog']) { if (!INSTR[v].includes(k)) delete el[k]; else if (el[k] === undefined) el[k] = ''; }
 }
 // The editable lines of a box instruction, top to bottom (each one is edited in place on the box)
 function boxFields(t) {
   if (['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(t)) return ['tag', 'pre', 'acc'];
   if (['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'].includes(t)) return ['a', 'b'];
   if (['ADD', 'SUB', 'MUL', 'DIV'].includes(t)) return ['a', 'b', 'dest'];
+  if (t === 'SCL') return ['a', 'inLo', 'inHi', 'outLo', 'outHi', 'dest'];
   if (t === 'MOV') return ['a', 'dest'];
   if (t === 'CLR') return ['dest'];
   if (t === 'RES' || t === 'ONS') return ['tag'];
@@ -376,12 +377,13 @@ function editInline(path, field, opts = {}) {
   if (lf && (!lrr || lrr.error)) return openParamDialog(path);
   const argIx = field.startsWith('larg:') ? +field.slice(5) : -1, argDef = argIx >= 0 ? lrr.fn.args[argIx] : null;
   if (el.t === 'LIB' && field === 't' && (!lrr || lrr.error)) return openParamDialog(path);
-  inp.value = (field === 'a' || field === 'b' || field === 'dest') && el.t !== 'LIB' ? el[field] || '' : field === 'prog' ? el.prog || '' : field === 'ldev' ? el.lib || '' : field === 'lret' ? el.ret || '' : argDef ? String(el.args?.[argIx] ?? '') : field === 'tag' ? el.tag || '' : field === 'pre' ? numTag.preset ?? 0 : field === 'acc' ? numTag.acc ?? 0 : lrr ? lrr.fn.name : el.t;
+  const isSclOp = (f) => ['inLo', 'inHi', 'outLo', 'outHi'].includes(f);
+  inp.value = (field === 'a' || field === 'b' || field === 'dest' || isSclOp(field)) && el.t !== 'LIB' ? el[field] || '' : field === 'prog' ? el.prog || '' : field === 'ldev' ? el.lib || '' : field === 'lret' ? el.ret || '' : argDef ? String(el.args?.[argIx] ?? '') : field === 'tag' ? el.tag || '' : field === 'pre' ? numTag.preset ?? 0 : field === 'acc' ? numTag.acc ?? 0 : lrr ? lrr.fn.name : el.t;
   inp.style.left = `${r.left + 2}px`; inp.style.width = `${Math.max(r.width - 4, 80)}px`; inp.style.top = `${r.top + (field === 'tag' ? 0 : field === 'pre' ? 30 : field === 'acc' ? 43 : isBox(el.t) ? 3 : 20)}px`;
   const bfl = el.t !== 'LIB' && isBox(el.t) ? boxFields(el.t) : [], bix = bfl.indexOf(field);
   if (bix >= 0 && field !== 'pre' && field !== 'acc') {
     const named = field === 'tag' || field === 'prog'; // the name line is centred, the operand lines start after their label
-    const lx = r.left + 20 + (named ? 0 : field === 'dest' ? 30 : 16);
+    const lx = r.left + 20 + (named ? 0 : (field === 'dest' || isSclOp(field)) ? 30 : 16);
     inp.style.height = '16px'; inp.style.top = `${r.top + 17 + bix * 13}px`; inp.style.left = `${lx}px`; inp.style.width = `${Math.max(r.right - 20 - lx, 60)}px`;
   }
   if (lf) {
@@ -399,7 +401,7 @@ function editInline(path, field, opts = {}) {
     : argDef ? [...(argDef.choices || []).map((c) => ({ v: c.t, k: `value ${c.v}` })), ...(argDef.type === 'string' || argDef.choices ? [] : tagItems().map((x) => ({ ...x, n: true })))]
     : field === 'prog' ? project.programs.filter((p) => p !== project.programs[project.active]).map((p) => ({ v: p.name, k: 'program' }))
     : field === 'dest' && el.t !== 'LIB' ? tagItems()
-    : (field === 'a' || field === 'b') && el.t !== 'LIB' ? tagItems().map((x) => ({ ...x, n: true })) // a number is just as likely: list tags only once the typing matches one
+    : (field === 'a' || field === 'b' || isSclOp(field)) && el.t !== 'LIB' ? tagItems().map((x) => ({ ...x, n: true })) // a number is just as likely: list tags only once the typing matches one
     : field === 'pre' || field === 'acc' ? [] : field === 'tag'
     ? project.tags.flatMap((t) => [{ v: t.name, k: (t.type || 'BOOL') + (t.type === 'BOOL' || !t.type ? ' ' + t.kind : '') + (t.pin !== null && t.pin !== '' && t.pin !== undefined ? ` GPIO ${t.pin}` : '') }, ...(BOOL_MEMBERS[t.type] || []).map((m) => ({ v: `${t.name}.${m}`, k: `${t.type.toLowerCase()} bit` }))])
     : lrr ? lrr.man.functions.map((f) => ({ v: f.name, k: f.label || '' })) : TYPE_LIST.map((v) => ({ v, k: INSTR_NAMES[v] }));
@@ -420,7 +422,7 @@ function editInline(path, field, opts = {}) {
     if (done) return;
     done = true;
     sug.remove();
-    const v = field === 'tag' || field === 'pre' || field === 'acc' || lf || field === 'a' || field === 'b' || field === 'dest' || field === 'prog' ? inp.value : inp.value.trim().toUpperCase();
+    const v = field === 'tag' || field === 'pre' || field === 'acc' || lf || field === 'a' || field === 'b' || field === 'dest' || field === 'prog' || isSclOp(field) ? inp.value : inp.value.trim().toUpperCase();
     inp.remove();
     if (save && lf) {
       const t = v.trim();
@@ -457,7 +459,7 @@ function editInline(path, field, opts = {}) {
       if (t && !project.programs.some((p) => p.name === t)) return toast(`No program named ${t}`);
       snap(); el.prog = t; changed(); return;
     }
-    if (save && (field === 'a' || field === 'b' || field === 'dest')) {
+    if (save && (field === 'a' || field === 'b' || field === 'dest' || isSclOp(field))) {
       const t = v.trim();
       if (t === (el[field] ?? '')) return;
       const q = t ? parseRef(project, t) : null;
@@ -1372,13 +1374,15 @@ const XREF_READ = {
   XIC: ['tag'], XIO: ['tag'],
   EQU: ['a', 'b'], NEQ: ['a', 'b'], GRT: ['a', 'b'], LES: ['a', 'b'], GEQ: ['a', 'b'], LEQ: ['a', 'b'],
   ADD: ['a', 'b'], SUB: ['a', 'b'], MUL: ['a', 'b'], DIV: ['a', 'b'], MOV: ['a'],
+  SCL: ['a', 'inLo', 'inHi', 'outLo', 'outHi'],
 };
 const XREF_WRITE = {
   OTE: ['tag'], OTL: ['tag'], OTU: ['tag'],
   TON: ['tag'], TOF: ['tag'], RTO: ['tag'], CTU: ['tag'], CTD: ['tag'], RES: ['tag'], ONS: ['tag'],
   ADD: ['dest'], SUB: ['dest'], MUL: ['dest'], DIV: ['dest'], MOV: ['dest'], CLR: ['dest'],
+  SCL: ['dest'],
 };
-const FIELD_NAME = { tag: 'Tag', a: 'Source A', b: 'Source B', dest: 'Destination' };
+const FIELD_NAME = { tag: 'Tag', a: 'Source A', b: 'Source B', dest: 'Destination', inLo: 'Input Low', inHi: 'Input High', outLo: 'Output Low', outHi: 'Output High' };
 
 function xrefUses(ref) {
   const want = String(ref || '').trim();
@@ -3909,7 +3913,7 @@ const GROUPS = {
   timer: ['TON', 'TOF', 'RTO'],
   counter: ['CTU', 'CTD', 'RES'],
   compare: ['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'],
-  math: ['ADD', 'SUB', 'MUL', 'DIV', 'MOV', 'CLR'],
+  math: ['ADD', 'SUB', 'MUL', 'DIV', 'SCL', 'MOV', 'CLR'],
   other: ['ONS', 'JSR', 'RET'],
 };
 function syncTopH() { const t = $('#topwrap'); if (t) document.documentElement.style.setProperty('--topH', t.getBoundingClientRect().height + 'px'); }

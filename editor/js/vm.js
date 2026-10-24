@@ -80,6 +80,16 @@ export function scan(pkg, dt, rt, elapsedMs, hooks) {
           }
           break;
         }
+        case OPS.SCL: {
+          const a = rd(code, pc), iLo = rd(code, pc + 5), iHi = rd(code, pc + 10), oLo = rd(code, pc + 15), oHi = rd(code, pc + 20); const dpc = pc + 25; pc += 30;
+          if (!acc) break;
+          const av = Math.fround(a.v), ilo = Math.fround(iLo.v), ihi = Math.fround(iHi.v), olo = Math.fround(oLo.v), ohi = Math.fround(oHi.v);
+          const span = ihi - ilo;
+          let r = span === 0 ? olo : Math.fround(Math.fround((av - ilo) / span) * Math.fround(ohi - olo) + olo);
+          if (!Number.isFinite(r)) r = olo;
+          wr(code, dpc, r, true);
+          break;
+        }
         case OPS.MOV: {
           const a = rd(code, pc); const dpc = pc + 5; pc += 10;
           if (acc) { if (code[dpc] === 2) wr(code, dpc, a.v, true); else wr(code, dpc, a.v, a.f); }

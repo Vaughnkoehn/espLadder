@@ -20,11 +20,13 @@ const trunc = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '\u2
 
 // A library instruction lists its device, every argument and its result tag, so it grows tall enough to edit them all in place.
 const LIB_TOP = 31, LIB_ROW = 15;
+const boxLineH = (n) => Math.max(RH, LIB_TOP + (n - 1) * LIB_ROW + 12);
 export const libRows = (project, el) => {
   const r = project ? resolveLib(project, el) : null;
   return r && !r.error ? 1 + r.fn.args.length + (r.fn.ret ? 1 : 0) : 0;
 };
-export const libBoxH = (project, el) => { const n = libRows(project, el); return n ? Math.max(RH, LIB_TOP + (n - 1) * LIB_ROW + 12) : RH; };
+export const libBoxH = (project, el) => { const n = libRows(project, el); return n ? boxLineH(n) : RH; };
+const elBoxH = (project, el) => el.t === 'LIB' ? libBoxH(project, el) : el.t === 'SCL' ? boxLineH(6) : RH;
 
 export function layoutSeq(els, project) {
   const items = [];
@@ -37,7 +39,7 @@ export function layoutSeq(els, project) {
       const legs = el.legs.map((l) => layoutSeq(l, project));
       const w = Math.max(...legs.map((l) => l.w), SW * 2) + 2 * PAD;
       it = { kind: 'br', el, i, x, w, h: legs.reduce((a, l) => a + l.h, 0), legs };
-    } else it = { kind: 'el', el, i, x, w: elW(el), h: el.t === 'LIB' ? libBoxH(project, el) : RH };
+    } else it = { kind: 'el', el, i, x, w: elW(el), h: elBoxH(project, el) };
     items.push(it);
     x += it.w;
     h = Math.max(h, it.h);
@@ -72,7 +74,7 @@ export function renderRung(project, ri, ctx) {
     const f = ctx.forced;
     if (!f || !f.size) return [];
     const hits = [];
-    for (const v of [el.tag, el.a, el.b, el.dest, el.ret, ...(el.args || [])]) {
+    for (const v of [el.tag, el.a, el.b, el.inLo, el.inHi, el.outLo, el.outHi, el.dest, el.ret, ...(el.args || [])]) {
       if (typeof v !== 'string' || !v) continue;
       if (f.has(v)) hits.push(v);
       else if (el.tag === v) for (const r of f) if (r.startsWith(v + '.')) hits.push(r);
@@ -127,6 +129,7 @@ export function renderRung(project, ri, ctx) {
     const op = (label, txt, live) => L.push([label, txt || '?', live === undefined || live === null ? '' : fmt(live), !txt]);
     if (CMP_SYM[el.t]) { title = `${el.t}  ${CMP_SYM[el.t]}`; op('A', el.a, v.a); op('B', el.b, v.b); }
     else if (MATH_SYM[el.t]) { title = `${el.t}  ${MATH_SYM[el.t]}`; op('A', el.a, v.a); op('B', el.b, v.b); op('Dest', el.dest, v.dest); }
+    else if (el.t === 'SCL') { op('A', el.a, v.a); op('InLo', el.inLo, v.inLo); op('InHi', el.inHi, v.inHi); op('OutLo', el.outLo, v.outLo); op('OutHi', el.outHi, v.outHi); op('Dest', el.dest, v.dest); }
     else if (el.t === 'MOV') { op('Src', el.a, v.a); op('Dest', el.dest, v.dest); }
     else if (el.t === 'CLR') op('Dest', el.dest, v.dest);
     else if (['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(el.t)) {
@@ -173,7 +176,7 @@ export function renderRung(project, ri, ctx) {
         out.push(`<text class="boxname ${ln[3] ? 'missing' : ''}" x="${x0 + bw / 2}" y="${y}" text-anchor="middle">${esc(trunc(ln[0], 18))}</text>`);
       } else {
         out.push(`<text class="boxlbl" x="${x1}" y="${y}">${esc(ln[0])}</text>`);
-        out.push(`<text class="boxarg ${ln[3] ? 'missing' : ''}" x="${x1 + (ln[0] === 'Dest' ? 30 : 16)}" y="${y}">${esc(trunc(ln[1], ln[2] ? 9 : 14))}</text>`);
+        out.push(`<text class="boxarg ${ln[3] ? 'missing' : ''}" x="${x1 + (['Dest', 'OutLo', 'OutHi', 'InLo', 'InHi'].includes(ln[0]) ? 30 : 16)}" y="${y}">${esc(trunc(ln[1], ln[2] ? 9 : 14))}</text>`);
         if (ln[2] !== '') out.push(`<text class="boxval" x="${x2}" y="${y}" text-anchor="end">${esc(trunc(ln[2], 8))}</text>`);
       }
     });

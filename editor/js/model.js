@@ -14,6 +14,7 @@ export const OPS = {
   TON: 0x60, TOF: 0x61, RTO: 0x62, CTU: 0x63, CTD: 0x64, RES: 0x65, ONS: 0x66,
   JSR: 0x70, RET: 0x71,
   LIB: 0x80,
+  SCL: 0x56,
 };
 export const CONTACTS = ['XIC', 'XIO'];
 export const COILS = ['OTE', 'OTL', 'OTU'];
@@ -60,12 +61,13 @@ export const INSTR = {
   XIC: ['tag'], XIO: ['tag'], OTE: ['tag'], OTL: ['tag'], OTU: ['tag'],
   EQU: ['a', 'b'], NEQ: ['a', 'b'], GRT: ['a', 'b'], LES: ['a', 'b'], GEQ: ['a', 'b'], LEQ: ['a', 'b'],
   ADD: ['a', 'b', 'dest'], SUB: ['a', 'b', 'dest'], MUL: ['a', 'b', 'dest'], DIV: ['a', 'b', 'dest'],
+  SCL: ['a', 'inLo', 'inHi', 'outLo', 'outHi', 'dest'],
   MOV: ['a', 'dest'], CLR: ['dest'],
   TON: ['tag'], TOF: ['tag'], RTO: ['tag'], CTU: ['tag'], CTD: ['tag'], RES: ['tag'], ONS: ['tag'],
   JSR: ['prog'], RET: [],
   LIB: [], // library function: fields come from the library manifest (see libs.js)
 };
-export const PARAM_LABEL = { tag: 'Tag', a: 'Source A', b: 'Source B', dest: 'Destination', prog: 'Program' };
+export const PARAM_LABEL = { tag: 'Tag', a: 'Source A', b: 'Source B', dest: 'Destination', prog: 'Program', inLo: 'Input Low', inHi: 'Input High', outLo: 'Output Low', outHi: 'Output High' };
 export const INSTR_NAMES = {
   XIC: 'Examine If Closed',
   XIO: 'Examine If Open',
@@ -73,7 +75,7 @@ export const INSTR_NAMES = {
   OTL: 'Output Latch',
   OTU: 'Output Unlatch',
   EQU: 'Equal', NEQ: 'Not equal', GRT: 'Greater than', LES: 'Less than', GEQ: 'Greater or equal', LEQ: 'Less or equal',
-  ADD: 'Add', SUB: 'Subtract', MUL: 'Multiply', DIV: 'Divide', MOV: 'Move', CLR: 'Clear',
+  ADD: 'Add', SUB: 'Subtract', MUL: 'Multiply', DIV: 'Divide', SCL: 'Scale', MOV: 'Move', CLR: 'Clear',
   TON: 'Timer On Delay', TOF: 'Timer Off Delay', RTO: 'Retentive Timer On',
   CTU: 'Count Up', CTD: 'Count Down', RES: 'Reset timer or counter', ONS: 'One Shot',
   JSR: 'Jump to Subroutine (run a program)', RET: 'Return',
@@ -83,7 +85,7 @@ export const INSTR_NAMES = {
 // Instructions that sit in a rung as a box (not a contact or coil symbol)
 export const isBox = (t) => !!INSTR[t] && !CONTACTS.includes(t) && !COILS.includes(t);
 // Instructions that belong at the right edge of a rung
-export const isOutputLike = (t) => COILS.includes(t) || MATHS.includes(t) || TIMERS.includes(t) || COUNTERS.includes(t) || ['MOV', 'CLR', 'RES', 'JSR', 'RET', 'LIB'].includes(t);
+export const isOutputLike = (t) => COILS.includes(t) || MATHS.includes(t) || TIMERS.includes(t) || COUNTERS.includes(t) || ['SCL', 'MOV', 'CLR', 'RES', 'JSR', 'RET', 'LIB'].includes(t);
 
 export const validName = (n) => /^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(n);
 

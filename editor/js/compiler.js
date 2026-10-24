@@ -149,6 +149,10 @@ export function compileProject(project, board) {
             outCount++;
             const a = ref(el.a, 'Source A', label), b = ref(el.b, 'Source B', label), d = ref(el.dest, 'Destination', label, { writable: true });
             if (a && b && d) { emit(OPS[el.t]); emitOperand(a); emitOperand(b); emitOperand(d); }
+          } else if (el.t === 'SCL') {
+            outCount++;
+            const a = ref(el.a, 'Source', label), iLo = ref(el.inLo, 'Input Low', label), iHi = ref(el.inHi, 'Input High', label), oLo = ref(el.outLo, 'Output Low', label), oHi = ref(el.outHi, 'Output High', label), d = ref(el.dest, 'Destination', label, { writable: true });
+            if (a && iLo && iHi && oLo && oHi && d) { emit(OPS.SCL); emitOperand(a); emitOperand(iLo); emitOperand(iHi); emitOperand(oLo); emitOperand(oHi); emitOperand(d); }
           } else if (el.t === 'MOV') {
             outCount++;
             const a = ref(el.a, 'Source', label), d = ref(el.dest, 'Destination', label, { writable: true });
@@ -229,7 +233,7 @@ export function compileProject(project, board) {
 
     // Branch depth limit (matches firmware stack)
     let depth = 0, maxDepth = 0;
-    const LEN = (op) => (op >= 0x40 && op <= 0x45 ? 10 : op >= 0x50 && op <= 0x53 ? 15 : op === OPS.MOV ? 10 : op === OPS.CLR ? 5 : op === OPS.RES ? 3 : (op >= 0x60 && op <= 0x66) ? 2 : op === OPS.JSR ? 1 : (op >= 0x10 && op <= 0x22) ? 2 : 0);
+    const LEN = (op) => (op >= 0x40 && op <= 0x45 ? 10 : op >= 0x50 && op <= 0x53 ? 15 : op === OPS.SCL ? 30 : op === OPS.MOV ? 10 : op === OPS.CLR ? 5 : op === OPS.RES ? 3 : (op >= 0x60 && op <= 0x66) ? 2 : op === OPS.JSR ? 1 : (op >= 0x10 && op <= 0x22) ? 2 : 0);
     for (let pc = 0; pc < code.length; ) {
       const op = code[pc++];
       if (op === OPS.LIB) pc += 4 + code[pc + 2] * 6 + 5;

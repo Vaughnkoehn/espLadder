@@ -317,6 +317,43 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(compileProject(p, v3).ok === false ? false : true, 'XIC on a timer member compiles');
 }
 
+// 5b. SCL instruction: compile and VM correctness
+{
+  const mkScl = (a, inLo, inHi, outLo, outHi) => {
+    const p = newProject(v3);
+    p.tags.push({ name: 'R', type: 'REAL', kind: 'memory', init: 0 });
+    // new rung with no contacts = always powered
+    p.rungs.push({ comment: '', elements: [{ t: 'SCL', a: String(a), inLo: String(inLo), inHi: String(inHi), outLo: String(outLo), outHi: String(outHi), dest: 'R' }] });
+    return p;
+  };
+  const runScl = (a, inLo, inHi, outLo, outHi) => {
+    const p = mkScl(a, inLo, inHi, outLo, outHi);
+    const r = compileProject(p, v3); if (!r.ok) throw new Error(JSON.stringify(r.errors));
+    const pkg = parsePackage(r.bytes); const dt = new Int32Array(DT_SIZE); initTable(pkg, dt); const rt = createRuntime(pkg);
+    scan(pkg, dt, rt, 10);
+    return new Float32Array(dt.buffer)[tagSlot(p, 'R')];
+  };
+  // midpoint
+  const mid = runScl(50, 0, 100, 0, 1000);
+  ok(Math.abs(mid - 500) < 0.01, `SCL midpoint: expected 500, got ${mid}`);
+  // full scale
+  const hi = runScl(100, 0, 100, 0, 1000);
+  ok(Math.abs(hi - 1000) < 0.01, `SCL full scale: expected 1000, got ${hi}`);
+  // zero input
+  const lo = runScl(0, 0, 100, 0, 1000);
+  ok(Math.abs(lo - 0) < 0.01, `SCL zero: expected 0, got ${lo}`);
+  // reversed output range
+  const rev = runScl(25, 0, 100, 100, 0);
+  ok(Math.abs(rev - 75) < 0.01, `SCL reversed output: expected 75, got ${rev}`);
+  // div by zero guard: inLo == inHi -> returns outLo
+  const divz = runScl(50, 5, 5, 42, 100);
+  ok(Math.abs(divz - 42) < 0.01, `SCL div-by-zero: expected 42 (outLo), got ${divz}`);
+  // SCL dest must be a tag, not a constant
+  const p2 = newProject(v3);
+  p2.rungs.push({ comment: '', elements: [{ t: 'SCL', a: '0', inLo: '0', inHi: '100', outLo: '0', outHi: '1000', dest: '5' }] });
+  ok(compileProject(p2, v3).errors.some((e) => /must be a tag/.test(e.msg)), 'SCL into a constant rejected');
+}
+
 // 6. Library calls: compile, JS VM and C++ VM agree, arguments of every type
 {
   const fake = { id: 'fake', name: 'Fake', include: [], deps: [], settings: [{ name: 'pin', type: 'int', default: 4 }], functions: [
