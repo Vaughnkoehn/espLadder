@@ -4004,7 +4004,7 @@ function renderSide() {
   $('#taskName').innerHTML = `Main Task <small>scan ${esc(project.scanMs || 10)} ms</small>`;
   $('#taskName').title = 'Right-click to set the scan time';
   const libs = project.libs || [];
-  $('#treeLibs').innerHTML = libs.length ? libs.map((l, i) => `<div class="treeitem link" role="button" tabindex="0" data-go="libview" data-lib="${i}" title="Open ${esc(l.name)}: settings, functions and the library code">${esc(l.name)} <small>${esc(l.id)}</small></div>`).join('') : '<div class="treeitem">none added</div>';
+  $('#treeLibs').innerHTML = libs.length ? libs.map((l, i) => `<div class="treeitem link" role="button" tabindex="0" data-go="libview" data-lib="${i}" title="Open ${esc(l.name)}: settings, functions and the library code">${esc(l.name)}</div>`).join('') : '<div class="treeitem">none added</div>';
   const phys = project.tags.filter((t) => (t.type || 'BOOL') === 'BOOL' && t.kind !== 'memory');
   const row = (t) => `<div class="treeitem link" role="button" tabindex="0" data-go="tags" title="${esc(t.kind)} on GPIO ${esc(t.pin)}">${esc(t.name)} <small>GPIO ${esc(t.pin)}</small></div>`;
   const ins = phys.filter((t) => t.kind === 'input'), outs = phys.filter((t) => t.kind === 'output');
