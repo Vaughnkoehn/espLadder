@@ -2301,6 +2301,7 @@ function busyShow(msg) {
   }
   busyEl.querySelector('b').textContent = msg;
   busyEl.querySelector('small').textContent = '';
+  _lfBuf = '';
   const btn = $('#btnDownload'); if (btn) btn.disabled = true;
 }
 function busyHide() {
@@ -2309,7 +2310,27 @@ function busyHide() {
   busyEl = null;
   const btn = $('#btnDownload'); if (btn) btn.disabled = false;
 }
-function logFw(s) { fwLog += s; if (busyEl) { const ln = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop(); if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240); } const el = $('#fwlog'); if (el) { el.textContent = fwLog; el.scrollTop = el.scrollHeight; } }
+let _lfBuf = '', _lfBRaf = 0, _lfSRaf = 0;
+function logFw(s) {
+  fwLog += s;
+  if (busyEl) {
+    _lfBuf += s;
+    if (!_lfBRaf) _lfBRaf = requestAnimationFrame(() => {
+      _lfBRaf = 0;
+      if (busyEl && _lfBuf) {
+        const clean = _lfBuf.replace(/\x1b\[[^m]*m|\x1b\[\d+[A-Z]/gi, '');
+        const ln = clean.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop();
+        if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240);
+      }
+      _lfBuf = '';
+    });
+  }
+  const el = $('#fwlog');
+  if (el) {
+    el.append(s);
+    if (!_lfSRaf) _lfSRaf = requestAnimationFrame(() => { _lfSRaf = 0; const e = $('#fwlog'); if (e) e.scrollTop = e.scrollHeight; });
+  }
+}
 
 let fwRunning = false;
 async function fw(action) {
