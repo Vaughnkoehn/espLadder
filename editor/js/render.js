@@ -213,7 +213,7 @@ export function renderRung(project, ri, ctx) {
       out.push(`<line class="wire ${cls(f ? f.in : null)}" x1="${x}" y1="${firstBy}" x2="${x}" y2="${lastBy}"/>`);
       out.push(`<line class="wire ${cls(f ? f.out : null)}" x1="${x + it.w}" y1="${firstBy}" x2="${x + it.w}" y2="${lastBy}"/>`);
     }
-    out.push(`<rect class="${selected ? 'brbox brsel' : 'brbox'}" data-bpath="${key}" x="${x}" y="${oy}" width="${it.w}" height="${it.h}" fill="none" pointer-events="none"/>`);
+    out.push(`<rect class="brbox" data-bpath="${key}" x="${x}" y="${oy}" width="${it.w}" height="${it.h}" fill="none" pointer-events="none"/>`);
     if (ctx.edit) {
       for (const [cx, side] of [[x, 'L'], [x + it.w, 'R']])
         out.push(`<circle class="brcorner ${selected ? 'sel' : ''}" data-act="brcorner" data-side="${side}" data-path="${key}" cx="${cx}" cy="${lastBy}" r="8"/>`);
