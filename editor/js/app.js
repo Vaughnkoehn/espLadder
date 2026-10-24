@@ -33,6 +33,8 @@ let project;
 let mode = 'edit'; // edit | sim | live
 let tab = 'program';
 let sel = null;
+let abbrevBuf = '';   // accumulates typed instruction abbreviation (XIC, TON, …)
+let abbrevTimer = null;
 let compileResult = null;
 let trendUI = null;
 let libView = null, libViewIx = 0; // library viewer tab (libview.js) and which library instance it shows
@@ -4436,7 +4438,7 @@ async function init() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (e.shiftKey) saveAsFile(); else saveFile(); return; }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'o' && !document.querySelector('.modal:not(.hidden)')) { e.preventDefault(); openProjectFile(); return; }
-    if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#helpModal').classList.contains('hidden')) { $('#hpClose')?.click(); return; } if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
+    if (e.key === 'Escape') { abbrevBuf = ''; clearTimeout(abbrevTimer); const ah = document.getElementById('abbrevHint'); if (ah) ah.hidden = true; cancelDrag(); closeMenu(); if (!$('#helpModal').classList.contains('hidden')) { $('#hpClose')?.click(); return; } if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
     // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
     // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
     // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
@@ -4467,10 +4469,29 @@ async function init() {
     }
     if ((k === 'enter' || k === 'f2') && sel?.kind === 'el' && !(e.target.closest && e.target.closest('button, [role="button"], summary'))) { e.preventDefault(); const c = getEl(project, sel.path); if (c && c.t !== 'BR') return editInline(sel.path, isBox(c.t) ? 'params' : 'tag'); }
     const map = { i: 'XIC', n: 'XIO', e: 'OTE', l: 'OTL', u: 'OTU', b: 'BR' };
-    if (map[k] && !e.ctrlKey && !e.metaKey) { e.preventDefault(); insertInstr(map[k]); }
-    else if (k === 'delete' || k === 'backspace') { e.preventDefault(); deleteSelected(); }
-    else if (k === 'arrowleft') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
-    else if (k === 'arrowright') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
+    const clearAbbrev = () => { abbrevBuf = ''; clearTimeout(abbrevTimer); const ah = document.getElementById('abbrevHint'); if (ah) ah.hidden = true; };
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/.test(k)) {
+      e.preventDefault();
+      // Single-letter shortcut fires immediately only when nothing is buffered yet
+      if (!abbrevBuf && map[k]) { insertInstr(map[k]); return; }
+      // Accumulate into the abbreviation buffer
+      abbrevBuf += k.toUpperCase();
+      clearTimeout(abbrevTimer);
+      const abbrevs = TYPE_LIST.concat(['BR']);
+      const ah = document.getElementById('abbrevHint');
+      if (ah) { ah.textContent = abbrevBuf; ah.hidden = false; }
+      const match = abbrevs.find((a) => a === abbrevBuf);
+      if (match) {
+        clearAbbrev();
+        insertInstr(match);
+      } else if (!abbrevs.some((a) => a.startsWith(abbrevBuf))) {
+        clearAbbrev();
+      } else {
+        abbrevTimer = setTimeout(clearAbbrev, 1500);
+      }
+    } else if (k === 'delete' || k === 'backspace') { e.preventDefault(); clearAbbrev(); deleteSelected(); }
+    else if (k === 'arrowleft') { e.preventDefault(); clearAbbrev(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
+    else if (k === 'arrowright') { e.preventDefault(); clearAbbrev(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
   });
 
   let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(refreshRungs, 120); });
