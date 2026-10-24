@@ -1,6 +1,4 @@
 // Client for the helper's update endpoints (helper/update.mjs does the real work).
-// Only the local app has these: the hosted artifact has no helper, and a copy run from the source folder has
-// nothing to install over itself.
 
 // { kind, version, canApply, auto, url, last } where kind is dev, windows, portable, mac or linux and
 // last is the answer the once a day background check remembered, or null.

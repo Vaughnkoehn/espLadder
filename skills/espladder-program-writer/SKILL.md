@@ -5,7 +5,7 @@ description: "Write an espLadder ladder logic program (a complete project JSON t
 
 # espLadder program writer
 
-Use this when the user describes what a machine, process or gadget should do and wants an espLadder program for an ESP32. You output ONE complete project JSON. The user saves it as `name.ladder.json` and opens it with File > Open (the hosted preview has a paste box instead). You never output bytecode, C++ or bit addresses.
+Use this when the user describes what a machine, process or gadget should do and wants an espLadder program for an ESP32. You output ONE complete project JSON. The user saves it as `name.ladder.json` and opens it with File > Open. You never output bytecode, C++ or bit addresses.
 
 ## Before writing, find out (ask only what is missing, one short message)
 

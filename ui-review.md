@@ -1,5 +1,7 @@
 # espLadder UI review: where it does not behave like a desktop program
 
+> Status 2026-10-22: every finding below was fixed except the two listed at the end of "Still open" in TODO.md. The text below is the review as written, before the fixes.
+
 Reviewed 2026-10-22 against the working folder as it was on disk (uncommitted `app.js`, `update.js`, `serve.js` edits included). I ran the helper on port 9094, drove the editor in the browser pane (800 x 600 window), and used `test/mock_device.js` on port 9195 as the board. Nothing was written to the repo except this file.
 
 Two things about how I tested, so you can judge the coverage:

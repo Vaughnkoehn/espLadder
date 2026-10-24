@@ -103,6 +103,7 @@ export function createTrendUI(ctx) {
     m.onmousedown = (e) => { if (e.target === m) close(); };
     $('#tpClose').onclick = close;
     $('#tpSearch').addEventListener('input', (e) => draw(e.target.value));
+    $('#tpSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#tpRows button.primary[data-tp]:not([disabled])')?.click(); } });  // Enter adds the first match
     m.onclick = (e) => {
       const b = e.target.closest('[data-tp]');
       if (!b) return;

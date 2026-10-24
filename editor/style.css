@@ -183,7 +183,12 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .ctxmenu button.hassub::after { content: "▸"; float: right; margin-left: 14px; color: var(--muted); }
 .ctxmenu button.hassub:hover::after { color: var(--ink); }
 .ctxmenu button { border: 0; background: transparent; text-align: left; padding: 7px 10px; border-radius: 5px; }
-.ctxmenu button:hover:not(:disabled) { background: var(--sel); }
+.dlbox .askText { white-space: pre-line; }
+[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tagdlg input[readonly] { opacity: .55; }
+.ctxmenu button:hover:not(:disabled), .ctxmenu button:focus:not(:disabled) { background: var(--sel); outline: none; }
+.ctxmenu button.hasacc { display: flex; align-items: baseline; }
+.ctxmenu button .acc { margin-left: auto; padding: 0 0 0 28px; font: inherit; font-size: 12px; color: var(--muted); background: none; border: 0; box-shadow: none; }
 .palette button { padding: 3px 8px; gap: 5px; }
 .palette svg { width: 26px; height: 16px; stroke-width: 2.4; }
 .palette svg text { font-size: 12px; }
