@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>espLadder</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -84,12 +85,13 @@
 <div id="dlModal" class="modal hidden" role="dialog" aria-label="Download"></div>
 <div id="helpModal" class="modal hidden" role="dialog" aria-label="Help"></div>
 <div id="prefModal" class="modal hidden" role="dialog" aria-label="Preferences"></div>
+<div id="askModal" class="modal hidden" role="dialog" aria-modal="true"></div>
 <div id="console" class="conpanel hidden" role="log" aria-label="Console">
   <div class="conbar"><b>Console</b> <span id="conCount" class="concount"></span><span class="conspacer"></span>
     <button id="conPin" class="mini" title="Keep the console open (Ctrl+` toggles it)">Pin</button><button id="conClear" class="mini">Clear</button><button id="conClose" class="mini" title="Close">&times;</button></div>
   <div id="conBody" class="conbody"></div>
 </div>
-<footer id="statusbar" class="statusbar"><span id="pill" class="pill" title="Click to show or hide the Console"></span><span id="forcePill" class="pill" hidden></span></footer>
+<footer id="statusbar" class="statusbar"><span id="pill" class="pill" role="button" tabindex="0" title="Click to show or hide the Console"></span><span id="forcePill" class="pill" role="button" tabindex="0" hidden></span></footer>
 <div id="toast" class="toast" role="status"></div>
 <script type="module" src="js/app.js"></script>
 </body>
