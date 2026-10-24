@@ -231,7 +231,8 @@ body.stretching { cursor: ew-resize; }
 .rungsvg .instr.off { fill: var(--off); }
 .rungsvg .instr.on { fill: var(--on); }
 
-.tagedit { position: fixed; z-index: 60; height: 22px; padding: 0 6px; font: 600 12px system-ui, sans-serif; text-align: center; border: 1.5px solid var(--accent); border-radius: 5px; background: var(--panel); color: var(--ink); box-sizing: border-box; }
+.tagedit { position: fixed; z-index: 60; height: 22px; padding: 0 22px 0 6px; font: 600 12px system-ui, sans-serif; text-align: center; border: 1.5px solid var(--accent); border-radius: 5px; background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23999'/%3E%3C/svg%3E") no-repeat right 6px center; color: var(--ink); box-sizing: border-box; cursor: default; }
+input[data-sug] { padding-right: 22px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23999'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 6px center; }
 
 .rungsvg .rungsel { fill: transparent; cursor: grab; touch-action: none; }
 .rungsvg .rungsel:hover { fill: var(--sel); }
