@@ -176,7 +176,7 @@ function applyLibs({ cpp, header, deps, files, force }) {
 function revealLibDir() {
   fs.mkdirSync(LIBDIR, { recursive: true });
   const cmd = process.platform === 'win32' ? 'explorer' : process.platform === 'darwin' ? 'open' : 'xdg-open';
-  const c = spawn(cmd, [LIBDIR], { detached: true, stdio: 'ignore', windowsHide: true });
+  const c = spawn(cmd, [LIBDIR], { detached: true, stdio: 'ignore' });
   c.on('error', () => { /* no file manager, the path is on screen anyway */ });
   c.unref();
 }

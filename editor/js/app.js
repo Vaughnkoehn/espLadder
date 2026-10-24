@@ -43,7 +43,9 @@ let helper = null;
 const dt = new Int32Array(DT_SIZE);
 const fdt = new Float32Array(dt.buffer);
 const undoStack = [], redoStack = [];
-let lastErrSig = '';
+let pendingNewTags = [];   // tags created in the current inline-edit session, shown in table on Enter
+let isTabCommit = false;   // true while Tab is moving between fields (suppress popup until the last field)
+let newTagSessionDepth = 0; // undo depth at the start of the edit session, for Cancel
 
 // Editing is allowed in Edit mode and in Online mode (online edit pushes changes to the running device).
 const ed = () => mode === 'edit' || mode === 'live';
@@ -76,7 +78,7 @@ document.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && t && t.getAttribute && t.getAttribute('role') === 'button' && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) { e.preventDefault(); t.click(); }
 });
 function initModals() {
-  document.addEventListener('focusin', (e) => { if (!e.target.closest('.modal, .ctxmenu, .tagdlg, #tagsug, #dlgsug')) lastOutsideFocus = e.target; });
+  document.addEventListener('focusin', (e) => { if (!e.target.closest('.modal, .ctxmenu, .tagdlg, #tagstbl, #tagsug, #dlgsug')) lastOutsideFocus = e.target; });
   const openers = new WeakMap(), was = new WeakMap();
   const intoDialog = (m) => {
     if (m.contains(document.activeElement)) return;           // the popup already put focus where it wants it
@@ -238,12 +240,6 @@ function changed(skipPersist) {
   if (flattenBranches(project)) sel = null;
   if (!skipPersist) persist();
   compileResult = compileProject(project, board());
-  const sig = compileResult.errors.map((e) => e.msg).join('|');
-  // A brand new instruction is incomplete until it has a tag, so do not raise the Console over it while the
-  // name or parameters are still being typed; the red pill still counts it.
-  const justInserted = !!(sel && sel.editField);
-  if (sig && sig !== lastErrSig && !con.pinned && !justInserted) { con.open = true; armConsoleHide(); }
-  if (!justInserted) lastErrSig = sig;
   renderConsole();
   renderAll();
   if (mode === 'live') schedulePush();
@@ -353,8 +349,16 @@ function boxFields(t) {
   if (t === 'JSR') return ['prog'];
   return [];
 }
-function editInline(path, field) {
+function maybeShowNewTagsTable() {
+  if (isTabCommit || pendingNewTags.length === 0) return;
+  const toShow = [...pendingNewTags];
+  pendingNewTags = [];
+  setTimeout(() => openNewTagsTable(toShow), 0);
+}
+
+function editInline(path, field, opts = {}) {
   closeTagEditor();
+  if (!opts.continuation) { pendingNewTags = []; newTagSessionDepth = undoStack.length; }
   if (field === 'params') return openParamDialog(path);
   const hit = document.querySelector(`.elhit[data-path="${path}"]`);
   const el = getEl(project, path);
@@ -432,9 +436,9 @@ function editInline(path, field) {
         if (t && validName(t) && !tagByName(project, t) && project.tags.length < DT_SIZE) {
           const ty = lrr.fn.ret === 'float' ? 'REAL' : lrr.fn.ret === 'bool' ? 'BOOL' : 'INT';
           project.tags.push({ ...newTag(project, 'memory', ty), name: t });
-          toast(`Created ${ty} tag ${t}`);
+          pendingNewTags.push(t);
         }
-        changed(); return;
+        changed(); maybeShowNewTagsTable(); return;
       }
       const ch = argDef.choices ? argDef.choices.find((c) => c.t.toLowerCase() === t.toLowerCase()) : null;
       const nv = ch ? String(ch.v) : t;
@@ -444,8 +448,8 @@ function editInline(path, field) {
     if (save && (field === 'pre' || field === 'acc')) {
       const n = Math.trunc(+v.trim());
       if (v.trim() === '' || !Number.isFinite(n)) return toast('Type a whole number');
-      if (n === (numTag[field === 'pre' ? 'preset' : 'acc'] ?? 0)) return;
-      snap(); if (field === 'pre') numTag.preset = n; else numTag.acc = n; changed(); return;
+      if (n === (numTag[field === 'pre' ? 'preset' : 'acc'] ?? 0)) { maybeShowNewTagsTable(); return; }
+      snap(); if (field === 'pre') numTag.preset = n; else numTag.acc = n; changed(); maybeShowNewTagsTable(); return;
     }
     if (save && field === 'prog') {
       const t = v.trim();
@@ -461,8 +465,8 @@ function editInline(path, field) {
       const isNew = q && q.error && /unknown tag/.test(q.error) && field === 'dest' && validName(t);
       if (q && q.error && !isNew) return toast(q.error.replace(/^uses /, ''));
       snap(); el[field] = t;
-      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in Controller Tags if it should be a real.`); }
-      changed(); return;
+      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); pendingNewTags.push(t); }
+      changed(); maybeShowNewTagsTable(); return;
     }
     if (save && field === 'tag') return commitTag(path, v);
     if (save && lrr) {
@@ -501,10 +505,13 @@ function editInline(path, field) {
       // Tab commits and moves to the next line of the same instruction (Shift+Tab the one before), like a grid cell
       e.preventDefault();
       if (hi >= 0 && items[hi]) inp.value = items[hi].v;
+      isTabCommit = true;
       finish(true);
+      isTabCommit = false;
       const order = lf || (el.t === 'LIB' && lrr && !lrr.error) ? ['ldev', ...lrr.fn.args.map((_, i) => `larg:${i}`), ...(lrr.fn.ret ? ['lret'] : [])] : bfl;
       const ix = order.indexOf(field), next = ix >= 0 ? order[ix + (e.shiftKey ? -1 : 1)] : undefined;
-      if (next) requestAnimationFrame(() => { if (!document.getElementById('tagdlg')) editInline(path, next); });
+      if (next) requestAnimationFrame(() => { if (!document.getElementById('tagstbl')) editInline(path, next, { continuation: true }); });
+      else maybeShowNewTagsTable();
     }
   });
   inp.addEventListener('blur', () => finish(true));
@@ -755,8 +762,9 @@ function commitTag(path, value) {
     const want = TIMERS.includes(el.t) || el.t === 'RES' ? 'TIMER' : COUNTERS.includes(el.t) ? 'COUNTER' : null;
     const [kind, why] = want ? ['memory', `${el.t} needs a ${want.toLowerCase()}`] : el.t === 'ONS' ? ['memory', 'a one shot remembers its last state in a memory tag'] : guessKind(value, el.t);
     project.tags.push({ ...newTag(project, kind, want || 'BOOL'), name: value });
+    pendingNewTags.push(value);
     changed();
-    openNewTagDialog(value, `Guessed ${want || kind} because ${why}`, path);
+    maybeShowNewTagsTable();
     return;
   }
   changed();
@@ -1589,6 +1597,84 @@ function guessKind(name, instr) {
   return ['input', 'it is read by a contact and nothing sets it yet'];
 }
 
+function openNewTagsTable(tagNames) {
+  document.getElementById('tagstbl')?.remove();
+  const tags = tagNames.map((n) => tagByName(project, n)).filter(Boolean);
+  if (!tags.length) return;
+  const d = document.createElement('div');
+  d.id = 'tagstbl';
+  d.className = 'tagstbl';
+  const drawRow = (tg) => {
+    const ty = tg.type || 'BOOL';
+    const phys = ty === 'BOOL' && tg.kind !== 'memory';
+    const hasPre = ty === 'TIMER' || ty === 'COUNTER';
+    const hasInit = ty === 'INT' || ty === 'REAL';
+    return `<tr data-name="${esc(tg.name)}">
+      <td class="nm">${esc(tg.name)}</td>
+      <td><select data-f="type">${TYPES.map((k) => `<option ${ty === k ? 'selected' : ''}>${k}</option>`).join('')}</select></td>
+      <td>${ty === 'BOOL' ? `<select data-f="kind">${KINDS.filter((k) => k !== 'device').map((k) => `<option ${tg.kind === k ? 'selected' : ''}>${k}</option>`).join('')}</select>` : `<span class="dash">—</span>`}</td>
+      <td>${ty === 'BOOL' ? `<select data-f="pin" ${phys ? '' : 'disabled'}>${phys ? pinOptions(tg.pin, tg.kind, tg) : '<option>internal</option>'}</select>` : `<span class="dash">—</span>`}</td>
+      <td>${ty === 'BOOL' ? `<select data-f="pull" ${tg.kind === 'input' ? '' : 'disabled'}>${['none', 'up', 'down'].map((x) => `<option ${tg.pull === x ? 'selected' : ''}>${x}</option>`).join('')}</select>` : `<span class="dash">—</span>`}</td>
+      <td class="inv">${ty === 'BOOL' && phys ? `<label class="chk"><input type="checkbox" data-f="invert" ${tg.invert ? 'checked' : ''}></label>` : `<span class="dash">—</span>`}</td>
+      <td>${hasPre ? `<input type="number" class="ntval" data-f="preset" value="${tg.preset ?? (ty === 'TIMER' ? 1000 : 10)}">` : hasInit ? `<input type="number" step="any" class="ntval" data-f="init" value="${tg.init ?? 0}">` : `<span class="dash">—</span>`}</td>
+    </tr>`;
+  };
+  const draw = () => {
+    d.innerHTML = `<h4>${tags.length === 1 ? 'New tag' : 'New tags'}</h4>
+      <table class="nttab">
+        <thead><tr><th>Name</th><th>Type</th><th>Kind</th><th>Pin</th><th>Pull</th><th>Invert</th><th>Preset / Init</th></tr></thead>
+        <tbody>${tags.map(drawRow).join('')}</tbody>
+      </table>
+      <div class="row"><button class="primary" id="nttOk">OK</button><button id="nttCancel">Cancel</button></div>`;
+  };
+  draw();
+  document.body.appendChild(d);
+  d.style.left = `${Math.max(16, Math.min((window.innerWidth - d.offsetWidth) / 2, window.innerWidth - d.offsetWidth - 16))}px`;
+  d.style.top = `${Math.max(16, Math.min((window.innerHeight - d.offsetHeight) / 2, window.innerHeight - d.offsetHeight - 16))}px`;
+  const close = () => { d.remove(); renderAll(); };
+  const cancel = () => { d.remove(); while (undoStack.length > newTagSessionDepth && undoStack.length) undo(false); renderAll(); };
+  d.addEventListener('change', (e) => {
+    const row = e.target.closest('tr[data-name]');
+    if (!row) return;
+    const tg = tagByName(project, row.dataset.name);
+    if (!tg) return;
+    const f = e.target.dataset.f;
+    if (!f) return;
+    snap();
+    if (f === 'type') {
+      tg.type = e.target.value;
+      if (tg.type !== 'BOOL') { tg.kind = 'memory'; tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      if (tg.type === 'TIMER') tg.preset = tg.preset ?? 1000;
+      else if (tg.type === 'COUNTER') tg.preset = tg.preset ?? 10;
+      if (tg.type === 'INT' || tg.type === 'REAL') tg.init = tg.init ?? 0;
+    } else if (f === 'preset') tg.preset = Math.trunc(+e.target.value) || 0;
+    else if (f === 'init') tg.init = tg.type === 'INT' ? Math.trunc(+e.target.value) || 0 : +e.target.value || 0;
+    else if (f === 'kind') {
+      tg.kind = e.target.value;
+      if (tg.kind === 'memory') { tg.pin = null; tg.pull = 'none'; tg.invert = false; }
+      else if (tg.kind === 'input' && tg.pull === 'none') tg.pull = 'up';
+      else if (tg.kind === 'output') tg.pull = 'none';
+    } else if (f === 'pin') tg.pin = e.target.value === '' ? null : +e.target.value;
+    else if (f === 'pull') tg.pull = e.target.value;
+    else if (f === 'invert') tg.invert = e.target.checked;
+    persist();
+    compileResult = compileProject(project, board());
+    const tbody = d.querySelector('tbody');
+    const rowIx = [...tbody.querySelectorAll('tr[data-name]')].indexOf(row);
+    row.outerHTML = drawRow(tg);
+    tbody.querySelectorAll('tr[data-name]')[rowIx]?.querySelector(`[data-f="${f}"]`)?.focus();
+  });
+  d.addEventListener('click', (e) => {
+    if (e.target.id === 'nttOk') close();
+    else if (e.target.id === 'nttCancel') cancel();
+  });
+  d.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+    else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  d.querySelector('[data-f="type"]')?.focus();
+}
+
 function openNewTagDialog(tagName, hint, path) {
   document.getElementById('tagdlg')?.remove();
   const tg = tagByName(project, tagName);
@@ -2301,6 +2387,7 @@ function busyShow(msg) {
   }
   busyEl.querySelector('b').textContent = msg;
   busyEl.querySelector('small').textContent = '';
+  _lfBuf = '';
   const btn = $('#btnDownload'); if (btn) btn.disabled = true;
 }
 function busyHide() {
@@ -2309,7 +2396,27 @@ function busyHide() {
   busyEl = null;
   const btn = $('#btnDownload'); if (btn) btn.disabled = false;
 }
-function logFw(s) { fwLog += s; if (busyEl) { const ln = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop(); if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240); } const el = $('#fwlog'); if (el) { el.textContent = fwLog; el.scrollTop = el.scrollHeight; } }
+let _lfBuf = '', _lfBRaf = 0, _lfSRaf = 0;
+function logFw(s) {
+  fwLog += s;
+  if (busyEl) {
+    _lfBuf += s;
+    if (!_lfBRaf) _lfBRaf = requestAnimationFrame(() => {
+      _lfBRaf = 0;
+      if (busyEl && _lfBuf) {
+        const clean = _lfBuf.replace(/\x1b\[[^m]*m|\x1b\[\d+[A-Z]/gi, '');
+        const ln = clean.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop();
+        if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240);
+      }
+      _lfBuf = '';
+    });
+  }
+  const el = $('#fwlog');
+  if (el) {
+    el.append(s);
+    if (!_lfSRaf) _lfSRaf = requestAnimationFrame(() => { _lfSRaf = 0; const e = $('#fwlog'); if (e) e.scrollTop = e.scrollHeight; });
+  }
+}
 
 let fwRunning = false;
 async function fw(action) {
@@ -3805,6 +3912,118 @@ const GROUPS = {
   math: ['ADD', 'SUB', 'MUL', 'DIV', 'MOV', 'CLR'],
   other: ['ONS', 'JSR', 'RET'],
 };
+// ---------- customizable toolbar ----------
+const TOOLBAR_ICONS = {
+  XIC:  `<path d="M0 12H14M26 12H40M14 5V19M26 5V19"/>`,
+  XIO:  `<path d="M0 12H14M26 12H40M14 5V19M26 5V19M16 17L24 7"/>`,
+  OTE:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/>`,
+  OTL:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">L</text>`,
+  OTU:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">U</text>`,
+  RUNG: `<path d="M3 3V21M37 3V21M3 12H37"/>`,
+  BR:   `<path d="M0 6H40M8 6V18M32 6V18M8 18H32"/>`,
+};
+const TOOLBAR_DEFAULT = ['XIC', 'XIO', 'OTE', 'OTL', 'OTU', 'RUNG', 'BR'];
+const TOOLBAR_GROUPS = [
+  { g: 'Contacts',  items: ['XIC', 'XIO'] },
+  { g: 'Coils',     items: ['OTE', 'OTL', 'OTU'] },
+  { g: 'Structural',items: ['RUNG', 'BR'] },
+  { g: 'Timer',     items: ['TON', 'TOF', 'RTO'] },
+  { g: 'Counter',   items: ['CTU', 'CTD', 'RES'] },
+  { g: 'Compare',   items: ['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'] },
+  { g: 'Math',      items: ['ADD', 'SUB', 'MUL', 'DIV', 'MOV', 'CLR'] },
+  { g: 'Other',     items: ['ONS', 'JSR', 'RET'] },
+];
+
+function loadToolbar() {
+  try {
+    const v = JSON.parse(localStorage.getItem('esp32-ladder-toolbar'));
+    if (Array.isArray(v) && v.length) return v.filter((t) => t === 'RUNG' || t === 'BR' || INSTR[t]);
+  } catch (_) {}
+  return [...TOOLBAR_DEFAULT];
+}
+function saveToolbar(list) { localStorage.setItem('esp32-ladder-toolbar', JSON.stringify(list)); }
+
+function renderPaletteButtons() {
+  const p = $('#palette');
+  if (!p) return;
+  [...p.querySelectorAll('[data-ins], .sep, .palcust')].forEach((el) => el.remove());
+  const list = loadToolbar();
+  const more = p.querySelector('.more');
+  const frag = document.createDocumentFragment();
+  for (const t of list) {
+    const b = document.createElement('button');
+    b.dataset.ins = t;
+    b.title = `${t} – ${INSTR_NAMES[t] || t}`;
+    b.setAttribute('aria-label', INSTR_NAMES[t] || t);
+    const ico = TOOLBAR_ICONS[t];
+    b.innerHTML = ico ? `<svg viewBox="0 0 40 24" aria-hidden="true">${ico}</svg>` : `<span class="tbtext">${esc(t)}</span>`;
+    frag.appendChild(b);
+  }
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  frag.appendChild(sep);
+  const cust = document.createElement('button');
+  cust.className = 'palcust';
+  cust.title = 'Customize toolbar';
+  cust.setAttribute('aria-label', 'Customize toolbar');
+  cust.innerHTML = '&#9881;';
+  cust.addEventListener('click', (e) => { e.stopPropagation(); openCustomizeToolbar(cust); });
+  frag.appendChild(cust);
+  p.insertBefore(frag, more);
+}
+
+function openCustomizeToolbar(anchor) {
+  document.getElementById('tbcust')?.remove();
+  let list = loadToolbar();
+  const d = document.createElement('div');
+  d.id = 'tbcust';
+  d.className = 'tbcust';
+  const draw = () => {
+    const avail = TOOLBAR_GROUPS.map(({ g, items }) => {
+      const unused = items.filter((t) => !list.includes(t));
+      if (!unused.length) return '';
+      return unused.map((t) => `<button class="tbadd" data-t="${esc(t)}" title="${esc(INSTR_NAMES[t] || t)}">${esc(t)}</button>`).join('');
+    }).filter(Boolean).join('');
+    d.innerHTML = `<h4>Toolbar instructions</h4>
+      <div class="tbcust-cur">${list.map((t, i) => `<div class="tbrow">
+        <span>${esc(t)} <span class="muted">${esc(INSTR_NAMES[t] || '')}</span></span>
+        <div class="tbrow-btns">
+          <button class="tbup" data-i="${i}" ${i === 0 ? 'disabled' : ''} title="Move up">&#8679;</button>
+          <button class="tbdn" data-i="${i}" ${i === list.length - 1 ? 'disabled' : ''} title="Move down">&#8681;</button>
+          <button class="tbrm" data-i="${i}" title="Remove">&times;</button>
+        </div>
+      </div>`).join('')}</div>
+      ${avail ? `<div class="tbcust-addlabel">Add</div><div class="tbcust-avail">${avail}</div>` : ''}
+      <div class="tbcust-foot">
+        <button class="tbdef">Reset defaults</button>
+        <button class="primary tbclose">Done</button>
+      </div>`;
+    d.querySelectorAll('.tbup').forEach((b) => b.addEventListener('click', () => {
+      const i = +b.dataset.i; if (i > 0) { [list[i - 1], list[i]] = [list[i], list[i - 1]]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw(); }
+    }));
+    d.querySelectorAll('.tbdn').forEach((b) => b.addEventListener('click', () => {
+      const i = +b.dataset.i; if (i < list.length - 1) { [list[i], list[i + 1]] = [list[i + 1], list[i]]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw(); }
+    }));
+    d.querySelectorAll('.tbrm').forEach((b) => b.addEventListener('click', () => {
+      list.splice(+b.dataset.i, 1); saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    }));
+    d.querySelectorAll('.tbadd').forEach((b) => b.addEventListener('click', () => {
+      list.push(b.dataset.t); saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    }));
+    d.querySelector('.tbdef')?.addEventListener('click', () => {
+      list = [...TOOLBAR_DEFAULT]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    });
+    d.querySelector('.tbclose')?.addEventListener('click', () => d.remove());
+  };
+  draw();
+  const ar = anchor.getBoundingClientRect();
+  d.style.top = `${ar.bottom + 4}px`;
+  d.style.left = `${Math.min(ar.left, window.innerWidth - 295)}px`;
+  document.body.appendChild(d);
+  const away = (e) => { if (!d.contains(e.target) && e.target !== anchor) { d.remove(); document.removeEventListener('pointerdown', away, true); } };
+  setTimeout(() => document.addEventListener('pointerdown', away, true), 0);
+}
+
 function syncTopH() { const t = $('#topwrap'); if (t) document.documentElement.style.setProperty('--topH', t.getBoundingClientRect().height + 'px'); }
 function fitPalette() {
   const p = $('#palette');
@@ -3942,7 +4161,6 @@ function openParamDialog(path) {
       <label class="prow"><span>Instruction</span><input data-f="fn" data-sug="list" data-sug-list="${esc(JSON.stringify(lr.man.functions.map((f) => ({ v: f.name, k: f.label || '' }))))}" value="${esc(lr.fn.name)}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"></label><datalist id="dlgFns">${lr.man.functions.map((f) => `<option value="${esc(f.name)}">${esc(f.label || '')}</option>`).join('')}</datalist>`)
       : `<h4>${el.t} <span class="muted">${esc(INSTR_NAMES[el.t])}</span></h4>`;
     d.innerHTML = `${head}
-      ${group.length > 1 && !['JSR', 'RET'].includes(el.t) ? `<label class="prow"><span>Instruction</span><input data-f="t" value="${el.t}" autocomplete="off" spellcheck="false" style="text-transform:uppercase"><small class="perr muted" data-e="t">${esc(INSTR_NAMES[el.t])}</small></label>` : ''}
       ${rows}${pre}
       <div class="row"><button class="primary" data-a="ok">OK</button></div>`;
     hints();
@@ -4203,6 +4421,7 @@ async function init() {
   refreshHelper();
   // Run and Stop are Controller menu items only (owner: "almost never use"). Download stays on the toolbar.
   $('#fileIn').addEventListener('change', (e) => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
+  renderPaletteButtons();
   $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
   $('#rungs').addEventListener('click', onRungsClick);
@@ -4246,6 +4465,28 @@ async function init() {
   $('#tab-tags').addEventListener('change', onTagsChange);
   $('#tab-tags').addEventListener('click', onTagsClick);
   $('#tab-tags').addEventListener('keydown', onTagsKey);
+  $('#tab-tags').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('tr[data-ti]');
+    if (!row) return;
+    e.preventDefault();
+    const i = +row.dataset.ti, tg = project.tags[i];
+    if (!tg) return;
+    const struct = ['TIMER', 'COUNTER'].includes(tg.type);
+    openMenu([
+      { label: 'Cross reference...', fn: () => goXref(tg.name) },
+      { sep: true },
+      { label: struct ? 'Force a member...' : forceOf(project, tg.name) ? 'Change the force...' : 'Force...', fn: () => (struct ? forceMemberMenu(tg.name, e.clientX, e.clientY) : forcePrompt(tg.name, e.clientX, e.clientY)), disabled: tg.kind === 'device' },
+      ...(forcesOnTag(project, tg.name).length ? [{ label: struct ? `Remove forces on ${tg.name}` : `Remove force on ${tg.name}`, fn: () => doUnforceTag(tg.name) }] : []),
+      { sep: true },
+      { label: `Delete ${tg.name}`, danger: true, disabled: !ed(), fn: async () => {
+        const uses = xrefUses(tg.name).length;
+        if (uses && !(await askConfirm(`Delete ${tg.name}`, `${tg.name} is used ${uses === 1 ? 'once' : `${uses} times`} in the program. Delete it anyway? Those instructions will show errors.`, 'Delete', true))) return;
+        if (project.tags[i] !== tg) return;
+        snap(); project.tags.splice(i, 1); changed();
+        toast(uses ? `Deleted ${tg.name}. ${uses === 1 ? 'The instruction that used it shows' : 'The instructions that used it show'} an error. Ctrl+Z brings it back.` : `Deleted ${tg.name}`);
+      } },
+    ], e.clientX, e.clientY);
+  });
   $('#tab-tags').addEventListener('focusin', (e) => { if (e.target.matches && e.target.matches('input[data-f]')) e.target.dataset.orig = e.target.value; });  // what Escape goes back to
   $('#tab-xref').addEventListener('click', onXrefClick);
   // The search bar is a combobox: the list drops down while it has focus, and a pick puts it away.
@@ -4308,7 +4549,7 @@ async function init() {
     // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
     // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
     // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
-    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg') || menuEls.length) return;
+    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg') || document.getElementById('tagstbl') || menuEls.length) return;
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(e.shiftKey); return; }
