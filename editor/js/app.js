@@ -725,7 +725,7 @@ function pasteEl() {
   insertInstr(elClip.t, elClip, true);
   return true;
 }
-function insertInstr(type, tpl, quiet) {
+function insertInstr(type, tpl, quiet, opts = {}) {
   if (type === 'RUNG') { // click: new empty rung after the selected one (or at the end)
     if (!ed()) return;
     const m = sel && (sel.kind === 'rung' ? [0, Math.max(sel.a, sel.b)] : /^r(\d+)/.exec(sel.seq || sel.path || ''));
@@ -740,7 +740,7 @@ function insertInstr(type, tpl, quiet) {
   else if (!sel || sel.kind !== 'slot') { const ri = project.rungs.length - 1; sel = { kind: 'slot', seq: `r${ri}`, idx: project.rungs[ri].elements.length }; }
   snap();
   const seq = getSeq(project, sel.seq);
-  if (isOutputLike(type) && /^r\d+$/.test(sel.seq)) sel = { ...sel, idx: seq.length }; // coils and other outputs snap to the right edge
+  if (isOutputLike(type) && /^r\d+$/.test(sel.seq) && !opts.noSnap) sel = { ...sel, idx: seq.length }; // coils and other outputs snap to the right edge
   const path = `${sel.seq}.${sel.idx}`;
   if (type === 'BR') {
     seq.splice(sel.idx, 0, { t: 'BR', legs: [[], []] });
@@ -4617,8 +4617,8 @@ async function init() {
       sug.remove(); inp.remove();
       if (save) {
         const chosen = hi >= 0 && items[hi] ? items[hi].v : inp.value.trim().toUpperCase();
-        if (abbrevs.includes(chosen)) insertInstr(chosen);
-        else if (items.length === 1) insertInstr(items[0].v);
+        if (abbrevs.includes(chosen)) insertInstr(chosen, null, false, { noSnap: true });
+        else if (items.length === 1) insertInstr(items[0].v, null, false, { noSnap: true });
         else toast(`Unknown instruction: ${inp.value.trim().toUpperCase()}`);
       }
     };
