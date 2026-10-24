@@ -1,20 +1,57 @@
 # TODO - espLadder
-_Last updated: 2026-10-21_
+_Last updated: 2026-10-22_
 
 ## In Progress
 <!-- Claude manages this section -->
 
 ## Up Next
+- Install espLadder once (dist/installer/espLadder-Setup-0.1.0.exe) so the update button has something to act
+  on: a copy run from the source folder can only be updated with git pull. Build a fresh one first, the one on
+  disk predates the app window and the update feature.
 - Flash firmware 0.2.20 to a real board, Download, then Controller > Read program from controller (expect "compiles to exactly the program the board is running").
 - Owner: try the Windows installer and portable zip (see CLAUDE.md "Installer"), and a Mac if one is at hand
 
 ## Backlog
+- desktop-feel-study.md (2026-10-24, project root, untracked): no favicon anywhere, so the app window's
+  taskbar/title-bar icon is probably Chromium's generic one, not espLadder's (cheap fix, art already exists);
+  window title never changes with the open project; exports (hex dump, firmware .bin) still use the browser
+  download mechanism instead of showSaveFilePicker like Save/Save As do; no file association for
+  .ladder.json (real decision needed, Windows associates by last extension which is plain .json); confirm
+  whether the Setup.exe/portable zip is actually what gets double-clicked day to day yet, since none of the
+  window/tray polish applies when running via `node helper/serve.js` + a bookmarked tab.
+- The rest of wording-review.md (9 judgement calls, a 13-row table of terms used two ways). The file is at the
+  project root and is untracked.
+- Still open from ui-review.md: rungs and instructions have no keyboard way to be picked except Up/Down once
+  something is selected (the rung number strip is an SVG); the first-run lone-board auto pick (the editor points
+  at the only espLadder board it finds) is by design, the Download and Stop dialogs now name the board.
+- Dead UI code: index.html #props is permanently hidden, so renderProps(), moveButtons() and the devrun /
+  devstop / wifi branches of onDeviceClick can never run. Delete or revive.
 - Rebuild a project from bytecode for boards that have no stored copy (option a, not chosen).
 - Code signing certificate for the Windows installer (SmartScreen warning until then)
 - Mac: signing and notarization, a .dmg (needs a Mac)
 - Optional wording change in the helper's "PlatformIO not found" message (points at pip), owner's call
 
 ## Done
+- 2026-10-22: Fixed the UI review (ui-review.md, 21 findings). One set of dialog manners (focus goes in, Tab stays
+  inside, Enter presses the default, focus goes back, Help closes on Escape, a click outside no longer throws
+  away pasted text); the menu bar behaves like one (hover switches, arrows, shortcut column, Ctrl+O, Ctrl+Shift+S,
+  Ctrl+A); every native confirm and prompt is a styled dialog (askDialog); Undo is saved; Save writes back to the
+  file; copy, cut and paste work on one instruction; Controller Tags can be tabbed through and Escape reverts a
+  cell; Tab skips nothing in the timer popup and the Console no longer pops up over a new instruction; deleting a
+  used tag or a program, Stop, and the master force switch on a live board ask first; one download at a time.
+- 2026-10-22: Fixed two keyboard bugs found by a UI review. Enter on a focused Cancel in the Download dialog
+  used to send the program to the board; it now presses the button you are actually on. Keystrokes no longer
+  reach the program behind an open dialog (Delete used to empty the selected rung). Also applied 45 wording
+  fixes: text that pointed at buttons and cards that no longer exist, one thing called two names, and setup
+  advice that assumed a terminal.
+- 2026-10-22: Help > Check for updates, and an update that installs itself. The app looks once a day (nothing is
+  downloaded), the button shows what is out, and on Windows it fetches the new setup, checks its SHA-256 and
+  installs it, closing and reopening by itself. Portable, Mac and source copies are told where to get it.
+  Nothing has to be published: the update source can be a FOLDER (point it at this project's dist/installer and
+  the build output is the release channel), set in that window under "Where updates come from".
+- 2026-10-22: espLadder opens in a window of its own (no address bar, no tabs, own taskbar icon) instead of a
+  browser tab, using the browser you already use so nothing the editor remembered is lost. Falls back to a plain
+  tab when the default browser is not a Chromium one. Electron was considered for this and turned down.
 - 2026-10-21: A manifest can carry its own library source in a "files" block; the app writes it into the firmware
   lib folder itself, shows that folder on the Libraries page with an Open folder button, and the library manifest
   skill no longer tells anyone to copy folders by hand. Helper ver 7.

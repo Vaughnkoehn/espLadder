@@ -16,6 +16,7 @@ import { SKILLS } from './skilltext.js';
 import { OLED_MANIFEST, MQTT_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
 import { generateGlue } from './libgen.js';
 import { libFilesSummary } from './libfiles.js';
+import { updateInfo, updateCheck, updateApply, setAutoCheck, setUpdateSource, updateMenuLabel, MANUAL as UPD_MANUAL } from './update.js';
 import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
@@ -26,8 +27,6 @@ import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, fo
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const STORE = 'esp32-ladder-project';
-// The hosted artifact is served over https, so browsers block calls to http devices and there is no local helper.
-const HOSTED = location.protocol === 'https:';
 
 let boards = [];
 let project;
@@ -60,6 +59,106 @@ function allBoards() {
   return out;
 }
 const board = () => { const l = allBoards(); return l.find((b) => b.id === project.board) || boards[0]; };
+
+// ---------- dialogs: one set of manners for every popup ----------
+// Each popup (.modal) is filled and shown by its own function, so none of them agreed on what a dialog does.
+// This watches all of them and adds what a desktop dialog has: focus goes in when one opens, Tab stays inside,
+// Enter presses the default button, and focus goes back to what had it before. Escape for the popups that
+// do not handle it themselves is in the global key handler.
+const MODAL_FOCUSABLE = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+const modalsOpen = () => [...document.querySelectorAll('.modal')].filter((m) => !m.classList.contains('hidden'));
+const focusableIn = (root) => [...root.querySelectorAll(MODAL_FOCUSABLE)].filter((el) => !el.disabled && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+let lastOutsideFocus = null;
+// Things drawn as a div or span that act like a button (sidebar rows, program chips, the status pills) answer
+// Enter and Space when they have focus.
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if ((e.key === 'Enter' || e.key === ' ') && t && t.getAttribute && t.getAttribute('role') === 'button' && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) { e.preventDefault(); t.click(); }
+});
+function initModals() {
+  document.addEventListener('focusin', (e) => { if (!e.target.closest('.modal, .ctxmenu, .tagdlg, #tagsug, #dlgsug')) lastOutsideFocus = e.target; });
+  const openers = new WeakMap(), was = new WeakMap();
+  const intoDialog = (m) => {
+    if (m.contains(document.activeElement)) return;           // the popup already put focus where it wants it
+    const all = focusableIn(m);
+    const field = all.find((el) => el.matches('input:not([type=checkbox]):not([type=radio]):not([type=button]), textarea, select'));
+    const target = field || m.querySelector('button.primary:not(:disabled)');
+    if (target) return target.focus();
+    const box = m.querySelector('.dlbox, .modalbox') || m;
+    box.setAttribute('tabindex', '-1'); box.focus();
+  };
+  const watch = new MutationObserver((list) => {
+    for (const rec of list) {
+      const m = rec.target, vis = !m.classList.contains('hidden');
+      if (vis === !!was.get(m)) continue;
+      was.set(m, vis);
+      if (vis) { openers.set(m, lastOutsideFocus); intoDialog(m); }
+      else {
+        const o = openers.get(m), a = document.activeElement;
+        if (a && a !== document.body && !m.contains(a)) continue;   // focus is somewhere sensible already
+        const rest = modalsOpen().pop();
+        if (rest) intoDialog(rest); else if (o && o.isConnected && !o.disabled) o.focus();
+      }
+    }
+  });
+  document.querySelectorAll('.modal').forEach((m) => { was.set(m, !m.classList.contains('hidden')); watch.observe(m, { attributes: true, attributeFilter: ['class'] }); });
+  document.addEventListener('keydown', (e) => {
+    const top = modalsOpen().pop();
+    if (!top) return;
+    if (e.key === 'Tab') {                                    // keep Tab inside the dialog
+      const items = focusableIn(top);
+      if (!items.length) { e.preventDefault(); return; }
+      const i = items.indexOf(document.activeElement);
+      if (i < 0) { e.preventDefault(); items[e.shiftKey ? items.length - 1 : 0].focus(); }
+      else if (e.shiftKey && i === 0) { e.preventDefault(); items[items.length - 1].focus(); }
+      else if (!e.shiftKey && i === items.length - 1) { e.preventDefault(); items[0].focus(); }
+    }
+  }, true);
+  document.addEventListener('keydown', (e) => {               // Enter presses the default button, unless a popup already took it
+    if (e.key !== 'Enter' || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+    const top = modalsOpen().pop();
+    if (!top || !top.contains(e.target) && e.target !== document.body) return;
+    if (e.target.closest && e.target.closest('button, a, textarea, select, summary')) return;
+    if (e.target.tagName === 'INPUT' && !/^(checkbox|radio)$/.test(e.target.type)) return;
+    const go = top.querySelector('button.primary:not(:disabled)');
+    if (go && go.getClientRects().length) { e.preventDefault(); go.click(); }
+  });
+}
+
+// A question with its own styled dialog, instead of the browser's confirm() and prompt() boxes. Resolves true or
+// false for a confirmation, the typed text (or null) when `input` is given. A destructive question starts on
+// Cancel, so Enter alone never does the damage. Escape and a click outside both cancel.
+function askDialog({ title, text = '', input = null, ok = 'OK', cancel = 'Cancel', danger = false, wide = false }) {
+  return new Promise((resolve) => {
+    const m = $('#askModal');
+    const field = input ? `<div class="fg"><label for="askIn">${esc(input.label || '')}</label><input id="askIn" ${input.number ? 'type="number" min="1"' : ''} value="${esc(input.value ?? '')}" spellcheck="false" autocomplete="off"></div>` : '';
+    m.setAttribute('aria-label', title);
+    m.innerHTML = `<div class="dlbox" ${wide ? 'style="max-width:640px;width:92vw"' : ''}><h3>${esc(title)}</h3>${text ? `<p class="small askText">${esc(text)}</p>` : ''}${field}
+      <div class="row"><button id="askOk" class="${danger ? 'danger' : 'primary'}">${esc(ok)}</button>${cancel ? `<button id="askNo">${esc(cancel)}</button>` : ''}</div></div>`;
+    m.classList.remove('hidden');
+    let done = false;
+    const finish = (v) => {
+      if (done) return; done = true;
+      window.removeEventListener('keydown', key, true);
+      m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null;
+      resolve(v);
+    };
+    const yes = () => finish(input ? $('#askIn').value : true);
+    const no = () => finish(input ? null : false);
+    const key = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); no(); }
+      else if (e.key === 'Enter' && e.target.id === 'askIn') { e.preventDefault(); e.stopImmediatePropagation(); yes(); }
+    };
+    window.addEventListener('keydown', key, true);   // on window, so it runs before the capture handlers other popups keep on document
+    m.onmousedown = (e) => { if (e.target === m) no(); };
+    $('#askOk').onclick = yes;
+    if ($('#askNo')) $('#askNo').onclick = no;
+    if (input) { $('#askIn').focus(); $('#askIn').select(); }
+    else if (danger && $('#askNo')) $('#askNo').focus();
+    else $('#askOk').focus();
+  });
+}
+const askConfirm = (title, text, ok = 'OK', danger = false) => askDialog({ title, text, ok, danger });
 
 // ---------- console (errors and download messages, bottom of the window) ----------
 // Unpinned, it shows when an error arrives and hides itself a few seconds later. Pinned, it stays until closed.
@@ -133,15 +232,18 @@ function undo(redo) {
   to.push(JSON.stringify(project));
   project = adopt(JSON.parse(from.pop()));
   sel = null;
-  changed(true);
+  changed();            // saved too: an undo that is not saved comes back after a reload
 }
 function changed(skipPersist) {
   if (flattenBranches(project)) sel = null;
   if (!skipPersist) persist();
   compileResult = compileProject(project, board());
   const sig = compileResult.errors.map((e) => e.msg).join('|');
-  if (sig && sig !== lastErrSig && !con.pinned) { con.open = true; armConsoleHide(); }
-  lastErrSig = sig;
+  // A brand new instruction is incomplete until it has a tag, so do not raise the Console over it while the
+  // name or parameters are still being typed; the red pill still counts it.
+  const justInserted = !!(sel && sel.editField);
+  if (sig && sig !== lastErrSig && !con.pinned && !justInserted) { con.open = true; armConsoleHide(); }
+  if (!justInserted) lastErrSig = sig;
   renderConsole();
   renderAll();
   if (mode === 'live') schedulePush();
@@ -282,7 +384,7 @@ function editInline(path, field) {
     const row = field === 'ldev' ? 0 : field === 'lret' ? 1 + lrr.fn.args.length : 1 + argIx;
     inp.style.height = '16px'; inp.style.top = `${r.top + 17 + row * 13}px`; inp.style.width = '100px'; inp.style.left = `${r.right - 14 - 100}px`; inp.style.textAlign = 'right';
   }
-  if (field === 'pre' || field === 'acc') { inp.style.height = '16px'; inp.style.left = `${r.left + r.width / 2 - 30}px`; inp.style.width = '60px'; inp.style.textAlign = 'right'; inp.inputMode = 'numeric'; }
+  if (field === 'pre' || field === 'acc') { inp.style.height = '16px'; inp.style.left = `${r.left + r.width / 2 - 30}px`; inp.style.width = `${Math.max(60, r.right - 6 - (r.left + r.width / 2 - 30))}px`; inp.style.textAlign = 'right'; inp.inputMode = 'numeric'; }   // wide enough to cover the number drawn underneath
   // suggestion list under the box: every tag (or type) that matches what has been typed
   const sug = document.createElement('div');
   sug.id = 'tagsug';
@@ -359,7 +461,7 @@ function editInline(path, field) {
       const isNew = q && q.error && /unknown tag/.test(q.error) && field === 'dest' && validName(t);
       if (q && q.error && !isNew) return toast(q.error.replace(/^uses /, ''));
       snap(); el[field] = t;
-      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in the Tags tab if it should be a real.`); }
+      if (isNew && project.tags.length < DT_SIZE) { project.tags.push({ ...newTag(project, 'memory', 'INT'), name: t }); toast(`Created integer tag ${t}. Change its type in Controller Tags if it should be a real.`); }
       changed(); return;
     }
     if (save && field === 'tag') return commitTag(path, v);
@@ -385,6 +487,15 @@ function editInline(path, field) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (items.length) { hi = (hi + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; drawSug(); } }
     else if (e.key === 'Enter') { e.preventDefault(); if (hi >= 0 && items[hi]) inp.value = items[hi].v; finish(true); }
     else if (e.key === 'Escape') { e.stopPropagation(); finish(false); }
+    else if (e.key === 'Tab') {
+      // Tab commits and moves to the next line of the same instruction (Shift+Tab the one before), like a grid cell
+      e.preventDefault();
+      if (hi >= 0 && items[hi]) inp.value = items[hi].v;
+      finish(true);
+      const order = lf || (el.t === 'LIB' && lrr && !lrr.error) ? ['ldev', ...lrr.fn.args.map((_, i) => `larg:${i}`), ...(lrr.fn.ret ? ['lret'] : [])] : bfl;
+      const ix = order.indexOf(field), next = ix >= 0 ? order[ix + (e.shiftKey ? -1 : 1)] : undefined;
+      if (next) requestAnimationFrame(() => { if (!document.getElementById('tagdlg')) editInline(path, next); });
+    }
   });
   inp.addEventListener('blur', () => finish(true));
   document.body.appendChild(sug);
@@ -524,8 +635,9 @@ function copyRungs(cut) {
   const r = rungRange();
   if (!r) return;
   rungClip = project.rungs.slice(r[0], r[1] + 1).map((x) => JSON.parse(JSON.stringify(x)));
+  elClip = null;                       // the newest copy is the one Ctrl+V pastes
   toast(`${cut ? 'Cut' : 'Copied'} ${rungClip.length} rung${rungClip.length > 1 ? 's' : ''}`);
-  if (cut) deleteRungs();
+  if (cut) deleteRungs(true);
   else renderAll();
 }
 function pasteRungs() {
@@ -540,7 +652,7 @@ function pasteRungs() {
   sel = { kind: 'rung', a: at, b: at + rungClip.length - 1 };
   changed();
 }
-function deleteRungs() {
+function deleteRungs(quiet) {
   const r = rungRange();
   if (!r) return;
   snap();
@@ -548,6 +660,7 @@ function deleteRungs() {
   if (!project.rungs.length) project.rungs.push({ comment: '', elements: [] });
   sel = null;
   changed();
+  if (quiet !== true) { const n = r[1] - r[0] + 1; toast(`Deleted ${n === 1 ? `rung ${r[0]}` : `${n} rungs`}. Ctrl+Z brings ${n === 1 ? 'it' : 'them'} back.`); }
 }
 function moveRungs(dir) {
   const r = rungRange();
@@ -574,7 +687,23 @@ function moveRungsTo(at) {
   changed();
 }
 
-function insertInstr(type, tpl) {
+// One instruction on the clipboard (Ctrl+C / Ctrl+X / Ctrl+V with an instruction selected). Rungs have their own.
+let elClip = null;
+function copyEl(cut) {
+  if (!sel || sel.kind !== 'el') return false;
+  const el = getEl(project, sel.path);
+  if (!el || el.t === 'BR') { toast('Select a single instruction to copy it, or a rung number to copy the whole rung'); return true; }
+  elClip = JSON.parse(JSON.stringify(el)); rungClip = [];
+  toast(`${cut ? 'Cut' : 'Copied'} ${el.t}`);
+  if (cut) deleteSelected();
+  return true;
+}
+function pasteEl() {
+  if (!elClip || !ed() || !sel) return false;      // a selected rung gets it at the end of the rung
+  insertInstr(elClip.t, elClip, true);
+  return true;
+}
+function insertInstr(type, tpl, quiet) {
   if (type === 'RUNG') { // click: new empty rung after the selected one (or at the end)
     if (!ed()) return;
     const m = sel && (sel.kind === 'rung' ? [0, Math.max(sel.a, sel.b)] : /^r(\d+)/.exec(sel.seq || sel.path || ''));
@@ -598,7 +727,7 @@ function insertInstr(type, tpl) {
     const el = tpl ? JSON.parse(JSON.stringify(tpl)) : { t: type };
     if (!tpl) for (const f of INSTR[type] || ['tag']) el[f] = '';
     seq.splice(sel.idx, 0, el);
-    sel = { kind: 'el', path, editField: isBox(type) ? 'params' : 'tag' };
+    sel = { kind: 'el', path, editField: quiet ? null : isBox(type) ? 'params' : 'tag' };
   }
   changed();
 }
@@ -666,7 +795,7 @@ function onRungsClick(e) {
           const bf = boxFields(cel.t), brow = Math.floor((rel - 19) / 13);
           ef = (again || wasSel) && rel >= 19 && brow >= 0 && brow < bf.length ? bf[brow] : top && (again || wasSel) ? 't' : again ? 'params' : null;
         }
-        else ef = again ? (top ? 'tag' : 't') : null;
+        else ef = top && (again || wasSel) ? 'tag' : again ? 't' : null;   // like a box: one click on the name of a selected contact edits it
       }
       sel = { kind: 'el', path: t.dataset.path, editField: ef };
       renderAll();
@@ -923,9 +1052,12 @@ let menuPath = null;
 // Menus, with submenus. An item carrying `sub` (a list of items) opens a child menu beside it, on hover
 // or on click. Open menus are stacked in menuEls, outermost first, so closing one closes everything deeper.
 const menuEls = [];
+// The menu bar button whose menu is open (null for a right-click menu), and a pending hover switch of a submenu.
+let barOwner = null, barToggle = null, hoverPending = null;
 function closeMenu(depth = 0) {
+  if (hoverPending) { clearTimeout(hoverPending.timer); hoverPending = null; }
   while (menuEls.length > depth) menuEls.pop().remove();
-  if (depth === 0) { document.getElementById('ctxmenu')?.remove(); menuPath = null; }
+  if (depth === 0) { document.getElementById('ctxmenu')?.remove(); menuPath = null; if (barOwner) barOwner.classList.remove('open'); barOwner = null; }
 }
 function openMenu(items, x, y) { closeMenu(); buildMenu(items, { x, y }, 0); }
 function buildMenu(items, at, depth) {
@@ -933,8 +1065,9 @@ function buildMenu(items, at, depth) {
   const m = document.createElement('div');
   if (!depth) m.id = 'ctxmenu';
   m.className = 'ctxmenu';
+  // `key` is the shortcut, drawn right aligned; the label stays plain words
   m.innerHTML = items.map((it, i) => (it.sep ? '<hr>'
-    : `<button data-i="${i}" ${it.disabled ? 'disabled' : ''} class="${it.danger ? 'danger' : ''} ${it.check === true ? 'chk' : it.check === false ? 'nochk' : ''} ${it.sub ? 'hassub' : ''}">${it.label}</button>`)).join('');
+    : `<button data-i="${i}" ${it.disabled ? 'disabled' : ''} class="${it.danger ? 'danger' : ''} ${it.check === true ? 'chk' : it.check === false ? 'nochk' : ''} ${it.sub ? 'hassub' : ''} ${it.key ? 'hasacc' : ''}">${it.label}${it.key ? `<kbd class="acc">${esc(it.key)}</kbd>` : ''}</button>`)).join('');
   document.body.appendChild(m);              // in the page first, so it can be measured
   const w = m.offsetWidth, h = m.offsetHeight;
   let L, T;
@@ -959,16 +1092,26 @@ function buildMenu(items, at, depth) {
     const b = ev.target.closest('button');
     if (!b || suppressClick) return;
     const it = items[+b.dataset.i];
-    if (it.sub) return openSub(b, it);
+    if (it.sub) { openSub(b, it); if (ev.detail === 0) menuEls[depth + 1]?.querySelector('button:not(:disabled)')?.focus(); return; }
+    const owner = barOwner;
     closeMenu();
+    if (owner) owner.focus();                // so a dialog the item opens hands focus back to the menu bar
     it.fn();
   });
-  // moving onto an item opens its submenu, and moving onto any other item closes the one that was open
+  // Moving onto an item opens its submenu, and moving onto a plain item closes the one that was open. When a
+  // submenu is already showing, switching to a neighbour waits a moment, so a diagonal move toward the open
+  // submenu (which crosses the items below the parent) does not swap it for the wrong one.
   m.addEventListener('pointerover', (ev) => {
     const b = ev.target.closest('button');
+    if (hoverPending && hoverPending.depth < depth) { clearTimeout(hoverPending.timer); hoverPending = null; }  // the pointer reached the submenu
     if (!b) return;
     const it = items[+b.dataset.i];
-    if (it.sub) openSub(b, it); else closeMenu(depth + 1);
+    const showing = menuEls.length > depth + 1;
+    const apply = () => { hoverPending = null; if (it.sub) openSub(b, it); else closeMenu(depth + 1); };
+    if (hoverPending) { clearTimeout(hoverPending.timer); hoverPending = null; }
+    if (showing && !(it.sub && menuEls[depth + 1].dataset.of === b.dataset.i)) hoverPending = { depth, timer: setTimeout(apply, 220) };
+    else if (it.sub) openSub(b, it);
+    else closeMenu(depth + 1);
   });
   // an instruction in a menu can be dragged out of it onto any rung; the menu closes once the pointer is off it
   m.addEventListener('pointerdown', (ev) => {
@@ -1031,13 +1174,13 @@ function onContextMenu(e) {
     if (!r || ri < r[0] || ri > r[1]) { sel = { kind: 'rung', a: ri, b: ri }; renderAll(); }
     const rr = rungRange();
     openMenu([
-      { label: 'Copy', fn: () => copyRungs(false) },
-      { label: 'Cut', fn: () => copyRungs(true) },
-      { label: 'Paste below', fn: pasteRungs, disabled: !rungClip.length },
+      { label: 'Copy', key: 'Ctrl+C', fn: () => copyRungs(false) },
+      { label: 'Cut', key: 'Ctrl+X', fn: () => copyRungs(true) },
+      { label: 'Paste below', key: 'Ctrl+V', fn: pasteRungs, disabled: !rungClip.length },
       { label: 'Insert empty rung below', fn: () => { snap(); project.rungs.splice(rr[1] + 1, 0, { comment: '', elements: [] }); sel = { kind: 'slot', seq: `r${rr[1] + 1}`, idx: 0 }; changed(); } },
-      { label: 'Move up', fn: () => moveRungs(-1), disabled: rr[0] === 0 },
-      { label: 'Move down', fn: () => moveRungs(1), disabled: rr[1] >= project.rungs.length - 1 },
-      { label: rr[1] > rr[0] ? 'Delete rungs' : 'Delete rung', fn: deleteRungs, danger: true },
+      { label: 'Move up', key: 'Alt+Up', fn: () => moveRungs(-1), disabled: rr[0] === 0 },
+      { label: 'Move down', key: 'Alt+Down', fn: () => moveRungs(1), disabled: rr[1] >= project.rungs.length - 1 },
+      { label: rr[1] > rr[0] ? 'Delete rungs' : 'Delete rung', key: 'Del', fn: deleteRungs, danger: true },
     ], e.clientX, e.clientY);
     return;
   }
@@ -1051,9 +1194,14 @@ function onContextMenu(e) {
     openMenu([
       box ? { label: 'Edit parameters', fn: () => requestAnimationFrame(() => openParamDialog(path)) } : { label: 'Edit tag', fn: () => requestAnimationFrame(() => editInline(path, 'tag')) },
       ...(box ? [] : [{ label: 'Change type', fn: () => requestAnimationFrame(() => editInline(path, 't')) }]),
-      { label: 'Move left', fn: () => nudge(path, -1), disabled: idx === 0 },
-      { label: 'Move right', fn: () => nudge(path, 1), disabled: idx >= n - 1 },
-      { label: 'Delete instruction', fn: deleteSelected, danger: true },
+      { sep: true },
+      { label: 'Copy', key: 'Ctrl+C', fn: () => copyEl(false) },
+      { label: 'Cut', key: 'Ctrl+X', fn: () => copyEl(true) },
+      { label: 'Paste after', key: 'Ctrl+V', fn: pasteEl, disabled: !elClip },
+      { sep: true },
+      { label: 'Move left', key: 'Alt+Left', fn: () => nudge(path, -1), disabled: idx === 0 },
+      { label: 'Move right', key: 'Alt+Right', fn: () => nudge(path, 1), disabled: idx >= n - 1 },
+      { label: 'Delete instruction', key: 'Del', fn: deleteSelected, danger: true },
       ...xrefMenuItems(getEl(project, path)),
       ...forceMenuItems(getEl(project, path), e.clientX, e.clientY),
     ], e.clientX, e.clientY);
@@ -1130,6 +1278,18 @@ function setForcesOn(on) {
   forceChanged(on ? `Forces switched on (${forceArr(project).length} installed)` : 'Forces switched off (they stay in the list)');
 }
 
+async function removeAllForces() {
+  const n = forceArr(project).length;
+  if (!n) return;
+  if (!(await askConfirm('Remove all forces', `Remove ${n === 1 ? 'the 1 force' : `all ${n} forces`}?${mode === 'live' ? ` They are taken off ${project.deviceHost} at once.` : ''}`, 'Remove', true))) return;
+  snap(); clearAllForces(project); forceChanged('All forces removed');
+}
+// The master switch lets go of (or takes hold of) every force at once, which on a running board moves real outputs.
+async function toggleForces(on) {
+  if (mode === 'live' && forceArr(project).length && !(await askConfirm(on ? 'Switch forces on' : 'Switch forces off', `Switching ${forceArr(project).length === 1 ? 'the 1 force' : `all ${forceArr(project).length} forces`} ${on ? 'on' : 'off'} changes what ${project.deviceHost} is doing, at once.`, on ? 'Switch on' : 'Switch off', true))) { renderAll(); return; }
+  setForcesOn(on);
+}
+
 // Asks what to force a reference to. A bit gets On/Off/Remove at the pointer, a number gets a small value box.
 function forcePrompt(ref, x, y) {
   const why = checkForce(project, ref);
@@ -1168,7 +1328,7 @@ function forceMemberMenu(tagName, x, y) {
 // Menu entries added to an instruction's right-click menu.
 function forceMenuItems(el, x, y) {
   const refs = forceRefsOf(el);
-  if (!refs.length) return [{ sep: true }, { label: 'Forces...', fn: () => goTab('forces') }];
+  if (!refs.length) return [{ sep: true }, { label: 'All forces...', fn: () => goTab('forces') }];
   const items = [{ sep: true }];
   if (refs.length === 1) {
     const ref = refs[0], r = parseRef(project, ref), cur = forceOf(project, ref);
@@ -1351,13 +1511,13 @@ function onForcesClick(e) {
   const a = b.dataset.act;
   if (a === 'forceedit') forcePrompt(b.dataset.ref, e.clientX, e.clientY);
   else if (a === 'forcedel') doUnforce(b.dataset.ref);
-  else if (a === 'forceclear') { if (confirm(`Remove all ${forceArr(project).length} forces?`)) { snap(); clearAllForces(project); forceChanged('All forces removed'); } }
+  else if (a === 'forceclear') removeAllForces();
   else if (a === 'forceread') readDeviceForces().then(() => toast('Read the board force list'));
   else if (a === 'forcesend') sendForces(false).then((okk) => { if (okk) { toast('Forces sent to the board'); readDeviceForces(); } });
   else if (a === 'forceadd') miniPrompt(e.clientX, e.clientY, 'Force which tag? (Name or Name.MEMBER)', '', (v) => { if (v) requestAnimationFrame(() => forcePrompt(v, e.clientX, e.clientY)); });
 }
 function onForcesChange(e) {
-  if (e.target.id === 'forceOn') setForcesOn(e.target.checked);
+  if (e.target.id === 'forceOn') toggleForces(e.target.checked);
 }
 
 // What the board says it is forcing. The board keeps its own list through a power cycle, so entering Online
@@ -1438,12 +1598,15 @@ function openNewTagDialog(tagName, hint, path) {
       : ty === 'TIMER' ? `<label>Preset (ms) <input type="number" data-f="preset" value="${tg.preset ?? 1000}"></label>`
       : ty === 'COUNTER' ? `<label>Preset (counts) <input type="number" data-f="preset" value="${tg.preset ?? 10}"></label>`
       : `<label>Initial value <input type="number" step="any" data-f="init" value="${tg.init ?? 0}"></label>`}
-      <div class="row"><button class="primary" data-a="ok">OK</button></div>`;
+      <div class="row"><button class="primary" data-a="ok">OK</button><button data-a="cancel">Cancel</button></div>`;
   };
   draw();
   d.style.left = `${Math.min(r.left, window.innerWidth - 270)}px`;
   d.style.top = `${Math.min(r.bottom + 6, window.innerHeight - 290)}px`;
+  // the tag already exists when this opens (the rung needed it); Cancel takes back the edit that made it
+  const depth = undoStack.length;
   const close = () => { d.remove(); renderAll(); };
+  const cancel = () => { d.remove(); while (undoStack.length >= depth && undoStack.length) undo(false); renderAll(); };
   d.addEventListener('change', (e) => {
     const f = e.target.dataset.f;
     if (!f) return;
@@ -1468,8 +1631,11 @@ function openNewTagDialog(tagName, hint, path) {
     draw();
     (d.querySelector(`[data-f="${f}"]`) || d.querySelector('[data-f="type"]'))?.focus();
   });
-  d.addEventListener('click', (e) => { if (e.target.dataset.a === 'ok') close(); });
-  d.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
+  d.addEventListener('click', (e) => { if (e.target.dataset.a === 'ok') close(); else if (e.target.dataset.a === 'cancel') cancel(); });
+  d.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+  });
   document.body.appendChild(d);
   d.style.top = `${Math.max(8, Math.min(r.bottom + 6, window.innerHeight - d.offsetHeight - 10))}px`;
   d.querySelector('[data-f="type"]').focus();
@@ -1613,6 +1779,19 @@ function tagKey(t, f) {
   return String(t[f] ?? '').toLowerCase();
 }
 function renderTags() {
+  // A redraw must not cost you your place: keep the scroll position and the cell you were in.
+  const wrap0 = $('#tab-tags .tablewrap'), sl = wrap0 ? wrap0.scrollLeft : 0, st = wrap0 ? wrap0.scrollTop : 0;
+  const ae = document.activeElement, aeTr = ae && ae.closest ? ae.closest('#tab-tags tr[data-ti]') : null;
+  const keep = aeTr && ae.dataset.f ? { ti: aeTr.dataset.ti, f: ae.dataset.f, s: ae.selectionStart, e: ae.selectionEnd } : null;
+  drawTags();
+  const wrap1 = $('#tab-tags .tablewrap');
+  if (wrap1) { wrap1.scrollLeft = sl; wrap1.scrollTop = st; }
+  if (keep) {
+    const again = $(`#tab-tags tr[data-ti="${keep.ti}"] [data-f="${keep.f}"]`);
+    if (again && !again.disabled) { again.focus(); try { if (keep.s !== null && keep.s !== undefined) again.setSelectionRange(keep.s, keep.e); } catch { /* not a text box */ } }
+  }
+}
+function drawTags() {
   const b = board();
   const order = project.tags.map((_, i) => i);
   if (tagSort.f) order.sort((x, y) => { const a = tagKey(project.tags[x], tagSort.f), c = tagKey(project.tags[y], tagSort.f); return (a < c ? -1 : a > c ? 1 : x - y) * tagSort.dir; });
@@ -1639,7 +1818,7 @@ function renderTags() {
   }).join('');
   $('#tab-tags').innerHTML = `
     <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
-    <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">Programs use tags by name. A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
+    <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
     <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     <button class="addrow" data-act="addtag">+ Add row</button>`;
   syncLists();
@@ -1659,8 +1838,10 @@ function commitValue(el, t, i) {
   if (!cur || cur.value !== r.value) doForce(ref, r.value, { inPlace: true });
   el.value = String(el.dataset.f !== 'acc' && t.type === 'REAL' ? fmtNum(r.value) : r.value);
 }
+let keepTagsDom = false;
 function onTagsKey(e) {
   const el = e.target;
+  if (e.key === 'Escape' && el.matches && el.matches('input[data-f]:not([data-f="val"]):not([data-f="acc"])') && el.dataset.orig !== undefined) { el.value = el.dataset.orig; el.blur(); return; }   // give up the typing
   if (!el.matches || !el.matches('input[data-f="val"], input[data-f="acc"]')) return;
   const tr = el.closest('tr[data-ti]');
   if (!tr) return;
@@ -1706,7 +1887,11 @@ function onTagsChange(e) {
   else if (f === 'mqtt') { if (e.target.value) t.mqtt = e.target.value; else { delete t.mqtt; delete t.topic; } renderTags(); }
   else if (f === 'topic') { const v = e.target.value.trim(); if (v) t.topic = v; else delete t.topic; }
   else t[f] = e.target.value;
-  changed();
+  // A cell that nothing else in the table depends on is saved without redrawing, so Tab and Enter keep working
+  // from cell to cell. Type, kind and MQTT change which other cells are usable, so those do redraw.
+  keepTagsDom = ['name', 'desc', 'preset', 'init', 'topic', 'pin', 'pull', 'invert', 'src'].includes(f);
+  try { changed(); } finally { keepTagsDom = false; }
+  if (['name', 'desc', 'preset', 'init', 'topic'].includes(f) && e.target.isConnected) e.target.dataset.orig = e.target.value;
 }
 
 function onTagsClick(e) {
@@ -1738,9 +1923,12 @@ function onTagsClick(e) {
       { label: struct ? 'Force a member...' : forceOf(project, tg.name) ? 'Change the force...' : 'Force...', fn: () => (struct ? forceMemberMenu(tg.name, e.clientX, e.clientY) : forcePrompt(tg.name, e.clientX, e.clientY)), disabled: tg.kind === 'device' },
       ...(forcesOnTag(project, tg.name).length ? [{ label: struct ? `Remove forces on ${tg.name}` : `Remove force on ${tg.name}`, fn: () => doUnforceTag(tg.name) }] : []),
       { sep: true },
-      { label: `Delete ${tg.name}`, danger: true, disabled: !ed(), fn: () => {
+      { label: `Delete ${tg.name}`, danger: true, disabled: !ed(), fn: async () => {
+        const uses = xrefUses(tg.name).length;
+        if (uses && !(await askConfirm(`Delete ${tg.name}`, `${tg.name} is used ${uses === 1 ? 'once' : `${uses} times`} in the program. Delete it anyway? Those instructions will show errors.`, 'Delete', true))) return;
+        if (project.tags[i] !== tg) return;                 // the table changed while the question was open
         snap(); project.tags.splice(i, 1); changed();
-        if (compileResult.errors.some((x) => x.msg.includes(`"${tg.name}"`))) toast(`Tag ${tg.name} is still used in the program`);
+        toast(uses ? `Deleted ${tg.name}. ${uses === 1 ? 'The instruction that used it shows' : 'The instructions that used it show'} an error. Ctrl+Z brings it back.` : `Deleted ${tg.name}`);
       } },
     ]);
   } else if (t.dataset.act === 'togval' && mode !== 'edit') { // clicking a bit forces it to the opposite of what it reads
@@ -1773,8 +1961,7 @@ function openSection(name) { propSec = name; openDevice(); }
 function renderDevice() {
   const b = board();
   $('#tab-device').innerHTML = `
-    ${HOSTED ? '<div class="card notice"><b>Hosted preview.</b> Browsers block https pages from reaching devices on your network, and there is no local helper here. Use this page to edit and simulate. For download, online monitoring and firmware build, run the local app at http://localhost:9091.</div>' : ''}
-    <div class="card"><h3>ESP32 over WiFi</h3>
+<div class="card"><h3>ESP32 over WiFi</h3>
       <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
       <div class="btngrid"><button data-act="devinfo">Check connection</button></div>
       <pre id="devinfo" class="console small">${esc(devInfoText)}</pre>
@@ -1809,7 +1996,7 @@ function renderDevice() {
       <div id="netStatus" class="small"></div>
       <p class="muted small">Leave a box empty for its default. Send writes everything on this card, so read from the device first if you are not sure what it already has. Passwords are saved in the project file in plain text, and in a .bin built with the box ticked. When a board with hotspot settings baked in boots that .bin for the first time it adopts them; a later change from this card sticks until you load a .bin with different settings.</p></div>
     <div class="card"><h3>MQTT</h3>
-      <p class="muted small">Broker settings are stored on the device, so changing them needs no firmware build. Mark tags to publish or subscribe in the Tags tab (MQTT column), or use the MQTT instructions from the Library menu.</p>
+      <p class="muted small">Broker settings are stored on the device, so changing them needs no firmware build. Mark tags to publish or subscribe in Controller Tags (MQTT column), or use the MQTT instructions from the Library menu.</p>
       <div class="fg"><label for="mqEn">Enabled</label><span class="inl"><input type="checkbox" id="mqEn" ${mq.cfg?.enabled ? 'checked' : ''}></span></div>
       <div id="mqRest" ${mq.cfg?.enabled ? '' : 'hidden'}>
       <div class="fg"><label for="mqHost">Broker</label><input id="mqHost" value="${esc(mq.cfg?.host || '')}" placeholder="192.168.1.10 or host name" spellcheck="false">
@@ -1867,13 +2054,17 @@ function renderDevice() {
 }
 
 let portKeep = '';
+// What the helper last said about updates: the kind of copy this is, its version, and whatever the once a day
+// background check found. Read once at startup so the Help menu can be built without waiting for the network.
+let updState = null;
 async function refreshHelper() {
   helper = await helperEnv();
+  if (helper) updState = await updateInfo();
   const el = $('#helperState');
   if (el) {
     if (!helper) el.textContent = 'Local helper not detected. Start it with: node helper/serve.js and open http://localhost:9091. Firmware build and flash need it.';
     else if (!helper.pio) el.textContent = 'Helper is running but PlatformIO was not found. Install the PlatformIO extension in VS Code, or pip install platformio.';
-    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 7 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
+    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 8 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
   }
   usbPorts = helper ? await helperPorts() : [];
   drawPortList();
@@ -1901,7 +2092,8 @@ function askAota(ip0 = '') {
       <div class="row"><button class="primary" id="aoOk">Use this board</button><button id="aoNo">Cancel</button></div></div>`;
     m.classList.remove('hidden');
     const close = (v) => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); resolve(v); };
-    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(null); } else if (e.key === 'Enter') { e.preventDefault(); go(); } };
+    // Enter on a focused button presses that button, not the default one (see the Download confirm).
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(null); } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); go(); } };
     const go = () => {
       const ip = $('#aoIp').value.trim();
       if (!/^[A-Za-z0-9.\-]{1,100}$/.test(ip)) { $('#aoErr').textContent = 'Type an IP address or a host name.'; return; }
@@ -1918,7 +2110,7 @@ async function installViaAota(ip) {
   helper = helper || await helperEnv();
   if (!helper || !helper.pio) { fail('Installing needs the local helper with PlatformIO (node helper/serve.js).'); return false; }
   if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Install stopped: the program has errors'); return false; }
-  if (!confirm(`Install espLadder on ${ip} through its Arduino OTA?\n\nThe board will restart as an espLadder board. Its old firmware is replaced. If it does not come back, flash it by USB.`)) return false;
+  if (!(await askConfirm('Install espLadder on this board', `Install espLadder on ${ip} through its Arduino OTA?\n\nThe board will restart as an espLadder board. Its old firmware is replaced. If it does not come back, flash it by USB.`, 'Install', true))) return false;
   let glue; try { glue = generateGlue(project); } catch (e) { fail('Library glue: ' + e.message); return false; }
   fwLog = '';
   busyShow('Building the firmware (this can take a minute or two)');
@@ -1952,7 +2144,7 @@ function fillFwPort() {
   const f = $('#fwPort');
   if (!f) return;
   const devs = wifiDevs.slice();
-  if (isIp(project.deviceHost) && !devs.some((d) => d.ip === project.deviceHost)) devs.push({ ip: project.deviceHost });
+  if ((isIp(project.deviceHost) || portKeep === 'wifi:' + project.deviceHost) && !devs.some((d) => d.ip === project.deviceHost)) devs.push({ ip: project.deviceHost });
   f.innerHTML = '<option value="">USB: auto</option>' + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
     + devs.map((d) => `<option value="wifi:${esc(d.ip)}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}</option>`).join('') + aotaOptions();
   // Upload via follows the picker beside Download, so the two never disagree about which board
@@ -1969,6 +2161,13 @@ function rememberProg(host) {
   const m = progNames(); m[ip] = project.name || 'Untitled';
   try { localStorage.setItem(PROGNAMES_KEY, JSON.stringify(m)); } catch { /* storage may be blocked */ }
 }
+// "ratgdo_garage_door, running Garage" for an address the editor has found or sent to; '' when it knows nothing.
+function boardLabel(host) {
+  const h = String(host || '').trim(), d = wifiDevs.find((x) => x.ip === h);
+  const prog = (d && d.prog) || progNames()[h.replace(/:\d+$/, '')];
+  if (!d && !prog) return '';
+  return `${(d && d.name) || 'A board you sent a program to'}${prog ? `, running ${prog}` : ''}`;
+}
 const devProgLabel = (ip) => { const d = wifiDevs.find((x) => x.ip === ip); const n = (d && d.prog) || progNames()[ip]; return n ? '  \u00b7  ' + (n.length > 28 ? n.slice(0, 27) + '\u2026' : n) : ''; };
 function drawPortList() {
   const sel_ = $('#portSel');
@@ -1976,7 +2175,8 @@ function drawPortList() {
   const keep = sel_.value === '__refresh' || sel_.value === '__addr' || sel_.value === '__aota' ? portKeep : sel_.value;
   const cur = project.deviceHost;
   const devs = wifiDevs.slice();
-  if (cur && !devs.some((d) => d.ip === cur) && /^\d+\.\d+\.\d+\.\d+$/.test(cur)) devs.push({ ip: cur, name: '', fw: '', saved: true });
+  // an address typed with "Enter address..." is listed whatever it looks like, so the box says where Download goes
+  if (cur && !devs.some((d) => d.ip === cur) && (/^\d+\.\d+\.\d+\.\d+$/.test(cur) || portKeep === 'wifi:' + cur)) devs.push({ ip: cur, name: '', fw: '', saved: true });
   sel_.innerHTML = '<option value="">USB: auto</option>'
     + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
     + (devs.length ? '<optgroup label="WiFi devices">' + devs.map((d) => `<option value="wifi:${esc(d.ip)}" title="${esc((d.name || 'espLadder') + (d.prog || progNames()[d.ip] ? ' running ' + (d.prog || progNames()[d.ip]) : ''))}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}${d.fw && fwOutdated(d) ? '  (old firmware)' : ''}</option>`).join('') + '</optgroup>' : '')
@@ -2013,7 +2213,7 @@ async function pickDevice(ip) {
   project.deviceHost = ip; persist(); devInfoText = ''; checkDevice();
   const d = wifiDevs.find((x) => x.ip === ip);
   let info = d;
-  if (!info || !info.fw) { try { info = { ip, ...(await dev.getInfo(ip)) }; } catch { toast(`Could not reach ${ip}`); return; } }
+  if (!info || !info.fw) { try { info = { ip, ...(await dev.getInfo(ip)) }; } catch { fail(`Could not reach ${ip}`); return; } }
   toast(`Device: ${info.name || ip}`);
   if (fwOutdated(info)) fwUpdatePrompt(info);
 }
@@ -2033,13 +2233,21 @@ function fwUpdatePrompt(info) {
       const r = await fetch(`http://${info.ip}/api/program`).then((x) => x.json());
       const hex = r.program || r.hex || r.data || '';
       if (!hex) return toast('The board has no program to save');
-      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([hex], { type: 'text/plain' })); a.download = `${info.name || 'espLadder'}-program.ldr3.txt`; a.click();
-      toast('Program saved');
+      const pname = `${info.name || 'espLadder'}-program.ldr3.txt`;
+      if (window.showSaveFilePicker) {
+        try {
+          const h = await window.showSaveFilePicker({ suggestedName: pname, types: [{ description: 'Ladder program hex', accept: { 'text/plain': ['.txt'] } }] });
+          const w = await h.createWritable(); await w.write(hex); await w.close();
+          toast('Saved ' + h.name);
+        } catch (e) { if (e.name !== 'AbortError') toast('Could not save: ' + e.message); }
+      } else {
+        saveBlob(new Blob([hex], { type: 'text/plain' }), pname);
+        toast('Program saved');
+      }
     } catch { toast('Could not read the program from the board'); }
   };
   $('#fuUpd').onclick = async () => {
     close();
-    if (HOSTED) return fail('Firmware update needs the local app at http://localhost:9091');
     if (!project.deviceHost || project.deviceHost !== info.ip) project.deviceHost = info.ip;
     await otaAct('otabuild');
   };
@@ -2068,7 +2276,13 @@ function busyHide() {
 }
 function logFw(s) { fwLog += s; if (busyEl) { const ln = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop(); if (ln) busyEl.querySelector('small').textContent = ln.slice(0, 240); } const el = $('#fwlog'); if (el) { el.textContent = fwLog; el.scrollTop = el.scrollHeight; } }
 
+let fwRunning = false;
 async function fw(action) {
+  if (fwRunning) return toast('A firmware build is already running');
+  fwRunning = true;
+  try { await fwNow(action); } finally { fwRunning = false; }
+}
+async function fwNow(action) {
   if (!helper || !helper.pio) return fail('Firmware build needs the local helper with PlatformIO (node helper/serve.js)');
   fwLog = '';
   logFw(`Starting ${action} for ${board().pioEnv}...\n`);
@@ -2076,7 +2290,7 @@ async function fw(action) {
   if (action === 'upload' && via.startsWith('aota:')) { const ok = await installViaAota(via.slice(5)); if (ok) drawPortList(); return; }
   if (action === 'upload' && via.startsWith('wifi:')) { project.deviceHost = via.slice(5); persist(); drawPortList(); await otaAct('otabuild'); return; }
   const code = await helperRun(action, board().pioEnv, via, logFw);
-  if (code === 0) toast(`${action} finished`); else fail(`Firmware ${action} failed (exit ${code}). See the log in the Firmware card.`);
+  if (code === 0) toast(`${action} finished`); else fail(`Firmware ${action} failed (exit ${code}). See the Firmware log in Controller Properties.`);
 }
 
 async function checkDevice() {
@@ -2104,8 +2318,10 @@ async function checkDevice() {
 }
 
 async function runStop(on) {
-  if (HOSTED) return fail('Run and Stop need the local app at http://localhost:9091 to reach the ESP32');
-  try { await dev.setRun(project.deviceHost, on); toast(on ? 'Running' : 'Stopped'); } catch { fail(`Could not reach ${project.deviceHost}`); }
+  const who = boardLabel(project.deviceHost);
+  // Stop lets go of every output on a machine that may be running, so it asks, and says which board it means.
+  if (!on && !(await askConfirm('Stop the program', `Stop the program on ${project.deviceHost}${who ? ` (${who})` : ''}? Its outputs stop being driven.`, 'Stop', true))) return;
+  try { await dev.setRun(project.deviceHost, on); toast(`${on ? 'Running' : 'Stopped'} on ${project.deviceHost}`); } catch { fail(`Could not reach ${project.deviceHost}. Check power and that this computer is on the same network.`); }
   checkDevice();
 }
 
@@ -2125,8 +2341,8 @@ function explainReset(host) {
     } catch { cons('warn', `The board still does not answer at ${host}.`); }
   }, 6000);
 }
-const errText = (err) => err === 9 ? 'The device firmware lacks a library this program uses. Libraries tab, build and upload.'
-  : err === 10 ? 'A library on the device is an older version. Libraries tab, build and upload.' : `Device rejected the program (error ${err})`;
+const errText = (err) => err === 9 ? 'The device firmware lacks a library this program uses. Press Download again and accept the offer to build and upload the firmware.'
+  : err === 10 ? 'A library on the device is an older version. Press Download again and accept the offer to build and upload the firmware.' : `Device rejected the program (error ${err})`;
 
 let deviceMap = null;  // MQTT tag map last sent to the device
 const mapDirty = () => buildMqttMap(project).text !== deviceMap;
@@ -2195,7 +2411,6 @@ const recSummary = (r) => {
   return `<b>${esc(p.name || 'Project')}</b>, stored ${esc(when)}: ${progs.length} program${progs.length === 1 ? '' : 's'}, ${rungs} rung${rungs === 1 ? '' : 's'}, ${nt} tag${nt === 1 ? '' : 's'}.`;
 };
 function readFromController() {
-  if (HOSTED) { toast('Reading from a controller needs the local app at http://localhost:9091'); return; }
   const m = $('#dlModal');
   let rec = null;
   m.innerHTML = `<div class="dlbox"><h3>Read program from controller</h3>
@@ -2211,8 +2426,9 @@ function readFromController() {
   m.onclick = (e) => { if (e.target === m) close(); };
   $('#rdNo').onclick = close;
   $('#rdGo').onclick = async () => {
+    if ($('#rdGo').disabled) return;
     const host = $('#rdHost').value.trim() || project.deviceHost;
-    rec = null; $('#rdOpen').hidden = true; $('#rdSave').hidden = true;
+    rec = null; $('#rdOpen').hidden = true; $('#rdSave').hidden = true; $('#rdGo').disabled = true;
     say('Reading from ' + esc(host) + '...');
     try {
       const info = await dev.getInfo(host);
@@ -2226,12 +2442,13 @@ function readFromController() {
       say(recSummary(rec) + (same ? ' It is the copy that belongs to the program running on the board.' : ' <b>It does not match the program running on the board now</b> (the board was loaded again after this copy was stored), so treat it as an older version.')
         + '<br>Open replaces the project in the editor (Undo brings yours back) and marks it as recovered until you dismiss that. Or save it as a file and leave the editor alone.');
       $('#rdOpen').hidden = false; $('#rdSave').hidden = false;
-    } catch (e) { say('Could not read from ' + esc(host) + ': ' + esc(e.message || 'no answer') + '. Check power and that this computer is on the same network.'); }
+    } catch (e) { say('Could not read from ' + esc(host) + (e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /abort/i.test(e.message || '')) ? ': it did not answer in time' : e && e.message ? ': ' + esc(e.message) : ': no answer') + '. Check power and that this computer is on the same network.'); }
+    finally { if ($('#rdGo')) $('#rdGo').disabled = false; }
   };
   $('#rdOpen').onclick = () => { const r = rec; close(); if (r) openRecovered(r); };
   $('#rdSave').onclick = () => { const r = rec; if (r) saveRecoveredFile(r); };
   $('#rdHost').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#rdGo').click(); });
-  $('#rdGo').focus();
+  $('#rdHost').focus(); $('#rdHost').select();
 }
 function recoveredMark(r) {
   return { host: r.host, at: new Date().toISOString(), savedAt: r.savedAt, matches: r.crc === (r.info.crc >>> 0), verified: null };
@@ -2295,8 +2512,8 @@ async function doPush(manual) {
   const bumpless = deviceSig !== null && layoutSig().startsWith(deviceSig);
   if (!bumpless) {
     if (!manual) { pushState = 'layout'; updatePill(); return; }
-    if (!confirm(deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
-      : 'Tags were removed, renamed or reordered, so the running values cannot be kept. Download resets all tag values and restarts timers. Continue?')) return;
+    if (!(await askConfirm('Download will reset the values', deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
+      : 'Tags were removed, renamed or reordered, so the running values cannot be kept. Download resets all tag values and restarts timers. Continue?', 'Download', true))) return;
   }
   pushBusy = true; pushState = 'pushing'; updatePill();
   try {
@@ -2340,6 +2557,7 @@ function confirmDownload() {
     m.innerHTML = `<div class="dlbox"><h3>Download to the ESP32</h3>
       <p class="small">${bytes} bytes, scan every ${esc(project.scanMs || 10)} ms. ${esc(how)}</p>
       <div class="fg"><label for="dlHost">Device address</label><input id="dlHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+      <p class="muted small" id="dlWho"></p>
       <label class="chk"><input type="checkbox" id="dlSkip"> Don't remind me again for ${mode === 'live' ? 'Online mode' : 'Edit mode'} downloads</label>
       <div class="row"><button id="dlGo" class="primary">Download</button><button id="dlNo">Cancel</button></div></div>`;
     m.classList.remove('hidden');
@@ -2348,9 +2566,13 @@ function confirmDownload() {
       if (ok) { project.deviceHost = host || project.deviceHost; persist(); }
       resolve(ok);
     };
-    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
+    // Enter is the default button, EXCEPT on a focused button: there it presses THAT button. Without the
+    // check, tabbing to Cancel and pressing Enter sent the program to the board.
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
     const go = () => { const h = $('#dlHost').value.trim() || project.deviceHost; if ($('#dlSkip').checked) dlSetSkip(true, mode); done(true, h); };
     document.addEventListener('keydown', key, true);
+    const who = () => { $('#dlWho').textContent = boardLabel($('#dlHost').value); };   // which board that address is, when the editor has met it
+    who(); $('#dlHost').addEventListener('input', who);
     $('#dlGo').onclick = go; $('#dlNo').onclick = () => done(false);
     m.onclick = (e) => { if (e.target === m) done(false); };
     $('#dlGo').focus();
@@ -2365,7 +2587,9 @@ async function libsMissingOnDevice() {
   const ids = glue.ids || [];
   if (!ids.length) return null;
   let info;
+  busyShow(`Checking which libraries ${project.deviceHost} has`);
   try { info = await dev.getInfo(project.deviceHost); } catch { return null; } // unreachable: the normal download reports it
+  finally { busyHide(); }
   const need = glue.hashes || {};
   const bad = ids.filter((id) => String(info.libs?.[id]) !== String(need[id]));
   return bad.length ? { bad, glue } : null;
@@ -2427,8 +2651,15 @@ async function ensureLibFirmware() {
   return false;
 }
 
+// One download at a time: the toolbar button is greyed while the busy panel shows, but the Controller menu item and the
+// Firmware card were not, and a second Download could start while the first was still talking to the board.
+let downloading = false;
 async function download() {
-  if (HOSTED) return fail('Download needs the local app at http://localhost:9091 to reach the ESP32');
+  if (downloading) return toast('A download is already running');
+  downloading = true;
+  try { await downloadNow(); } finally { downloading = false; }
+}
+async function downloadNow() {
   if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); tab = 'program'; return renderAll(); }
   { const rt = topRoute(); if (rt.startsWith('aota:')) { if (!(await installViaAota(rt.slice(5)))) return; } }
   if (!(await ensureLibFirmware())) return;
@@ -2492,7 +2723,7 @@ async function mqttAct(a) {
     const c = mq.cfg;
     mq.msg = `${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${warn}${spStatus(c)}`;
     renderDevice();
-  } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT (build and upload from this tab).`); }
+  } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT. Build and upload the firmware from the Firmware section of this window.`); }
 }
 
 // ---------- export ----------
@@ -2518,7 +2749,7 @@ async function buildBin(bytes, map, glue) {
     apText = netText(project.net);
   }
   const code = await exportBin(env, { 'src/embedded_program.h': embedHeader(bytes, map, project.name, apText) }, logFw);
-  if (code !== 0) { fail(`Firmware build failed (exit ${code}). See the Firmware log.`); return null; }
+  if (code !== 0) { fail(`Firmware build failed (exit ${code}). See the Firmware log in Controller Properties.`); return null; }
   return { blob: await exportBinFile(env), env };
 }
 
@@ -2544,7 +2775,6 @@ async function otaAct(a) {
     return;
   }
   if (a === 'otabuild') {
-    if (HOSTED) return fail('Upload over WiFi needs the local app at http://localhost:9091');
     if (!compileResult.ok) return consoleErrors(compileResult.errors, 'Upload stopped: the program has errors');
     helper = helper || await helperEnv();
     if (!helper) return fail('Build needs the local helper (node helper/serve.js)');
@@ -2560,7 +2790,6 @@ async function otaAct(a) {
 }
 
 async function runExport() {
-  if (HOSTED) return fail('Export needs the local app at http://localhost:9091');
   if (!compileResult.ok) return consoleErrors(compileResult.errors, 'Export stopped: the program has errors');
   helper = helper || await helperEnv();
   if (!helper) return fail('Export needs the local helper (node helper/serve.js)');
@@ -2569,8 +2798,17 @@ async function runExport() {
   try {
     const r = await buildBin(compileResult.bytes, buildMqttMap(project).text, glue);
     if (!r) return;
-    saveBlob(r.blob, `${slugName()}-${r.env}.bin`);
-    cons('info', `Saved ${slugName()}-${r.env}.bin (${r.blob.size} bytes). Send it with an OTA tool, esptool or a web flasher, or use the WiFi update card to send it to your board.`);
+    const binName = `${slugName()}-${r.env}.bin`;
+    if (window.showSaveFilePicker) {
+      try {
+        const h = await window.showSaveFilePicker({ suggestedName: binName, types: [{ description: 'Firmware binary', accept: { 'application/octet-stream': ['.bin'] } }] });
+        const w = await h.createWritable(); await w.write(r.blob); await w.close();
+        cons('info', `Saved ${h.name} (${r.blob.size} bytes). Send it with an OTA tool, esptool or a web flasher, or use the WiFi update card to send it to your board.`);
+      } catch (e) { if (e.name !== 'AbortError') fail('Could not save: ' + e.message); }
+    } else {
+      saveBlob(r.blob, binName);
+      cons('info', `Saved ${binName} (${r.blob.size} bytes). Send it with an OTA tool, esptool or a web flasher, or use the WiFi update card to send it to your board.`);
+    }
   } catch (e) { fail('Export failed: ' + e.message); }
 }
 
@@ -2681,7 +2919,7 @@ async function installLibFiles(man) {
   const files = man.files || {};
   if (!Object.keys(files).length) return;
   const where = libDir();
-  if (HOSTED || !helper || !where) {
+  if (!helper || !where) {
     cons('warn', `${libFilesSummary(files)}: the files travel in the project and are written into the firmware lib folder the first time you build with the local app.`);
     return;
   }
@@ -2691,7 +2929,7 @@ async function installLibFiles(man) {
     return;
   }
   const list = Object.keys(files).sort().map((f) => '  ' + f).join('\n');
-  if (!confirm(`This manifest brings ${libFilesSummary(files)}.\n\nThey will be written into:\n${where}\n\n${list}\n\nWrite them now?`)) {
+  if (!(await askDialog({ title: 'Write the library files', text: `This manifest brings ${libFilesSummary(files)}.\n\nThey will be written into:\n${where}\n\n${list}\n\nWrite them now?`, ok: 'Write them', wide: true }))) {
     cons('warn', 'The library source files were not written. They stay in the project and the next firmware build writes them.');
     return;
   }
@@ -2706,7 +2944,7 @@ async function installLibFiles(man) {
   };
   try { done(await libApply(glue)); } catch (e) {
     if (!e.conflicts) return fail('Library files: ' + e.message);
-    if (!confirm(`${e.conflicts.join(', ')} already exists in\n${where}\nand espLadder did not put it there.\n\nOverwrite the files this manifest brings? Nothing else in that folder is touched, and there is no undo.`)) {
+    if (!(await askDialog({ title: 'A folder is already there', text: `${e.conflicts.join(', ')} already exists in\n${where}\nand espLadder did not put it there.\n\nOverwrite the files this manifest brings? Nothing else in that folder is touched, and there is no undo.`, ok: 'Overwrite', danger: true, wide: true }))) {
       cons('warn', `Left ${e.conflicts.join(', ')} alone. The library will not build until the folder is removed or the manifest uses another name.`);
       return;
     }
@@ -2734,7 +2972,6 @@ function renderLibs() {
 }
 
 async function libEnvOk() {
-  if (HOSTED) { toast('Needs the local app at http://localhost:9091'); return false; }
   helper = helper || await helperEnv();
   if (!helper) { toast('Local helper not detected'); return false; }
   return true;
@@ -2794,6 +3031,89 @@ function openSkillPopup(startId, extra) {
   };
   show();
 }
+// Help > Check for updates. The helper does the asking, the fetching and the checksum; this window only shows it.
+// An install replaces the helper under this page, so the stream simply stops: that is what success looks like.
+function openUpdatePopup() {
+  const m = $('#fwModal');
+  const info = updState || { kind: 'dev', version: '', canApply: false, auto: true, last: null };
+  const where = UPD_MANUAL[info.kind] || '';
+  m.innerHTML = `<div class="dlbox" style="max-width:620px;width:92vw"><h3>Updates</h3>
+    <p class="muted small">${info.version ? `This copy is espLadder <b>${esc(info.version)}</b>.` : 'This copy runs from the source folder.'}${where ? ' ' + esc(where) : ''}</p>
+    <div id="upResult" class="small"></div>
+    <pre id="upLog" hidden style="max-height:220px;overflow:auto;white-space:pre-wrap;font:12px ui-monospace,Menlo,Consolas,monospace"></pre>
+    <p class="small"><label><input type="checkbox" id="upAuto"> Look for updates when espLadder starts (once a day, it downloads nothing)</label></p>
+    <details class="small"><summary>Where updates come from</summary>
+      <p class="muted small">An https address, or a folder on this computer, a share or a synced folder. A folder is the way to keep new versions to yourself: point it at the <b>dist/installer</b> that <code>node tools/build_installer.mjs</code> writes, and that folder is your release channel. Nothing is uploaded anywhere.</p>
+      <div class="fg"><label for="upUrl">Look in</label><input id="upUrl" spellcheck="false" value="${esc(info.url || '')}"></div>
+      <div class="row"><button id="upSave">Save</button></div>
+      <p id="upUrlMsg" class="muted small"></p>
+    </details>
+    <div class="row"><button class="primary" id="upCheck">Check now</button><button id="upGo" hidden>Download and install</button><button id="upClose">Close</button></div></div>`;
+  m.classList.remove('hidden');
+  const say = (html) => { $('#upResult').innerHTML = html; };
+  const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
+  document.addEventListener('keydown', key, true);
+  m.onmousedown = (e) => { if (e.target === m && $('#upUrl').value.trim() === (info.url || '')) close(); };
+  $('#upClose').onclick = close;
+  $('#upUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#upSave').click(); } });
+  $('#upAuto').checked = info.auto !== false;
+  $('#upSave').onclick = async () => {
+    const want = $('#upUrl').value.trim();
+    $('#upSave').disabled = true;
+    try {
+      const saved = await setUpdateSource(want);
+      info.url = saved;
+      if (updState) { updState.url = saved; updState.last = null; }
+      $('#upUrlMsg').className = 'muted small';
+      $('#upUrlMsg').textContent = 'Saved. Press Check now to look there.';
+      say('');
+      $('#upGo').hidden = true;
+    } catch (err) {
+      $('#upUrlMsg').className = 'warn small';
+      $('#upUrlMsg').textContent = String(err.message || err);
+    }
+    $('#upSave').disabled = false;
+  };
+  $('#upAuto').onchange = async (e) => { try { await setAutoCheck(e.target.checked); } catch (err) { toast(String(err.message || err)); e.target.checked = !e.target.checked; } };
+
+  let found = null;
+  const show = (r) => {
+    found = r;
+    if (!r.newer) {
+      say(r.current ? `<p>You have the newest version (${esc(r.latest)}).</p>`
+        : `<p>The newest version there is <b>${esc(r.latest)}</b>. This copy runs from the source folder, so there is no version to compare it with.</p>`);
+      $('#upGo').hidden = true; return;
+    }
+    const mb = r.file && r.file.size ? ` (${(r.file.size / 1048576).toFixed(1)} MB)` : '';
+    const notes = r.notes ? `<p class="muted small" style="white-space:pre-wrap">${esc(r.notes)}</p>` : '';
+    const link = r.notesUrl ? ` <a href="${esc(r.notesUrl)}" target="_blank" rel="noreferrer">Release notes</a>` : '';
+    if (r.canApply) say(`<p><b>espLadder ${esc(r.latest)} is available${mb}.</b>${link}</p>${notes}<p class="muted small">Your project is kept and your firmware folder, libraries and boards are kept. espLadder closes and opens again on the new version.</p>`);
+    else if (r.file) say(`<p><b>espLadder ${esc(r.latest)} is available${mb}.</b>${link}</p>${notes}<p><a href="${esc(r.file.url)}">Download it</a></p><p class="muted small">${esc(where)}</p>`);
+    else say(`<p><b>espLadder ${esc(r.latest)} is available.</b>${link}</p>${notes}<p class="muted small">That release has no download for this kind of copy.</p>`);
+    $('#upGo').hidden = !r.canApply;
+  };
+  if (info.last) show(info.last);
+
+  $('#upCheck').onclick = async () => {
+    $('#upCheck').disabled = true;
+    say('<p class="muted">Asking...</p>');
+    try { const r = await updateCheck(); updState = { ...info, last: r.newer ? r : null }; show(r); }
+    catch (e) { say(`<p class="warn">Could not check for updates: ${esc(String(e.message || e))}</p>`); }
+    $('#upCheck').disabled = false;
+  };
+  $('#upGo').onclick = async () => {
+    if (!found || !found.canApply) return;
+    if (!(await askConfirm(`Install espLadder ${found.latest}`, 'espLadder closes and opens again by itself. Your project, firmware folder, libraries and boards are kept.', 'Install'))) return;
+    $('#upGo').disabled = true; $('#upCheck').disabled = true; $('#upAuto').disabled = true;
+    const log = $('#upLog');
+    log.hidden = false; log.textContent = '';
+    cons('info', `Installing espLadder ${found.latest}.`);
+    const code = await updateApply((t) => { log.textContent += t; log.scrollTop = log.scrollHeight; });
+    if (code === 0) say('<p>The installer is running. This window stops working in a moment and espLadder opens again.</p>');
+    else { say('<p class="warn">The update did not finish. The reason is in the log below.</p>'); $('#upGo').disabled = false; $('#upCheck').disabled = false; $('#upAuto').disabled = false; }
+  };
+}
 function openAddBoard() {
   const m = $('#fwModal');
   m.innerHTML = `<div class="dlbox" style="max-width:640px;width:92vw"><h3>Add a board</h3>
@@ -2805,7 +3125,7 @@ function openAddBoard() {
   const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
   const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
   document.addEventListener('keydown', key, true);
-  m.onmousedown = (e) => { if (e.target === m) close(); };
+  m.onmousedown = (e) => { if (e.target === m && !$('#abText').value.trim()) close(); };  // pasted AI output is not thrown away by a stray click
   $('#abClose').onclick = close;
   $('#abSkill').onclick = (e) => { e.preventDefault(); close(); openSkillPopup('espladder-board-definition'); };
   $('#abAdd').onclick = () => {
@@ -2856,6 +3176,7 @@ function openAddLibrary() {
   m.onmousedown = (e) => { if (e.target === m) close(); };
   $('#alClose').onclick = close;
   $('#alSearch').addEventListener('input', (e) => draw(e.target.value));
+  $('#alSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#alRows button.primary[data-al]')?.click(); } });  // Enter adds the first match
   m.onclick = (e) => {
     const b = e.target.closest('[data-al]'); if (!b) return;
     const id = b.dataset.al;
@@ -2873,11 +3194,12 @@ function libShowManifest(i) {
   const man = getManifest(project, project.libs[i].id);
   $('#manbox').classList.remove('hidden'); $('#manText').value = JSON.stringify(man, null, 2);
 }
-function libRemove(i) {
+async function libRemove(i) {
   const name = project.libs[i].name;
   const used = []; const walk = (els) => els.forEach((x) => { if (x.t === 'LIB' && x.lib === name) used.push(1); if (Array.isArray(x.legs)) x.legs.forEach(walk); if (Array.isArray(x.elements)) walk(x.elements); });
   project.programs.forEach((pg) => pg.rungs.forEach((r) => walk(r.elements)));
-  if (used.length && !confirm(`${name} is used by ${used.length} instruction(s). Remove anyway? They will show errors.`)) return;
+  if (used.length && !(await askConfirm(`Remove ${name}`, `${name} is used by ${used.length} instruction${used.length === 1 ? '' : 's'}. Remove it anyway? They will show errors.`, 'Remove', true))) return;
+  if (!project.libs[i] || project.libs[i].name !== name) return;      // the list changed while the question was open
   snap(); project.libs.splice(i, 1); changed();
 }
 
@@ -3055,7 +3377,7 @@ function renderAll() {
   syncTop();
   syncLists();
   if (tab === 'program') renderProgram();
-  else if (tab === 'tags') renderTags();
+  else if (tab === 'tags') { if (!keepTagsDom) renderTags(); }
   else if (tab === 'forces') renderForces();
   else if (tab === 'xref') renderXref();
   else if (tab === 'trend') trendUI.render();
@@ -3097,7 +3419,6 @@ const simHooks = { libCall: (i, f, a) => simLibCall(i, f, a) };
 function setMode(m) {
   stopTimers(); trendUI.reset(); liveProg = null;
   if (m !== 'sim') oledRemove(); else { oled.size = 0; oled.contrast = 255; }
-  if (m === 'live' && HOSTED) { toast('Online mode needs the local app at http://localhost:9091'); m = 'edit'; }
   if (m === 'sim') {
     if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Cannot simulate: the program has errors'); m = 'edit'; }
     else {
@@ -3139,53 +3460,53 @@ function setMode(m) {
   renderAll();
 }
 
-// Hosted pages cannot trigger downloads, so Save and Open work through a text box there.
-function showJsonBox() {
-  let box = $('#jsonbox');
-  if (!box) {
-    box = document.createElement('div');
-    box.id = 'jsonbox';
-    box.className = 'card jsonbox';
-    box.innerHTML = '<h3>Project file</h3><p class="muted small">Copy this text to keep your project, or paste a saved project here and load it.</p><textarea id="jsonText" spellcheck="false"></textarea><div class="row"><button id="jsonCopy">Copy</button><button id="jsonLoad" class="primary">Load from text</button><button id="jsonClose">Close</button></div>';
-    $('main').prepend(box);
-    $('#jsonClose').addEventListener('click', () => box.remove());
-    $('#jsonCopy').addEventListener('click', async () => {
-      const t = $('#jsonText');
-      try { await navigator.clipboard.writeText(t.value); toast('Copied'); } catch { t.select(); toast('Press Ctrl+C to copy'); }
-    });
-    $('#jsonLoad').addEventListener('click', () => { if (loadText($('#jsonText').value)) box.remove(); });
-  }
-  $('#jsonText').value = JSON.stringify(project, null, 2);
-}
-
 
 // ---------- File menu ----------
-function renameProject() {
-  const n = prompt('Project name', project.name || '');
+async function renameProject() {
+  const n = await askDialog({ title: 'Rename project', input: { label: 'Project name', value: project.name || '' }, ok: 'Rename' });
   if (n === null) return;
   snap(); project.name = n.trim() || 'New project'; persist(); renderAll();
 }
-function newProjectFile() {
-  if (!confirm('Start a new project? Unsaved changes in the current one are lost (Undo can bring them back).')) return;
-  snap(); project = emptyProject(board()); sel = null; tab = 'program'; changed(); toast('New project');
+async function newProjectFile() {
+  if (!(await askConfirm('New project', 'Start a new project? Unsaved changes in the current one are lost (Undo can bring them back).', 'New project'))) return;
+  snap(); project = emptyProject(board()); sel = null; tab = 'program'; fileHandle = null; changed(); toast('New project');
+}
+// The file the project was last opened from or saved to. Save writes back to it, like any desktop program;
+// browsers without the file picker fall back to a download.
+let fileHandle = null;
+const FILE_TYPES = [{ description: 'Ladder project', accept: { 'application/json': ['.json'] } }];
+const projectFileBase = () => (project.name || 'project').replace(/[^\w.-]+/g, '_') + (project.recovered ? '-recovered' : '');
+async function openProjectFile() {
+  if (!window.showOpenFilePicker) return $('#fileIn').click();
+  try {
+    const [h] = await window.showOpenFilePicker({ types: FILE_TYPES });
+    if (loadText(await (await h.getFile()).text())) fileHandle = h;
+  } catch (e) { if (e.name !== 'AbortError') toast('Could not open: ' + e.message); }
+}
+async function saveFile() {
+  if (!fileHandle) return window.showSaveFilePicker ? saveAsFile() : downloadProject();
+  try {
+    const w = await fileHandle.createWritable(); await w.write(JSON.stringify(project, null, 2)); await w.close();
+    toast('Saved ' + fileHandle.name);
+  } catch (e) { toast('Could not save: ' + e.message); }
 }
 async function saveAsFile() {
-  if (HOSTED) return showJsonBox();
-  const base = (project.name || 'project').replace(/[^\w.-]+/g, '_') + (project.recovered ? '-recovered' : '');
+  const base = projectFileBase();
   const text = JSON.stringify(project, null, 2);
   if (window.showSaveFilePicker) {
     try {
-      const h = await window.showSaveFilePicker({ suggestedName: `${base}.ladder.json`, types: [{ description: 'Ladder project', accept: { 'application/json': ['.json'] } }] });
+      const h = await window.showSaveFilePicker({ suggestedName: `${base}.ladder.json`, types: FILE_TYPES });
       const w = await h.createWritable(); await w.write(text); await w.close();
+      fileHandle = h;
       // a recovered project keeps its own name: the '-recovered' in the file name is only there so it cannot replace the original file
       const nm = h.name.replace(/\.ladder\.json$|\.json$/i, '');
       project.name = (project.recovered ? nm.replace(/-recovered$/, '') : nm) || project.name; persist(); renderAll(); toast('Saved ' + h.name);
     } catch (e) { if (e.name !== 'AbortError') toast('Could not save: ' + e.message); }
     return;
   }
-  const n = prompt('Save as (file name)', base);
+  const n = await askDialog({ title: 'Save as', input: { label: 'File name', value: base }, ok: 'Save' });
   if (n === null || !n.trim()) return;
-  project.name = n.trim(); persist(); renderAll(); saveFile();
+  project.name = n.trim(); persist(); renderAll(); downloadProject();
 }
 const themeNow = () => document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 const themeApply = (t) => { document.documentElement.dataset.theme = t; };
@@ -3241,19 +3562,70 @@ function openPrefs() {
 // the menus name them too, with their shortcuts.
 const menuAt = (id, items) => menuUnder($(id), items);
 // Row menus in tables and cards use this: the menu hangs under the button that opened it.
-function menuUnder(el, items) { if (!el) return; const r = el.getBoundingClientRect(); openMenu(items, r.left, r.bottom + 4); }
+function menuUnder(el, items) {
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  openMenu(items, r.left, r.bottom + 4);
+  if (el.closest('.menubar')) { barOwner = el; el.classList.add('open'); }
+}
+// The menu bar behaves like one: once a menu is open, moving onto another title opens that one; a click on the
+// open title closes it; arrow keys move through the items and across the bar; Tab and Escape close it.
+const BAR = { btnFile: () => openFileMenu(), btnEdit: () => openEditMenu(), btnView: () => openViewMenu(), btnInsert: () => openInsertMenu(), btnCtl: () => openControllerMenu(), btnHelp: () => openHelpMenu() };
+function openBar(btn, viaKey) {
+  BAR[btn.id]();
+  if (viaKey) menuEls[0]?.querySelector('button:not(:disabled)')?.focus();
+}
+function initMenuBar() {
+  const bar = [...document.querySelectorAll('.menubar button')];
+  for (const b of bar) {
+    b.addEventListener('click', (e) => {
+      if (barToggle === b) { barToggle = null; return; }          // the pointerdown just closed it: this click is the "close" half
+      barToggle = null;
+      if (barOwner === b && e.detail === 0) { closeMenu(); return; }
+      openBar(b, e.detail === 0);
+    });
+    b.addEventListener('pointerover', () => { if (barOwner && barOwner !== b) openBar(b, false); });
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.ctxmenu')) return;
+    const b = e.target.closest('.menubar button');
+    barToggle = b && b === barOwner ? b : null;
+    closeMenu();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (!menuEls.length) return;
+    const m = menuEls[menuEls.length - 1];
+    const list = [...m.querySelectorAll('button:not(:disabled)')];
+    const i = list.indexOf(document.activeElement);
+    const k = e.key;
+    const stop = () => { e.preventDefault(); e.stopPropagation(); };
+    if (k === 'ArrowDown' || k === 'ArrowUp') { stop(); if (list.length) list[i < 0 ? (k === 'ArrowDown' ? 0 : list.length - 1) : (i + (k === 'ArrowDown' ? 1 : -1) + list.length) % list.length].focus(); }
+    else if (k === 'Home' || k === 'End') { stop(); if (list.length) list[k === 'Home' ? 0 : list.length - 1].focus(); }
+    else if (k === 'ArrowRight') {
+      stop();
+      const cur = document.activeElement;
+      if (cur && m.contains(cur) && cur.classList.contains('hassub')) cur.click();
+      else if (barOwner) { const n = bar[(bar.indexOf(barOwner) + 1) % bar.length]; openBar(n, true); }
+    } else if (k === 'ArrowLeft') {
+      stop();
+      if (menuEls.length > 1) { const depth = menuEls.length - 1, of = m.dataset.of; closeMenu(depth); menuEls[depth - 1].querySelector(`button[data-i="${of}"]`)?.focus(); }
+      else if (barOwner) { const n = bar[(bar.indexOf(barOwner) - 1 + bar.length) % bar.length]; openBar(n, true); }
+    } else if (k === 'Tab') { stop(); const o = barOwner; closeMenu(); if (o) o.focus(); }
+    else if (k === 'Escape') { stop(); const o = barOwner; if (menuEls.length > 1) { const depth = menuEls.length - 1, of = m.dataset.of; closeMenu(depth); menuEls[depth - 1].querySelector(`button[data-i="${of}"]`)?.focus(); } else { closeMenu(); if (o) o.focus(); } }
+  }, true);
+}
 
 function openFileMenu() {
   menuAt('#btnFile', [
     { label: 'New project', fn: newProjectFile },
-    { label: 'Open...', fn: () => (HOSTED ? showJsonBox() : $('#fileIn').click()) },
-    { label: 'Save (Ctrl+S)', fn: saveFile },
-    { label: 'Save As...', fn: saveAsFile },
+    { label: 'Open...', key: 'Ctrl+O', fn: openProjectFile },
+    { label: 'Save', key: 'Ctrl+S', fn: saveFile },
+    { label: 'Save As...', key: 'Ctrl+Shift+S', fn: saveAsFile },
     { sep: true },
     { label: 'Import and Export', sub: [
-      { label: 'Import a project file...', fn: () => (HOSTED ? showJsonBox() : $('#fileIn').click()) },
+      { label: 'Import a project file...', fn: openProjectFile },
       { label: 'Export the project to a file...', fn: saveAsFile },
-      { label: 'Export firmware .bin...', fn: () => openSection('Export'), disabled: HOSTED },
+      { label: 'Export firmware .bin...', fn: () => openSection('Export') },
     ] },
     { sep: true },
     { label: 'Rename project...', fn: renameProject },
@@ -3268,16 +3640,17 @@ function openEditMenu() {
   const n = rungSel ? Math.abs(sel.b - sel.a) + 1 : 0;
   const many = n > 1 ? 's' : '';
   menuAt('#btnEdit', [
-    { label: 'Undo (Ctrl+Z)', fn: () => undo(false), disabled: !undoStack.length },
-    { label: 'Redo (Ctrl+Y)', fn: () => undo(true), disabled: !redoStack.length },
+    { label: 'Undo', key: 'Ctrl+Z', fn: () => undo(false), disabled: !undoStack.length },
+    { label: 'Redo', key: 'Ctrl+Y', fn: () => undo(true), disabled: !redoStack.length },
     { sep: true },
-    { label: `Cut rung${many}`, fn: () => copyRungs(true), disabled: !ed() || !rungSel },
-    { label: `Copy rung${many}`, fn: () => copyRungs(false), disabled: !ed() || !rungSel },
-    { label: 'Paste rungs below', fn: pasteRungs, disabled: !ed() || !rungClip.length || !rungSel },
-    { label: `Delete rung${many}`, fn: deleteRungs, disabled: !ed() || !rungSel, danger: true },
+    { label: rungSel ? `Cut rung${many}` : 'Cut instruction', key: 'Ctrl+X', fn: () => (rungSel ? copyRungs(true) : copyEl(true)), disabled: !ed() || !(rungSel || elSel) },
+    { label: rungSel ? `Copy rung${many}` : 'Copy instruction', key: 'Ctrl+C', fn: () => (rungSel ? copyRungs(false) : copyEl(false)), disabled: !ed() || !(rungSel || elSel) },
+    { label: elClip ? 'Paste instruction' : 'Paste rungs below', key: 'Ctrl+V', fn: elClip ? pasteEl : pasteRungs, disabled: !ed() || (elClip ? !sel : !rungClip.length || !rungSel) },
+    { label: `Delete rung${many}`, key: 'Del', fn: deleteRungs, disabled: !ed() || !rungSel, danger: true },
     { sep: true },
-    { label: 'Delete instruction', fn: deleteSelected, disabled: !ed() || !elSel, danger: true },
+    { label: 'Delete instruction', key: 'Del', fn: deleteSelected, disabled: !ed() || !elSel, danger: true },
     { sep: true },
+    { label: 'Select all rungs', key: 'Ctrl+A', fn: () => { sel = { kind: 'rung', a: 0, b: project.rungs.length - 1 }; renderAll(); }, disabled: !ed() || tab !== 'program' },
     { label: 'Select the whole rung', fn: () => { if (sel && sel.path) { sel = { kind: 'rung', a: +sel.path.slice(1).split('.')[0], b: +sel.path.slice(1).split('.')[0] }; renderAll(); } }, disabled: !elSel },
   ]);
 }
@@ -3289,7 +3662,7 @@ function openViewMenu() {
   menuAt('#btnView', [
     go('program'), go('tags'), go('forces'), go('xref'), go('trend'), go('libs'),
     { sep: true },
-    { label: 'Console (Ctrl+`)', check: con.open, fn: () => { con.open = !con.open; renderConsole(); armConsoleHide(); } },
+    { label: 'Console', key: 'Ctrl+`', check: con.open, fn: () => { con.open = !con.open; renderConsole(); armConsoleHide(); } },
     { sep: true },
     { label: 'Day', check: !dark, fn: () => setTheme('light') },
     { label: 'Night', check: dark, fn: () => setTheme('dark') },
@@ -3310,18 +3683,19 @@ function libraryItems() {
     items.push({ label: `${esc(manName(man))} <span class="muted">${esc(names.join(', '))}</span>`,
       sub: man.functions.map((f) => ({ label: `${esc(f.name)}&nbsp; <span class="muted">${esc(f.label || '')}</span>`, fn: () => insertInstr('LIB', newLibElement(inst, f)), dr: { type: 'LIB', mk: () => newLibElement(inst, f), name: f.name } })) });
   }
-  if (!items.length) items.push({ label: 'No libraries yet. Open the Libraries tab to add one.', fn: () => goTab('libs') });
+  if (!items.length) items.push({ label: 'No libraries yet. Open Library Manager to add one.', fn: () => goTab('libs') });
   return items;
 }
 // The instruction list. The group families are submenus, so the menu stays short enough to read.
 function insertItems(withCommon) {
   const on = ed() && tab === 'program';
-  const one = (t) => ({ label: `<b>${t}</b>&nbsp; ${INSTR_NAMES[t]}`, fn: () => insertInstr(t), dr: { type: t }, disabled: !on });
+  const KEYS = { XIC: 'I', XIO: 'N', OTE: 'E', OTL: 'L', OTU: 'U' };   // the letter that inserts it (see the key handler)
+  const one = (t) => ({ label: `<b>${t}</b>&nbsp; ${INSTR_NAMES[t]}`, key: KEYS[t], fn: () => insertInstr(t), dr: { type: t }, disabled: !on });
   const group = (g) => ({ label: g[0].toUpperCase() + g.slice(1), disabled: !on, sub: GROUPS[g].map(one) });
   const items = [];
   if (withCommon) {
     items.push({ label: '<b>Rung</b>&nbsp; add a rung', fn: () => insertInstr('RUNG'), dr: { type: 'RUNG' }, disabled: !on });
-    items.push({ label: '<b>BR</b>&nbsp; Branch', fn: () => insertInstr('BR'), dr: { type: 'BR' }, disabled: !on });
+    items.push({ label: '<b>BR</b>&nbsp; Branch', key: 'B', fn: () => insertInstr('BR'), dr: { type: 'BR' }, disabled: !on });
     items.push({ sep: true });
     for (const t of ['XIC', 'XIO', 'OTE', 'OTL', 'OTU']) items.push(one(t));
     items.push({ sep: true });
@@ -3337,23 +3711,23 @@ function openControllerMenu() {
   const m = (v, label) => ({ label, check: mode === v, fn: () => { $('#modeSeg').value = v; setMode(v); } });
   const nForced = forceArr(project).length;
   menuAt('#btnCtl', [
-    { label: 'Download', fn: download, disabled: HOSTED },
-    { label: 'Run', fn: () => runStop(true), disabled: HOSTED },
-    { label: 'Stop', fn: () => runStop(false), disabled: HOSTED, danger: true },
+    { label: 'Download', fn: download },
+    { label: 'Run', fn: () => runStop(true) },
+    { label: 'Stop', fn: () => runStop(false), danger: true },
     { sep: true },
     m('edit', 'Edit mode'), m('sim', 'Simulate'), m('live', 'Online'),
     { sep: true },
-    { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); }, disabled: HOSTED },
-    { label: 'Read program from controller...', fn: readFromController, disabled: HOSTED },
+    { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); } },
+    { label: 'Read program from controller...', fn: readFromController },
     { sep: true },
-    { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => setForcesOn(!forcesOn(project)), disabled: !nForced },
+    { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => toggleForces(!forcesOn(project)), disabled: !nForced },
     { label: 'Force list...', fn: () => goTab('forces') },
-    { label: 'Remove all forces', fn: () => { if (nForced && confirm(`Remove all ${nForced} forces?`)) { snap(); clearAllForces(project); forceChanged('All forces removed'); } }, disabled: !nForced, danger: true },
+    { label: 'Remove all forces', fn: removeAllForces, disabled: !nForced, danger: true },
     { sep: true },
     { label: 'Properties...', fn: openDevice },
-    { label: 'Network settings...', fn: () => openSection('Network'), disabled: HOSTED },
-    { label: 'Firmware: build and upload...', fn: () => openSection('Firmware (build and flash)'), disabled: HOSTED },
-    { label: 'Export firmware .bin...', fn: () => openSection('Export'), disabled: HOSTED },
+    { label: 'Network settings...', fn: () => openSection('Network') },
+    { label: 'Firmware: build and upload...', fn: () => openSection('Firmware (build and flash)') },
+    { label: 'Export firmware .bin...', fn: () => openSection('Export') },
   ]);
 }
 
@@ -3363,23 +3737,21 @@ function openHelpMenu() {
     { label: 'Help topics', fn: () => openHelp() },
     { sep: true },
     { label: 'Skills for your AI...', fn: () => openSkillPopup('espladder-program-writer') },
+    { label: updateMenuLabel(updState), fn: openUpdatePopup, disabled: !helper },
   ]);
 }
 
-function saveFile() {
-  if (HOSTED) return showJsonBox();
-  const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `${project.name.replace(/[^\w.-]+/g, '_') || 'project'}${project.recovered ? '-recovered' : ''}.ladder.json`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+// Browsers without a file picker (Firefox, Safari) can only download: every Save makes a new file, so say where it went.
+function downloadProject() {
+  const name = `${projectFileBase()}.ladder.json`;
+  saveBlob(new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }), name);
+  toast(`Saved ${name} to your downloads folder`);
 }
 function loadText(text) {
   try {
     const p = JSON.parse(text);
     if (p.format !== 'esp32-ladder' || !(Array.isArray(p.rungs) || Array.isArray(p.programs)) || !Array.isArray(p.tags)) throw new Error('not a ladder project');
-    snap(); project = adopt(p); project.libs = project.libs || []; sel = null; changed();
+    snap(); project = adopt(p); project.libs = project.libs || []; sel = null; fileHandle = null; changed();
     toast('Project loaded');
     return true;
   } catch (e) { toast('Could not open that project: ' + e.message); return false; }
@@ -3433,7 +3805,7 @@ function miniPrompt(x, y, title, value, cb, isNumber) {
   const inp = d.querySelector('input');
   let done = false;
   const close = (ok) => { if (done) return; done = true; document.removeEventListener('pointerdown', away, true); d.remove(); if (ok) cb(inp.value.trim()); };
-  const away = (ev) => { if (!d.contains(ev.target)) close(false); };
+  const away = (ev) => { if (!d.contains(ev.target)) close(true); };    // clicking away keeps what was typed, like the in place editors
   d.addEventListener('click', (ev) => { if (ev.target.dataset.a === 'ok') close(true); });
   d.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); close(true); } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(false); } });
   document.body.appendChild(d);
@@ -3519,7 +3891,7 @@ function openParamDialog(path) {
       node.textContent = msg;
     }
     const pre = d.querySelector('[data-f="@preset"]');
-    if (pre) { const t = tagByName(project, (el.tag || '').trim()); const ok = t && ['TIMER', 'COUNTER'].includes(t.type); pre.disabled = !ok; if (ok && document.activeElement !== pre) pre.value = t.preset ?? 0; }
+    if (pre) { const t = tagByName(project, (el.tag || '').trim()); const ok = t && ['TIMER', 'COUNTER'].includes(t.type); pre.readOnly = !ok; pre.title = ok ? '' : 'Name the timer or counter tag first'; if (ok && document.activeElement !== pre) pre.value = t.preset ?? 0; }
   };
   const draw = () => {
     const rows = fieldsOf().map((f) => {
@@ -3543,6 +3915,7 @@ function openParamDialog(path) {
   draw();
   d.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 270))}px`;
   let closed = false;
+  const madeHere = new Set();   // tags this popup created, so retyping the name can take them back
   const close = () => { if (closed) return; closed = true; document.removeEventListener('pointerdown', away, true); d.remove(); renderAll(); };
   const away = (ev) => { if (!d.contains(ev.target) && !ev.target.closest('#tagsug') && !ev.target.closest('#dlgsug')) close(); };
   d.addEventListener('input', (e) => { // live hints while typing
@@ -3594,14 +3967,16 @@ function openParamDialog(path) {
     else {
       const v = e.target.value.trim();
       el[f] = v;
+      // a tag this popup made a moment ago that nothing uses any more (the name was retyped) does not stay behind
+      for (const nm of [...madeHere]) if (!xrefUses(nm).length) { const ix = project.tags.findIndex((x) => x.name === nm); if (ix >= 0) project.tags.splice(ix, 1); madeHere.delete(nm); }
       const mk = ensureTagFor(f, v);
       if (mk && f === 'tag') {
         const type = TIMERS.includes(el.t) || el.t === 'RES' ? 'TIMER' : COUNTERS.includes(el.t) ? 'COUNTER' : 'BOOL';
-        project.tags.push({ ...newTag(project, 'memory', type), name: mk });
+        project.tags.push({ ...newTag(project, 'memory', type), name: mk }); madeHere.add(mk);
         toast(`Created ${type.toLowerCase()} tag ${mk}`);
       } else if (mk && f === 'dest' && !/^[+-]?[\d.]/.test(v) && !v.includes('.')) {
-        project.tags.push({ ...newTag(project, 'memory', 'INT'), name: mk });
-        toast(`Created integer tag ${mk}. Change its type in the Tags tab if it should be a real.`);
+        project.tags.push({ ...newTag(project, 'memory', 'INT'), name: mk }); madeHere.add(mk);
+        toast(`Created integer tag ${mk}. Change its type in Controller Tags if it should be a real.`);
       }
     }
     changed();
@@ -3615,7 +3990,8 @@ function openParamDialog(path) {
   document.body.appendChild(d);
   d.style.top = `${Math.max(8, Math.min(r.bottom + 6, window.innerHeight - d.offsetHeight - 10))}px`;
   setTimeout(() => document.addEventListener('pointerdown', away, true));
-  (d.querySelector('input:not([data-f="@preset"]), select') || d).focus();
+  // the first field you need: the tag (or first operand), not the instruction name you almost never change
+  (d.querySelector('[data-f="tag"], [data-f="a"], [data-f="prog"], [data-f="lib"]') || d.querySelector('input:not([data-f="t"]):not([data-f="@preset"]), select') || d.querySelector('input, select') || d).focus();
 }
 
 // ---------- programs (files) ----------
@@ -3628,16 +4004,16 @@ function renderSide() {
   $('#taskName').innerHTML = `Main Task <small>scan ${esc(project.scanMs || 10)} ms</small>`;
   $('#taskName').title = 'Right-click to set the scan time';
   const libs = project.libs || [];
-  $('#treeLibs').innerHTML = libs.length ? libs.map((l, i) => `<div class="treeitem link" data-go="libview" data-lib="${i}" title="Open ${esc(l.name)}: settings, functions and the library code">${esc(l.name)} <small>${esc(l.id)}</small></div>`).join('') : '<div class="treeitem">none added</div>';
+  $('#treeLibs').innerHTML = libs.length ? libs.map((l, i) => `<div class="treeitem link" role="button" tabindex="0" data-go="libview" data-lib="${i}" title="Open ${esc(l.name)}: settings, functions and the library code">${esc(l.name)} <small>${esc(l.id)}</small></div>`).join('') : '<div class="treeitem">none added</div>';
   const phys = project.tags.filter((t) => (t.type || 'BOOL') === 'BOOL' && t.kind !== 'memory');
-  const row = (t) => `<div class="treeitem link" data-go="tags" title="${esc(t.kind)} on GPIO ${esc(t.pin)}">${esc(t.name)} <small>GPIO ${esc(t.pin)}</small></div>`;
+  const row = (t) => `<div class="treeitem link" role="button" tabindex="0" data-go="tags" title="${esc(t.kind)} on GPIO ${esc(t.pin)}">${esc(t.name)} <small>GPIO ${esc(t.pin)}</small></div>`;
   const ins = phys.filter((t) => t.kind === 'input'), outs = phys.filter((t) => t.kind === 'output');
   $('#treeIO').innerHTML = `<div class="treegrp board" title="${esc(b.name)}">${esc(b.name)}</div><div class="treegrp">Inputs (${ins.length})</div>${ins.map(row).join('')}<div class="treegrp">Outputs (${outs.length})</div>${outs.map(row).join('')}`;
 }
 function renderProgBar() {
   const bar = $('#progbar');
   if (!bar) return;
-  bar.innerHTML = project.programs.map((p, i) => `<span class="progchip ${i === project.active ? 'active' : ''} ${p.mode === 'off' ? 'off' : ''}" data-pi="${i}" title="${esc(progTitle(p))}"><span>${esc(p.name)}</span><small class="pt"></small></span>`).join('') +
+  bar.innerHTML = project.programs.map((p, i) => `<span role="button" tabindex="0" class="progchip ${i === project.active ? 'active' : ''} ${p.mode === 'off' ? 'off' : ''}" data-pi="${i}" title="${esc(progTitle(p))}"><span>${esc(p.name)}</span><small class="pt"></small></span>`).join('') +
     (ed() ? '<button class="mini" data-act="addprog" title="Add a program">+ Program</button>' : '');
   updateProgTimes();
 }
@@ -3726,7 +4102,11 @@ function onProgBarMenu(e) {
     { label: 'Move left', fn: () => swap(i, i - 1), disabled: i === 0 },
     { label: 'Move right', fn: () => swap(i, i + 1), disabled: i === project.programs.length - 1 },
     { sep: true },
-    { label: 'Delete program', fn: () => { snap(); project.programs.splice(i, 1); project.active = Math.max(0, Math.min(project.active - (i < project.active ? 1 : 0), project.programs.length - 1)); sel = null; changed(); toast(`Deleted ${p.name}. Any JSR that called it now shows an error.`); }, danger: true, disabled: project.programs.length < 2 },
+    { label: 'Delete program', fn: async () => {
+      const n = p.rungs.filter((r) => r.elements.length).length;
+      if (n && !(await askConfirm(`Delete ${p.name}`, `${p.name} has ${n} rung${n === 1 ? '' : 's'} with instructions in ${n === 1 ? 'it' : 'them'}. Delete the program? Ctrl+Z brings it back.`, 'Delete', true))) return;
+      if (project.programs[i] !== p) return;
+      snap(); project.programs.splice(i, 1); project.active = Math.max(0, Math.min(project.active - (i < project.active ? 1 : 0), project.programs.length - 1)); sel = null; changed(); toast(`Deleted ${p.name}. Any JSR that called it now shows an error.`); }, danger: true, disabled: project.programs.length < 2 },
   ], x, y);
 }
 
@@ -3744,14 +4124,9 @@ async function init() {
   libView = createLibView({ $, esc, getProject: () => project, getManifest, getLibDir: libDir, onRename: (ix, v) => renameInstance(ix, v), onSetting: (ix, name, v) => { snap(); project.libs[ix].settings[name] = Number.isFinite(v) ? v : 0; changed(); } });
   $('#propNav').addEventListener('click', (e) => { const b = e.target.closest('button[data-sec]'); if (b) { propSec = b.dataset.sec; propLayout(); } });
   $('#projName').addEventListener('click', renameProject);
-  $('#btnFile').addEventListener('click', openFileMenu);
+  initMenuBar();
   $('#recBanner').addEventListener('click', (e) => { if (e.target.closest('#recOk')) { snap(); delete project.recovered; persist(); renderAll(); } });
-  $('#btnEdit').addEventListener('click', openEditMenu);
-  $('#btnView').addEventListener('click', openViewMenu);
-  $('#btnInsert').addEventListener('click', openInsertMenu);
-  $('#btnCtl').addEventListener('click', openControllerMenu);
-  $('#btnHelp').addEventListener('click', openHelpMenu);
-  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check pin assignments in the Tags tab.'); });
+  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check the pin assignments in Controller Tags.'); });
   $('#btnAddBoard').addEventListener('click', openAddBoard);
   $('#btnBoardSkill').addEventListener('click', () => openSkillPopup('espladder-board-definition'));
   $('#modeSeg').addEventListener('change', (e) => setMode(e.target.value));
@@ -3778,8 +4153,12 @@ async function init() {
     }
     if (v === '__addr') {
       e.target.value = portKeep;
-      const a = (prompt('Device address (IP or name)', project.deviceHost) || '').trim();
-      if (a) { portKeep = /^\d+\.\d+\.\d+\.\d+$/.test(a) ? 'wifi:' + a : ''; await pickDevice(a); drawPortList(); }
+      const a = ((await askDialog({ title: 'Device address', input: { label: 'IP address or name', value: project.deviceHost }, ok: 'Use this address' })) || '').trim();
+      if (a) {
+        portKeep = 'wifi:' + a; project.deviceHost = a; persist();
+        const show = () => { drawPortList(); if ([...$('#portSel').options].some((o) => o.value === portKeep)) $('#portSel').value = portKeep; fillFwPort(); };
+        show(); await pickDevice(a); show();
+      }
       return;
     }
     portKeep = v; fwPortSel = '';  // the Firmware card follows the top bar again
@@ -3798,7 +4177,6 @@ async function init() {
   document.addEventListener('pointermove', onPointerMove);
   document.addEventListener('pointerup', onPointerUp);
   document.addEventListener('pointercancel', cancelDrag);
-  document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.ctxmenu')) closeMenu(); }, true);
   $('#rungs').addEventListener('input', (e) => { if (e.target.classList.contains('comment')) { project.rungs[+e.target.dataset.ri].comment = e.target.value; persist(); } });
   $('#props').addEventListener('click', (e) => {
     const a = e.target.closest('[data-act]')?.dataset.act;
@@ -3833,6 +4211,7 @@ async function init() {
   $('#tab-tags').addEventListener('change', onTagsChange);
   $('#tab-tags').addEventListener('click', onTagsClick);
   $('#tab-tags').addEventListener('keydown', onTagsKey);
+  $('#tab-tags').addEventListener('focusin', (e) => { if (e.target.matches && e.target.matches('input[data-f]')) e.target.dataset.orig = e.target.value; });  // what Escape goes back to
   $('#tab-xref').addEventListener('click', onXrefClick);
   // The search bar is a combobox: the list drops down while it has focus, and a pick puts it away.
   // Every change rebuilds the page, so the caret has to be put back where it was.
@@ -3864,11 +4243,14 @@ async function init() {
   $('#tab-forces').addEventListener('change', onForcesChange);
   $('#forcePill').addEventListener('click', () => goTab('forces'));
   $('#tab-device').addEventListener('click', onDeviceClick);
+  $('#tab-device').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'devHost') { e.preventDefault(); project.deviceHost = e.target.value.trim() || 'espladder.local'; persist(); drawPortList(); checkDevice(); } });
   $('#tab-device').addEventListener('input', (e) => {
     if (/^(ap(Mode|Ssid|Pass|Ip|Bake)|wn(Host|Ip|Gw|Mask|Dns)|wifi(Ssid|Pass))$/.test(e.target.id)) { readNetFields(); netReach(); }
     if (/^mqSp(Group|Node|Dev)$/.test(e.target.id)) $('#mqSpSum').textContent = spSummary({ group: $('#mqSpGroup').value, node: $('#mqSpNode').value, device: $('#mqSpDev').value }, { group: mq.cfg?.spdefgroup, node: mq.cfg?.spdefnode }, mqWords());
   });
   $('#tab-device').addEventListener('change', async (e) => {
+    // A typed Device address is kept when you leave the box, not only when you press one of the card's buttons.
+    if (e.target.id === 'devHost') { project.deviceHost = e.target.value.trim() || 'espladder.local'; persist(); drawPortList(); return; }
     // Picking a different route in the Firmware card overrides the top bar until the top bar changes.
     if (e.target.id === 'fwPort') { fwPortSel = e.target.value; return; }
     if (e.target.id === 'wnFixed') { $('#wnFixRest').hidden = !e.target.checked; readNetFields(); netReach(); return; }
@@ -3885,9 +4267,13 @@ async function init() {
   $('#tab-libs').addEventListener('click', onLibsClick);
   $('#tab-libs').addEventListener('change', onLibsChange);
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); return; }
-    if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
-    if (!devModal().classList.contains('hidden')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (e.shiftKey) saveAsFile(); else saveFile(); return; }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'o' && !document.querySelector('.modal:not(.hidden)')) { e.preventDefault(); openProjectFile(); return; }
+    if (e.key === 'Escape') { cancelDrag(); closeMenu(); if (!$('#helpModal').classList.contains('hidden')) { $('#hpClose')?.click(); return; } if (!$('#prefModal').classList.contains('hidden')) { $('#pfClose')?.click(); return; } if (!devModal().classList.contains('hidden') && $('#dlModal').classList.contains('hidden')) closeDevice(); }
+    // A dialog swallows the keyboard. Before this only Controller Properties did, so Delete with Preferences
+    // (or Help, Skills, Updates) open emptied the rung selected on the page behind it. `.tagdlg` is the small
+    // tag and parameter popup, which is not a .modal but takes the keyboard the same way.
+    if (document.querySelector('.modal:not(.hidden)') || document.getElementById('tagdlg') || menuEls.length) return;
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(e.shiftKey); return; }
@@ -3897,8 +4283,22 @@ async function init() {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && k === 'c' && sel?.kind === 'rung') { e.preventDefault(); return copyRungs(false); }
     if (mod && k === 'x' && sel?.kind === 'rung') { e.preventDefault(); return copyRungs(true); }
-    if (mod && k === 'v') { e.preventDefault(); return pasteRungs(); }
+    if (mod && (k === 'c' || k === 'x') && sel?.kind === 'el') { e.preventDefault(); return copyEl(k === 'x'); }
+    if (mod && k === 'v') { e.preventDefault(); if (elClip && sel) return pasteEl(); return pasteRungs(); }
+    if (mod && k === 'a') { e.preventDefault(); sel = { kind: 'rung', a: 0, b: project.rungs.length - 1 }; return renderAll(); }
     if (e.altKey && sel?.kind === 'rung' && (k === 'arrowup' || k === 'arrowdown')) { e.preventDefault(); return moveRungs(k === 'arrowup' ? -1 : 1); }
+    // With something selected, Up and Down walk the rungs (Shift extends the selection); with nothing selected they
+    // scroll the page as usual. Enter or F2 edits the selected instruction.
+    if (sel && !mod && !e.altKey && (k === 'arrowup' || k === 'arrowdown') && !(e.target.closest && e.target.closest('[role="button"], button, summary'))) {
+      e.preventDefault();
+      const cur = sel.kind === 'rung' ? sel.b : +(/^r(\d+)/.exec(sel.path || sel.seq || '')?.[1] ?? 0);
+      const nx = Math.max(0, Math.min(project.rungs.length - 1, cur + (k === 'arrowdown' ? 1 : -1)));
+      sel = e.shiftKey && sel.kind === 'rung' ? { kind: 'rung', a: sel.a, b: nx } : { kind: 'rung', a: nx, b: nx };
+      renderAll();
+      document.querySelector(`.rung[data-ri="${nx}"]`)?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if ((k === 'enter' || k === 'f2') && sel?.kind === 'el' && !(e.target.closest && e.target.closest('button, [role="button"], summary'))) { e.preventDefault(); const c = getEl(project, sel.path); if (c && c.t !== 'BR') return editInline(sel.path, isBox(c.t) ? 'params' : 'tag'); }
     const map = { i: 'XIC', n: 'XIO', e: 'OTE', l: 'OTL', u: 'OTU', b: 'BR' };
     if (map[k] && !e.ctrlKey && !e.metaKey) { e.preventDefault(); insertInstr(map[k]); }
     else if (k === 'delete' || k === 'backspace') { e.preventDefault(); deleteSelected(); }
@@ -3913,6 +4313,7 @@ async function init() {
   $('#taskName').addEventListener('contextmenu', onTaskMenu);
   $('#progbar').addEventListener('dblclick', (e) => { const c = e.target.closest('.progchip'); if (c && ed()) renameProgram(+c.dataset.pi, e.clientX, e.clientY); });
   initConsole();
+  initModals();
   changed(true);
   restoreMode();
 }
@@ -3923,7 +4324,7 @@ async function init() {
 async function restoreMode() {
   let want = null;
   try { want = localStorage.getItem('esp32-ladder-mode'); } catch { /* storage may be blocked */ }
-  if (want !== 'live' || HOSTED || !project.deviceHost) return;
+  if (want !== 'live' || !project.deviceHost) return;
   try {
     await dev.getInfo(project.deviceHost);
   } catch {

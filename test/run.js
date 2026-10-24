@@ -1294,5 +1294,23 @@ function crossCheck(name, proj, vectors, hooks) {
   }
 }
 
+// ---- UI manners (source checks: these are click-handler behaviours, so the browser run is the real test, but a
+// regression of any of them is easy to introduce and easy to spot in the source) ----
+{
+  const app = fs.readFileSync(new URL('../editor/js/app.js', import.meta.url), 'utf8');
+  const code = app.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  ok(!/\b(confirm|prompt|alert)\(/.test(code.replace(/instead of the browser's confirm\(\) and prompt\(\)/, '')), 'no native confirm(), prompt() or alert() boxes: use askDialog');
+  const undoSrc = app.slice(app.indexOf('function undo('), app.indexOf('function changed('));
+  ok(/changed\(\)/.test(undoSrc) && !/changed\(true\)/.test(undoSrc), 'Undo and Redo are saved, not only drawn');
+  ok(/helpModal'\)\.classList\.contains\('hidden'\)\) \{ \$\('#hpClose'\)/.test(app), 'Escape closes the Help window');
+  ok(/document\.querySelector\('\.modal:not\(\.hidden\)'\) \|\| document\.getElementById\('tagdlg'\) \|\| menuEls\.length/.test(app), 'editor shortcuts stay quiet while a dialog or menu is open');
+  ok(/function initModals\(\)/.test(app) && /initModals\(\);/.test(app), 'dialogs share one set of manners (focus in, Tab kept inside, focus back)');
+  ok(/function initMenuBar\(\)/.test(app) && /pointerover', \(\) => \{ if \(barOwner/.test(app), 'the menu bar opens the next menu when you move onto it');
+  ok(/e\.key === 'Enter' && e\.target\.tagName !== 'BUTTON'/.test(app), 'Enter on a focused button presses that button, not the default one');
+  const html = fs.readFileSync(new URL('../editor/index.html', import.meta.url), 'utf8');
+  ok(/id="askModal"/.test(html), 'the styled question dialog exists in the page');
+  ok(/role="button" tabindex="0"/.test(app) && /id="pill"[^>]*tabindex="0"/.test(html), 'sidebar rows, program chips and the status pill can take keyboard focus');
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

@@ -1,7 +1,7 @@
 // espLadder.exe: the small program the Start Menu and desktop shortcuts start on Windows.
 // It runs the helper (runtime\espLadder-helper.exe app\launcher\launch.mjs) with no console window, keeps an icon in the
 // notification area, and ends the helper when you choose Quit. It has no other job; the rest is in launch.mjs.
-//   espLadder.exe          start (or, if it is already running, just open the browser)
+//   espLadder.exe          start (or, if it is already running, just open the editor again)
 //   espLadder.exe --quit   ask a running one to quit (the installer uses this before upgrading or removing)
 // Environment PORT changes the port, like it does for the helper (used for testing, the product port is 9091).
 // Built with the C# compiler that ships with Windows (.NET Framework 4), see tools/build_installer.mjs.
@@ -22,10 +22,28 @@ static class Program
         int n;
         return !string.IsNullOrEmpty(p) && int.TryParse(p, out n) && n > 0 && n < 65536 ? p : "9091";
     }
+    // Opens the editor. app\launcher\openapp.mjs decides how: a window of its own when the default browser is a
+    // Chromium one, a plain tab otherwise. Running it costs a fraction of a second and keeps that decision in one
+    // place, shared with launch.mjs. If anything is missing, the old behaviour (hand the address to Windows) stands.
     public static void OpenBrowser()
     {
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ESPLADDER_NO_OPEN"))) return;   // for tests and scripted installs
-        try { Process.Start(new ProcessStartInfo("http://localhost:" + Port()) { UseShellExecute = true }); } catch { }
+        string url = "http://localhost:" + Port();
+        try
+        {
+            string root = Path.GetDirectoryName(Application.ExecutablePath);
+            string node = Path.Combine(root, "runtime", "espLadder-helper.exe");
+            string script = Path.Combine(root, "app", "launcher", "openapp.mjs");
+            if (File.Exists(node) && File.Exists(script))
+            {
+                var psi = new ProcessStartInfo(node, "\"" + script + "\" \"" + url + "\"");
+                psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = root;
+                Process.Start(psi);
+                return;
+            }
+        }
+        catch { }
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
     [STAThread]
@@ -54,6 +72,8 @@ class Tray : ApplicationContext
     readonly NotifyIcon icon = new NotifyIcon();
     readonly Control ui = new Control();
     readonly StringBuilder tail = new StringBuilder();
+    // The one line the helper prints that this program acts on (helper/update.mjs RUN_LINE).
+    const string UpdateLine = "UPDATE-RUN ";
     readonly string port;
     Process child;
     IntPtr job = IntPtr.Zero;
@@ -73,7 +93,7 @@ class Tray : ApplicationContext
         var open = new ToolStripMenuItem("Open espLadder");
         open.Font = new Font(open.Font, FontStyle.Bold);
         open.Click += delegate { Program.OpenBrowser(); };
-        var files = new ToolStripMenuItem("Show my files");
+        var files = new ToolStripMenuItem("My espLadder files");
         files.Click += delegate { if (dataDir.Length > 0 && Directory.Exists(dataDir)) Process.Start("explorer.exe", "\"" + dataDir + "\""); };
         var quit = new ToolStripMenuItem("Quit espLadder");
         quit.Click += delegate { Quit(); };
@@ -125,13 +145,34 @@ class Tray : ApplicationContext
         if (line == null) return;
         lock (tail) { tail.AppendLine(line); if (tail.Length > 4000) tail.Remove(0, tail.Length - 4000); }
         if (line.StartsWith("DATA=")) dataDir = line.Substring(5).Trim();
+        else if (line.StartsWith(UpdateLine)) { string f = line.Substring(UpdateLine.Length).Trim(); ui.BeginInvoke(new MethodInvoker(delegate { StartUpdate(f); })); }
         else if (line == "ALREADY-RUNNING") reused = true;
         else if (line == "READY") ui.BeginInvoke(new MethodInvoker(delegate
         {
             ready = true;
             icon.Text = "espLadder is running (port " + port + ")";
-            icon.ShowBalloonTip(4000, "espLadder is running", "It is open in your browser. Click this icon to open it again, right click to quit.", ToolTipIcon.Info);
+            icon.ShowBalloonTip(4000, "espLadder is running", "It is open now. Click this icon to open it again, right click to quit.", ToolTipIcon.Info);
         }));
+    }
+
+    // The helper has fetched a new setup and checked it against the release's SHA-256. Starting it HERE and not
+    // from the helper is the whole point: the helper runs inside this program's job object, so anything it starts
+    // dies with it, and the first thing the setup does is ask this program to quit. A child of this program is
+    // outside that job, so it lives on, installs, and starts the new espLadder itself (/RELAUNCH=1).
+    void StartUpdate(string setup)
+    {
+        try
+        {
+            if (!setup.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(setup)) { Fail("The update file is missing, so nothing was installed."); return; }
+            if (dataDir.Length == 0 || !setup.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase)) { Fail("The update file is not in your espLadder folder, so it was not run."); return; }
+            icon.Text = "espLadder is updating";
+            icon.ShowBalloonTip(6000, "espLadder is updating", "It closes and opens again on the new version.", ToolTipIcon.Info);
+            var psi = new ProcessStartInfo(setup, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1");
+            psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = Path.GetDirectoryName(setup);
+            Process.Start(psi);
+            // No Quit() here on purpose: the setup asks this program to quit itself, at the moment it is ready.
+        }
+        catch (Exception ex) { Fail("espLadder could not start the update: " + ex.Message); }
     }
 
     void OnExited()

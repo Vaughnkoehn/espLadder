@@ -1,7 +1,7 @@
 // Help catalog for Console messages. Each entry: id, group, match (regex tested on the message), title, what, fix, go.
 // `go` is an optional button: 'fw' (Controller Properties, Firmware card), 'wifi' (Properties, connection),
 // 'tags' (Controller Tags), 'libs' (Libraries), 'prefs' (Preferences), 'mqtt' (Properties, MQTT). An entry with no `match` is a guide (never matched to a Console message) and may leave out `fix`.
-export const GO_LABEL = { fw: 'Open the Firmware card', wifi: 'Open Controller Properties', tags: 'Open Controller Tags', libs: 'Open Libraries', prefs: 'Open Preferences', mqtt: 'Open the MQTT settings' };
+export const GO_LABEL = { fw: 'Open the Firmware card', wifi: 'Open the Connection card', tags: 'Open Controller Tags', libs: 'Open Library Manager', prefs: 'Open Preferences', mqtt: 'Open the MQTT settings' };
 
 export const HELP = [
   // ---- device rejections (the board's answer to a download) ----
@@ -31,10 +31,10 @@ export const HELP = [
     fix: 'Reduce rungs or tags, or merge small programs. Limits: 16 programs, 1024 data slots.', go: null },
   { id: 'err-9', group: 'Device error codes', match: /lacks a library|\(error 9\)/, title: 'Missing library on the board',
     what: 'The program uses a library (OLED, MQTT, pulse input and so on) that is not built into the firmware currently on the board.',
-    fix: 'Libraries tab: write the glue, then build and upload the firmware once. Later downloads need no reflash.', go: 'libs' },
+    fix: 'Press Download again and accept the offer to build and upload the firmware. Later downloads need no reflash.', go: 'libs' },
   { id: 'err-10', group: 'Device error codes', match: /older version|\(error 10\)/, title: 'Library version differs',
     what: 'A library on the board has different functions or settings than the one in this project.',
-    fix: 'Libraries tab: write the glue, then build and upload the firmware again.', go: 'libs' },
+    fix: 'Press Download again and accept the offer to build and upload the firmware.', go: 'libs' },
   { id: 'err-n', group: 'Device error codes', match: /Device rejected the program \(error \d+\)/, title: 'Unknown device error',
     what: 'The board refused the program with a code this editor does not list.', fix: 'Update the firmware so editor and board match (Firmware card).', go: 'fw' },
 
@@ -50,10 +50,7 @@ export const HELP = [
   { id: 'unreach', group: 'Connection', match: /Could not reach|OTA upload failed|Failed to fetch/, title: 'Could not reach the device',
     what: 'The editor could not talk to the board at the saved address.',
     fix: 'Check power, that this computer is on the same WiFi network, and the address (the OLED shows the board IP). Then use Check connection.', go: 'wifi' },
-  { id: 'hosted', group: 'Connection', match: /needs the local app/, title: 'Needs the local app',
-    what: 'The hosted preview can edit and simulate but cannot reach devices, run PlatformIO or export.',
-    fix: 'Run node helper/serve.js and open http://localhost:9091.', go: null },
-  { id: 'helper', group: 'Connection', match: /local helper|PlatformIO|Firmware build|Firmware .* failed|Build failed/, title: 'Build or helper problem',
+{ id: 'helper', group: 'Connection', match: /local helper|PlatformIO|Firmware build|Firmware .* failed|Build failed/, title: 'Build or helper problem',
     what: 'Building firmware needs the local helper and PlatformIO, or the build itself failed.',
     fix: 'Start node helper/serve.js, check PlatformIO is installed, and read the log in the Firmware card.', go: 'fw' },
   { id: 'ota-image', group: 'Connection', match: /not an ESP32 app image/, title: 'WiFi update refused the file',
@@ -87,7 +84,7 @@ export const HELP = [
   { id: 'prog-name', group: 'Programs and rungs', match: /Program names must be unique|Program name ".*" is not valid|unknown run mode/, title: 'Program name or mode',
     what: 'Program names are unique and use letters, digits and underscore.', fix: 'Right-click the program in the organizer and rename it or set its run mode.', go: null },
   { id: 'prog-interval', group: 'Programs and rungs', match: /timer interval must be at least/, title: 'Timer interval too short',
-    what: 'A timer-based program cannot run faster than the scan time.', fix: 'Raise its interval or lower the scan time (Controller Properties, Scan time).', go: 'wifi' },
+    what: 'A timer-based program cannot run faster than the scan time.', fix: 'Raise its interval, or right-click Main Task in the organizer and lower the scan time.', go: null },
   { id: 'prog-loop', group: 'Programs and rungs', match: /call each other|cannot call itself|too deeply|JSR/, title: 'Program call problem',
     what: 'JSR needs an existing program, cannot call itself, cannot make loops, and nests at most 8 deep.', fix: 'Fix the JSR target or restructure the calls.', go: null },
   { id: 'prog-size', group: 'Programs and rungs', match: /is too large|nested too deeply/, title: 'Program too large or too nested',
@@ -103,7 +100,7 @@ export const HELP = [
   { id: 'prog-none', group: 'Programs and rungs', match: /nothing will execute|call-only but nothing calls/, title: 'Nothing will run',
     what: 'No program runs by itself, or a call-only program is never called.', fix: 'Set a run mode (Every scan, Timer based, Once at start) or add a JSR.', go: null },
   { id: 'libs', group: 'Libraries', match: /has no manifest|At most 8 library/, title: 'Library setup',
-    what: 'A library instance has no manifest, or there are more than 8 instances.', fix: 'Open Libraries and remove or re-add the instance.', go: 'libs' },
+    what: 'A library instance has no manifest, or there are more than 8 instances.', fix: 'Open Library Manager and remove or re-add the instance.', go: 'libs' },
   // ---- guides (no Console message; opened from the MQTT card) ----
   { id: 'mqtt-topics', group: 'MQTT topics and tag list', title: 'How tag topics are built', what: "With Publish with simple topics ticked, a published tag goes to {base}/{tag}, a subscribed tag listens on {base}/{tag}/set (1, 0, ON, OFF or a number), and {base}/status says online or offline. With only Sparkplug B ticked none of that applies: tags go out as Sparkplug messages, {base}/status is not written, and the Base topic is used only by the announce topic and by topics where you type {base} (see the Sparkplug B entries). {base} is the Base topic above (or espLadder/ plus the board id when empty). Three words in braces work in every topic and name box (a tag's topic, the Tag announce topic, the Base topic, the Sparkplug B group, node and device ids, and the template): {base} the Base topic, {name} the program name, {client} the client id. For example {base}/pump/run or {name}/pump/run. The Base topic box takes {name} and {client} but not {base}, and in a Sparkplug B id a / in the base topic becomes _. A topic that uses none of the words and does not start with / goes under the Base topic by itself, so pump/run and {base}/pump/run are the same. A topic with one of the words, or starting with /, is used exactly as written (a leading / is dropped). Any other braces word stays as typed and the editor warns.", go: 'mqtt' },
   { id: 'ann-what', group: 'MQTT topics and tag list', title: "What the tag list is", what: "Besides the normal tag topics, the board can send one extra message that describes itself: its name and a list of its MQTT tags. Some systems (dashboards, hubs, gateways, your own scripts) use a message like this to learn what a device offers. It is optional. Leave it off if nothing needs it.", go: 'mqtt' },

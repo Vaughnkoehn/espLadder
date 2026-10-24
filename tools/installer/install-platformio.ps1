@@ -47,7 +47,7 @@ function Install {
   Write-Host 'This downloads about 100 MB now. The first firmware build downloads the ESP32 toolchain as well (about 1 GB).'
   try {
     & $py.exe @($py.pre + @('-m', 'venv', $penv)) | Out-Host
-    if ($LASTEXITCODE -ne 0) { Write-Host 'Could not create the Python environment.'; return 11 }
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Could not create the Python environment. Check that Python 3.8 or newer is installed, then run this again.'; return 11 }
     & (Join-Path $penv 'Scripts\python.exe') -m pip install --upgrade pip setuptools wheel | Out-Host
     & (Join-Path $penv 'Scripts\python.exe') -m pip install platformio | Out-Host
     if ($LASTEXITCODE -ne 0) { Write-Host 'pip could not install PlatformIO. Check the internet connection and try again.'; return 12 }

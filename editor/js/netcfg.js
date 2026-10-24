@@ -3,9 +3,9 @@
 // Empty ssid / ip / host mean the board's defaults (espLadder-xxxx, 192.168.4.1, espladder-xxxxxx). Empty pass keeps the board's current one.
 // The same rules are enforced by the firmware (applyApText in main.cpp).
 export const NET_MODES = [
-  'Join my WiFi, hotspot only if that fails',
+  'Join your WiFi, hotspot only if that fails',
   'Hotspot only (standalone)',
-  'Both: join my WiFi and keep the hotspot on',
+  'Both: join your WiFi and keep the hotspot on',
 ];
 const PRINTABLE = /^[\x20-\x7e]*$/;
 const ip4 = (s) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(s || '')); if (!m) return null; const o = m.slice(1).map(Number); return o.some((x) => x > 255) ? null : o; };
@@ -17,7 +17,7 @@ export function checkNet(n = {}) {
   const mode = +(n.mode ?? 0);
   if (![0, 1, 2].includes(mode)) bad.push('Mode must be 0, 1 or 2.');
   const ssid = String(n.ssid || ''), pass = String(n.pass || ''), ip = String(n.ip || ''), host = String(n.host || '');
-  if (ssid && (ssid.length > 32 || !PRINTABLE.test(ssid) || /["\\]/.test(ssid))) bad.push('Network name: 1 to 32 plain characters, no quote or backslash.');
+  if (ssid && (ssid.length > 32 || !PRINTABLE.test(ssid) || /["\\]/.test(ssid))) bad.push('Hotspot name: 1 to 32 plain characters, no quote or backslash.');
   if (pass && (pass.length < 8 || pass.length > 63 || !PRINTABLE.test(pass) || /["\\]/.test(pass))) bad.push('Password: 8 to 63 plain characters, no quote or backslash.');
   if (ip) {
     const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);

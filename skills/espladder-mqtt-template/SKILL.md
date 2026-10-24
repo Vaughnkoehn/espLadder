@@ -16,13 +16,13 @@ Use this when someone running espLadder (a tag based ladder logic editor and run
 The template is plain text up to 1500 characters. The board replaces words in curly braces and sends the result as the message. Any other text, including JSON braces and quotes, is sent exactly as written. A word in braces that is not listed here is also sent as written, so never rely on a made up word.
 
 Anywhere (every topic and name box, and the template): `{base}` the board's base topic, `{name}` the program name (in a topic it keeps letters, digits, - and _ and turns anything else into _), `{client}` the client id.
-Outside a repeat only: `{name}` the program name, `{client}` the MQTT client id, `{count}` the number of tags that use MQTT.
+Outside a repeat only: `{count}` the number of tags that use MQTT.
 Repeat: put the text that describes one tag between `{{each}}` and `{{end}}` and it is written once per tag. `{{each writable}}` repeats only for tags that accept writes (subscribe or both), `{{each readonly}}` only for the others. Repeats cannot be nested.
 Inside a repeat: `{id}` the tag's topic name, `{type}` bool, int or real, `{kind}` switch (writable bool), slider (writable number) or sensor (read only), `{writable}` true or false, `{state}` the full topic the tag's value is published on, `{set}` the full topic that accepts a new value for it, `{,}` a comma that is left out after the last tag of the repeat (for lists).
 
 The topic box accepts `{base}`, `{name}` and `{client}` too. Empty means `{base}/announce`. A topic starting with `/` is used as written without the slash and without the base. Retain is on by default: the broker keeps the last message so a system that starts later still receives it.
 
-How values flow, so the message matches reality: a tag set to publish goes to `{base}/<name>` as plain text (1 or 0 for bool, the number for int and real). A tag set to subscribe listens on `{base}/<name>/set` and accepts 1, 0, ON, OFF, true, false or a number. Do not describe other topics or payload formats unless the person told you the board sends them.
+How values flow, so the message matches reality: a tag set to publish goes to `{base}/{tag}` as plain text (1 or 0 for bool, the number for int and real). A tag set to subscribe listens on `{base}/{tag}/set` and accepts 1, 0, ON, OFF, true, false or a number. Do not describe other topics or payload formats unless the person told you the board sends them.
 
 ## Output
 1. The topic, in a short code block (or the words "leave the topic empty" if the default is right).

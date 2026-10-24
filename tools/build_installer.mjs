@@ -148,5 +148,31 @@ if (doMac) {
 
 fs.rmSync(STAGE, { recursive: true, force: true });
 write(path.join(OUT, 'SHA256SUMS.txt'), Buffer.from(outputs.filter((o) => !o.file.endsWith('SHA256SUMS.txt')).map((o) => `${o.sha}  ${path.basename(o.file)}`).join('\n') + '\n'));
+// latest.json: the one file an installed espLadder reads to find out a newer version is out (helper/update.mjs).
+// Releasing is uploading everything in dist/installer to the release, this file included. The addresses below
+// are where they will be once they are uploaded, so --base-url is what to change if they go anywhere else.
+{
+  const base = (opt('--base-url') || `https://github.com/Vaughnkoehn/espLadder/releases/download/v${version}`).replace(/\/+$/, '');
+  const KEYS = [
+    [/^espLadder-Setup-.*\.exe$/, 'windows-setup'],
+    [/-windows-portable\.zip$/, 'windows-portable'],
+    [/-mac-arm64\.zip$/, 'mac-arm64'],
+    [/-mac-x64\.zip$/, 'mac-x64'],
+  ];
+  const files = {};
+  for (const o of outputs) {
+    const name = path.basename(o.file);
+    const hit = KEYS.find(([re]) => re.test(name));
+    if (hit) files[hit[1]] = { url: `${base}/${name}`, sha256: o.sha, size: o.size };
+  }
+  const manifest = {
+    product: 'espLadder', version, released: new Date().toISOString().slice(0, 10),
+    notes: '', notesUrl: `https://github.com/Vaughnkoehn/espLadder/releases/tag/v${version}`, files,
+  };
+  write(path.join(OUT, 'latest.json'), Buffer.from(JSON.stringify(manifest, null, 1) + '\n'));
+  const missing = ['windows-setup', 'windows-portable', 'mac-arm64', 'mac-x64'].filter((k) => !files[k]);
+  if (missing.length) console.log(`  NOTE: latest.json has no ${missing.join(', ')}. A copy of that kind will be told there is no download for it. Build with --mac to include the Mac zips.`);
+}
+
 step('Done');
 for (const o of outputs) console.log(`  ${path.relative(repo, o.file)}  ${mb(o.size)}`);

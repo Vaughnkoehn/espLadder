@@ -9,7 +9,7 @@ export const START = [
     ] },
   { id: 'gs-need', title: 'What you need',
     paras: [
-      'Install Node 18 or newer, then run node helper/serve.js and open http://localhost:9091. That is all you need to edit programs and try them in Simulate mode, with no board.',
+      'If you installed espLadder, double click it: that is all you need to edit programs and try them in Simulate mode, with no board. Running it from the source folder instead needs Node 18 or newer, then node helper/serve.js and http://localhost:9091.',
       'To load a program onto a real board you also need a USB cable for the first time, and PlatformIO (the VS Code extension is fine) to install the espLadder runtime on the board. After that first flash, programs and firmware updates go over WiFi.',
     ] },
   { id: 'gs-try', title: '1. Try it with no board',
@@ -21,7 +21,7 @@ export const START = [
     ] },
   { id: 'gs-board', title: '2. Set up a real board (first time only)',
     steps: [
-      'Connect the board by USB. Open Properties (left list, under Controller) and pick your board in Board. If it is not listed, use Add board.',
+      'Connect the board by USB. Open the Controller menu, choose Properties, and pick your board in Board. If it is not listed, use Add board.',
       'In Properties, open the Firmware card. Under Upload via pick the USB port, then click Build and upload. This installs the espLadder runtime. It takes a few minutes the first time.',
       'A board with no WiFi set starts its own hotspot called espLadder-xxxx (password ladder123). Join it with this computer.',
       'In Properties, open ESP32 over WiFi and set Device address to 192.168.4.1. Then open Network, type your WiFi name and password under Join your WiFi, and click Send. The board restarts and joins your network. If the board has a screen, it shows its new address.',
@@ -32,7 +32,7 @@ export const START = [
     steps: [
       'Edit the program.',
       'Press Download (down arrow). The editor compiles the program, shows any errors, and sends it. This is quick and needs no build.',
-      'Press Run (green triangle) to start the program on the board, Stop (red square) to stop it and drop the outputs. The board remembers whether it was running and starts the same way after a power cycle.',
+      'Open the Controller menu and press Run to start the program on the board, or Stop to stop it and drop the outputs. The board remembers whether it was running and starts the same way after a power cycle.',
       'To watch it live, set the mode to Online. Contacts and coils light up from the real board. Changes in Online mode are only sent when you press Download.',
     ] },
   { id: 'gs-tags', title: 'Tags: the part that is different from a PLC',
@@ -44,11 +44,11 @@ export const START = [
   { id: 'gs-programs', title: 'Programs and when they run',
     paras: [
       'A project has one or more programs, listed under Tasks in the left list. Right-click a program to choose when it runs: Every scan, Timer based (with an interval), Once at start, Called only, or Disabled. A Called only program runs when another program uses the JSR instruction with its name, and RET ends the current program early.',
-      'A scan must finish before the next one is due. If your programs take longer than the scan time, the board slows down and the screen and web page can stall. The scan time is in Properties, and the board reports its measured scan and overrun count as device tags you can add to a program.',
+      'A scan must finish before the next one is due. If your programs take longer than the scan time, the board slows down and the screen and web page can stall. The scan time is set by right-clicking Main Task in the left list, and the board reports its measured scan and overrun count as device tags you can add to a program.',
     ] },
   { id: 'gs-modes', title: 'Edit, Simulate and Online',
     paras: [
-      'Edit is for building the program and does not touch the board. Simulate runs the compiled program in this page with no board. Library instructions other than the screen preview do nothing in Simulate, so use the Tags tab to type in the values they would return. Online connects to the board and shows its live state. Online is read only for tag values.',
+      'Edit is for building the program and does not touch the board. Simulate runs the compiled program in this page with no board. Library instructions other than the screen preview do nothing in Simulate, so use Controller Tags to type in the values they would return. Online connects to the board and shows its live state, and typing a value in the Value column of Controller Tags forces that tag on the board.',
     ] },
   { id: 'gs-libs', title: 'Libraries and what needs a reflash',
     paras: [
