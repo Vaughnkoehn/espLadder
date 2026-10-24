@@ -3933,6 +3933,118 @@ const GROUPS = {
   math: ['ADD', 'SUB', 'MUL', 'DIV', 'SCL', 'MOV', 'CLR'],
   other: ['ONS', 'JSR', 'RET'],
 };
+// ---------- customizable toolbar ----------
+const TOOLBAR_ICONS = {
+  XIC:  `<path d="M0 12H14M26 12H40M14 5V19M26 5V19"/>`,
+  XIO:  `<path d="M0 12H14M26 12H40M14 5V19M26 5V19M16 17L24 7"/>`,
+  OTE:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/>`,
+  OTL:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">L</text>`,
+  OTU:  `<path d="M0 12H11M29 12H40M14 5Q6 12 14 19M26 5Q34 12 26 19"/><text x="20" y="16.5" text-anchor="middle">U</text>`,
+  RUNG: `<path d="M3 3V21M37 3V21M3 12H37"/>`,
+  BR:   `<path d="M0 6H40M8 6V18M32 6V18M8 18H32"/>`,
+};
+const TOOLBAR_DEFAULT = ['XIC', 'XIO', 'OTE', 'OTL', 'OTU', 'RUNG', 'BR'];
+const TOOLBAR_GROUPS = [
+  { g: 'Contacts',  items: ['XIC', 'XIO'] },
+  { g: 'Coils',     items: ['OTE', 'OTL', 'OTU'] },
+  { g: 'Structural',items: ['RUNG', 'BR'] },
+  { g: 'Timer',     items: ['TON', 'TOF', 'RTO'] },
+  { g: 'Counter',   items: ['CTU', 'CTD', 'RES'] },
+  { g: 'Compare',   items: ['EQU', 'NEQ', 'GRT', 'LES', 'GEQ', 'LEQ'] },
+  { g: 'Math',      items: ['ADD', 'SUB', 'MUL', 'DIV', 'MOV', 'CLR'] },
+  { g: 'Other',     items: ['ONS', 'JSR', 'RET'] },
+];
+
+function loadToolbar() {
+  try {
+    const v = JSON.parse(localStorage.getItem('esp32-ladder-toolbar'));
+    if (Array.isArray(v) && v.length) return v.filter((t) => t === 'RUNG' || t === 'BR' || INSTR[t]);
+  } catch (_) {}
+  return [...TOOLBAR_DEFAULT];
+}
+function saveToolbar(list) { localStorage.setItem('esp32-ladder-toolbar', JSON.stringify(list)); }
+
+function renderPaletteButtons() {
+  const p = $('#palette');
+  if (!p) return;
+  [...p.querySelectorAll('[data-ins], .sep, .palcust')].forEach((el) => el.remove());
+  const list = loadToolbar();
+  const more = p.querySelector('.more');
+  const frag = document.createDocumentFragment();
+  for (const t of list) {
+    const b = document.createElement('button');
+    b.dataset.ins = t;
+    b.title = `${t} – ${INSTR_NAMES[t] || t}`;
+    b.setAttribute('aria-label', INSTR_NAMES[t] || t);
+    const ico = TOOLBAR_ICONS[t];
+    b.innerHTML = ico ? `<svg viewBox="0 0 40 24" aria-hidden="true">${ico}</svg>` : `<span class="tbtext">${esc(t)}</span>`;
+    frag.appendChild(b);
+  }
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  frag.appendChild(sep);
+  const cust = document.createElement('button');
+  cust.className = 'palcust';
+  cust.title = 'Customize toolbar';
+  cust.setAttribute('aria-label', 'Customize toolbar');
+  cust.innerHTML = '&#9881;';
+  cust.addEventListener('click', (e) => { e.stopPropagation(); openCustomizeToolbar(cust); });
+  frag.appendChild(cust);
+  p.insertBefore(frag, more);
+}
+
+function openCustomizeToolbar(anchor) {
+  document.getElementById('tbcust')?.remove();
+  let list = loadToolbar();
+  const d = document.createElement('div');
+  d.id = 'tbcust';
+  d.className = 'tbcust';
+  const draw = () => {
+    const avail = TOOLBAR_GROUPS.map(({ g, items }) => {
+      const unused = items.filter((t) => !list.includes(t));
+      if (!unused.length) return '';
+      return unused.map((t) => `<button class="tbadd" data-t="${esc(t)}" title="${esc(INSTR_NAMES[t] || t)}">${esc(t)}</button>`).join('');
+    }).filter(Boolean).join('');
+    d.innerHTML = `<h4>Toolbar instructions</h4>
+      <div class="tbcust-cur">${list.map((t, i) => `<div class="tbrow">
+        <span>${esc(t)} <span class="muted">${esc(INSTR_NAMES[t] || '')}</span></span>
+        <div class="tbrow-btns">
+          <button class="tbup" data-i="${i}" ${i === 0 ? 'disabled' : ''} title="Move up">&#8679;</button>
+          <button class="tbdn" data-i="${i}" ${i === list.length - 1 ? 'disabled' : ''} title="Move down">&#8681;</button>
+          <button class="tbrm" data-i="${i}" title="Remove">&times;</button>
+        </div>
+      </div>`).join('')}</div>
+      ${avail ? `<div class="tbcust-addlabel">Add</div><div class="tbcust-avail">${avail}</div>` : ''}
+      <div class="tbcust-foot">
+        <button class="tbdef">Reset defaults</button>
+        <button class="primary tbclose">Done</button>
+      </div>`;
+    d.querySelectorAll('.tbup').forEach((b) => b.addEventListener('click', () => {
+      const i = +b.dataset.i; if (i > 0) { [list[i - 1], list[i]] = [list[i], list[i - 1]]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw(); }
+    }));
+    d.querySelectorAll('.tbdn').forEach((b) => b.addEventListener('click', () => {
+      const i = +b.dataset.i; if (i < list.length - 1) { [list[i], list[i + 1]] = [list[i + 1], list[i]]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw(); }
+    }));
+    d.querySelectorAll('.tbrm').forEach((b) => b.addEventListener('click', () => {
+      list.splice(+b.dataset.i, 1); saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    }));
+    d.querySelectorAll('.tbadd').forEach((b) => b.addEventListener('click', () => {
+      list.push(b.dataset.t); saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    }));
+    d.querySelector('.tbdef')?.addEventListener('click', () => {
+      list = [...TOOLBAR_DEFAULT]; saveToolbar(list); renderPaletteButtons(); fitPalette(); draw();
+    });
+    d.querySelector('.tbclose')?.addEventListener('click', () => d.remove());
+  };
+  draw();
+  const ar = anchor.getBoundingClientRect();
+  d.style.top = `${ar.bottom + 4}px`;
+  d.style.left = `${Math.min(ar.left, window.innerWidth - 295)}px`;
+  document.body.appendChild(d);
+  const away = (e) => { if (!d.contains(e.target) && e.target !== anchor) { d.remove(); document.removeEventListener('pointerdown', away, true); } };
+  setTimeout(() => document.addEventListener('pointerdown', away, true), 0);
+}
+
 function syncTopH() { const t = $('#topwrap'); if (t) document.documentElement.style.setProperty('--topH', t.getBoundingClientRect().height + 'px'); }
 function fitPalette() {
   const p = $('#palette');
@@ -4330,6 +4442,7 @@ async function init() {
   refreshHelper();
   // Run and Stop are Controller menu items only (owner: "almost never use"). Download stays on the toolbar.
   $('#fileIn').addEventListener('change', (e) => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
+  renderPaletteButtons();
   $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
   $('#rungs').addEventListener('click', onRungsClick);

@@ -189,10 +189,26 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .ctxmenu button:hover:not(:disabled), .ctxmenu button:focus:not(:disabled) { background: var(--sel); outline: none; }
 .ctxmenu button.hasacc { display: flex; align-items: baseline; }
 .ctxmenu button .acc { margin-left: auto; padding: 0 0 0 28px; font: inherit; font-size: 12px; color: var(--muted); background: none; border: 0; box-shadow: none; }
-.palette button { padding: 3px 8px; gap: 5px; }
-.palette svg { width: 26px; height: 16px; stroke-width: 2.4; }
-.palette svg text { font-size: 12px; }
+.palette button { padding: 2px 6px; gap: 4px; }
+.palette svg { width: 22px; height: 14px; stroke-width: 2.5; }
+.palette svg text { font-size: 13px; }
 .palette kbd { font-size: 10px; }
+.palette .tbtext { font-size: 11px; font-weight: 600; letter-spacing: -.02em; }
+.palette .palcust { padding: 2px 5px; font-size: 14px; color: var(--muted); }
+.palette .palcust:hover { color: var(--ink); }
+.tbcust { position: fixed; z-index: 82; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 240px; max-width: 290px; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+.tbcust h4 { margin: 0 0 8px; }
+.tbcust-cur { display: flex; flex-direction: column; gap: 2px; }
+.tbrow { display: flex; align-items: center; gap: 4px; padding: 2px 0; }
+.tbrow > span { flex: 1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbrow-btns { display: flex; gap: 2px; flex-shrink: 0; }
+.tbrow-btns button { padding: 1px 5px; font-size: 13px; min-width: 24px; }
+.tbcust-addlabel { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 10px 0 4px; border-top: 1px solid var(--line); padding-top: 8px; }
+.tbcust-avail { display: flex; flex-wrap: wrap; gap: 4px; }
+.tbcust-grp { display: contents; }
+.tbadd { padding: 2px 7px; font-size: 11px; font-weight: 600; }
+.tbcust-foot { display: flex; gap: 8px; margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; align-items: center; }
+.tbcust-foot .primary { margin-left: auto; }
 
 .rungsvg text { user-select: none; -webkit-user-select: none; }
 body.dragging { user-select: none; -webkit-user-select: none; cursor: grabbing; }
