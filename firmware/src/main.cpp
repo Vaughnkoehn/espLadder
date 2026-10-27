@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.20"
+#define FW_VERSION "0.2.21"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -58,6 +58,38 @@ static LvmForce forces[LVM_MAX_FORCE];
 static int nForces = 0;
 static bool forcesOn = true;
 static void applyForcesNow();  // defined with the other force helpers below, used by loadProgram
+
+// Retain: tag values saved to NVS ("retain" namespace, key = slot as decimal string) every retainPeriodS.
+// loadRetain() restores them on boot; clearRetain() wipes the namespace on a full download;
+// saveRetain() runs from loop() periodically.
+static uint32_t retainLastSave = 0;
+static void loadRetain() {  // call from within progLock on boot
+  if (!prog.nRetain || !prog.retainPeriodS) return;
+  Preferences rp;
+  rp.begin("retain", true);
+  for (int i = 0; i < prog.nRetain; i++) {
+    uint16_t s = prog.retain[i];
+    if (s < LVM_DT_SIZE) { char key[8]; itoa(s, key, 10); if (rp.isKey(key)) dt[s] = rp.getInt(key, dt[s]); }
+  }
+  rp.end();
+}
+static void clearRetain() {  // call outside progLock on a full download
+  Preferences rp; rp.begin("retain", false); rp.clear(); rp.end();
+  retainLastSave = millis();
+}
+static void saveRetain() {  // call from loop(); copies values under lock, writes NVS without lock
+  if (!progValid || !prog.nRetain || !prog.retainPeriodS) return;
+  if ((uint32_t)(millis() - retainLastSave) < (uint32_t)prog.retainPeriodS * 1000) return;
+  retainLastSave = millis();
+  int32_t vals[LVM_MAX_RETAIN]; uint16_t slots[LVM_MAX_RETAIN]; uint16_t n;
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  n = prog.nRetain;
+  for (int i = 0; i < n; i++) { slots[i] = prog.retain[i]; vals[i] = dt[slots[i]]; }
+  xSemaphoreGive(progLock);
+  Preferences rp; rp.begin("retain", false);
+  for (int i = 0; i < n; i++) { char key[8]; itoa(slots[i], key, 10); rp.putInt(key, vals[i]); }
+  rp.end();
+}
 
 // not static: the generated library glue draws on it when a program uses the OLED library
 #if BOARD_HAS_OLED
@@ -134,6 +166,7 @@ static int loadProgram(const uint8_t* buf, size_t len, bool persist, bool keep =
     for (int i = 0; i < prog.nOut; i++) pinMode(prog.out[i].pin, OUTPUT);  // no write, the next scan sets them
   } else {
     lvm_reset(&prog, dt, &rt);  // a normal download clears the data table and applies initial values
+    if (!persist) loadRetain();  // boot from LittleFS: restore saved values over the inits
     applyIo();
     scanCount = 0; scanMaxUs = 0; scanAvgUs = 0; overrunCount = 0; overrunNow = false;
   }
@@ -141,6 +174,7 @@ static int loadProgram(const uint8_t* buf, size_t len, bool persist, bool keep =
   applyForcesNow();  // a download must not leave a forced slot showing the program's value
   xSemaphoreGive(progLock);
   if (persist) {
+    if (!bumpless) clearRetain();  // new slot layout: wipe stale NVS data
     File f = LittleFS.open(PROGRAM_PATH, "w");
     if (f) { f.write(buf, len); f.close(); }
     LittleFS.remove(PROJECT_PATH);  // a stored project describes the OLD program, the editor sends the new one next
@@ -376,6 +410,13 @@ static void handleOtaUpload() {
 }
 static void handleOtaDone() {
   if (!otaOk) { sendJson(400, "{\"ok\":false,\"err\":\"" + (otaErr.length() ? otaErr : String("no file")) + "\"}"); return; }
+  sendJson(200, "{\"ok\":true,\"rebooting\":true}");
+  delay(300);
+  ESP.restart();
+}
+// ---------- restart: POST /api/restart ----------
+static void handleRestart() {
+  cors();
   sendJson(200, "{\"ok\":true,\"rebooting\":true}");
   delay(300);
   ESP.restart();
@@ -1039,6 +1080,7 @@ void setup() {
   server.on("/connecttest.txt", HTTP_GET, handleProbeConnect);
   server.on("/api/ap", HTTP_GET, handleApGet);
   server.on("/api/ap", HTTP_POST, handleApPost);
+  server.on("/api/restart", HTTP_POST, handleRestart);
   server.onNotFound(handleNotFound);
   server.begin();
 
@@ -1056,5 +1098,6 @@ void loop() {
   mqtt_loop();
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 1000) { lastSlow = millis(); updateSlowDevTags(); }
+  saveRetain();
   delay(20);
 }

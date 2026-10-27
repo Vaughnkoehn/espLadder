@@ -107,14 +107,18 @@ static bool callsOk(const uint16_t* calls, int n) {
 }
 
 int lvm_parse(const uint8_t* b, size_t n, LvmProgram* p) {
-  if (n < 28) return LVM_E_SHORT;
-  if (memcmp(b, "LDR3", 4) != 0) return LVM_E_MAGIC;
-  if (b[4] != 3) return LVM_E_VERSION;
+  if (n < 24) return LVM_E_SHORT;
+  const bool isV4 = (memcmp(b, "LDR4", 4) == 0 && b[4] == 4);
+  const bool isV3 = (memcmp(b, "LDR3", 4) == 0 && b[4] == 3);
+  if (!isV4 && !isV3) return LVM_E_MAGIC;
+  if (isV4 && n < 28) return LVM_E_SHORT;
   if (rd32(b + n - 4) != lvm_crc32(b, n - 4)) return LVM_E_CRC;
   uint16_t scanMs = rd16(b + 6), nSlots = rd16(b + 8), nIn = rd16(b + 10), nOut = rd16(b + 12);
   uint16_t nInit = rd16(b + 14), nProg = rd16(b + 16), codeLen = rd16(b + 18), nLib = rd16(b + 20), strLen = rd16(b + 22);
-  if (nIn > LVM_MAX_IO || nOut > LVM_MAX_IO || nInit > LVM_MAX_INIT || nProg > LVM_MAX_PROG || nSlots > LVM_DT_SIZE || nLib > LVM_MAX_LIB) return LVM_E_IO;
-  size_t q = 24;
+  uint16_t nRetain = isV4 ? rd16(b + 24) : 0;
+  uint16_t retainPeriodS = isV4 ? rd16(b + 26) : 0;
+  if (nIn > LVM_MAX_IO || nOut > LVM_MAX_IO || nInit > LVM_MAX_INIT || nProg > LVM_MAX_PROG || nSlots > LVM_DT_SIZE || nLib > LVM_MAX_LIB || nRetain > LVM_MAX_RETAIN) return LVM_E_IO;
+  size_t q = isV4 ? 28 : 24;
   LvmProgram* t = (LvmProgram*)calloc(1, sizeof(LvmProgram));
   if (!t) return LVM_E_MEM;
   int err = LVM_OK;
@@ -151,11 +155,19 @@ int lvm_parse(const uint8_t* b, size_t n, LvmProgram* p) {
     t->lib[i].nArgs = (uint8_t)na;
     for (size_t k = 0; k < na; k++, q += 4) t->lib[i].args[k] = (int32_t)rd32(b + q);
   }
-  if (q + strLen + codeLen + 4u != n) { free(t); return LVM_E_SIZE; }
+  if (q + strLen + (size_t)nRetain * 2 + codeLen + 4u != n) { free(t); return LVM_E_SIZE; }
   if (strLen && b[q + strLen - 1] != 0) { free(t); return LVM_E_CODE; }
   for (int i = 0; i < nProg; i++) if ((uint32_t)t->prog[i].off + t->prog[i].len > codeLen) { free(t); return LVM_E_CODE; }
+  // parse retain slot list (between strings and code in LDR4)
+  const uint8_t* retainBuf = b + q + strLen;
+  for (int i = 0; i < nRetain; i++) {
+    uint16_t slot = rd16(retainBuf + i * 2);
+    if (slot >= LVM_DT_SIZE) { free(t); return LVM_E_IO; }
+    t->retain[i] = slot;
+  }
+  t->nRetain = nRetain; t->retainPeriodS = retainPeriodS;
   uint16_t calls[LVM_MAX_PROG] = {0};
-  const uint8_t* codeStart = b + q + strLen;
+  const uint8_t* codeStart = b + q + strLen + (size_t)nRetain * 2;
   for (int i = 0; i < nProg; i++) {
     if (!verify(codeStart + t->prog[i].off, t->prog[i].len, i, nProg, &calls[i], nLib, strLen)) { free(t); return LVM_E_CODE; }
   }

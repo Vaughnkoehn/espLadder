@@ -1,4 +1,4 @@
-import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW } from './model.js';
+import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, RETAIN_FW } from './model.js';
 import { compileProject } from './compiler.js';
 import { parsePackage, crc32 } from './package.js';
 import { scan, createRuntime, initTable, applyForces } from './vm.js';
@@ -1908,7 +1908,7 @@ function syncLists() {
 
 // View-only sort: the tag order in the project (and its data table slots) never changes.
 let tagSort = { f: '', dir: 1 };
-const SORT_COLS = [['name', 'Name'], ['type', 'Data type'], ['kind', 'Kind'], ['pin', 'Pin'], ['pull', 'Pull'], ['invert', 'Invert'], ['preset', 'Preset / start'], ['desc', 'Description'], ['mqtt', 'MQTT']];
+const SORT_COLS = [['name', 'Name'], ['type', 'Data type'], ['kind', 'Kind'], ['pin', 'Pin'], ['pull', 'Pull'], ['invert', 'Invert'], ['preset', 'Preset / start'], ['desc', 'Description'], ['mqtt', 'MQTT'], ['retain', 'Retain']];
 function tagKey(t, f) {
   if (f === 'type') return t.type || 'BOOL';
   if (f === 'kind') return (t.type || 'BOOL') === 'BOOL' ? t.kind || '' : '';
@@ -1953,6 +1953,7 @@ function drawTags() {
       <td>${preset}</td>
       <td><input data-f="desc" value="${esc(t.desc)}" placeholder="Description"></td>
       <td><div class="mqttcell"><select data-f="mqtt" ${['BOOL', 'INT', 'REAL'].includes(ty) ? '' : 'disabled'} title="Publish this tag to MQTT, accept writes from MQTT, or both">${MQTT_MODES.map(([v, l]) => `<option value="${v}" ${(t.mqtt || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${t.mqtt ? `<input data-f="topic" value="${esc(t.topic || '')}" placeholder="${esc(t.name)}" title="Name of this tag on MQTT. Plain topics: relative to the base topic, subscribe listens on {topic}/set. {base}, {name} (program name) and {client} (client id) can be typed anywhere in it. Sparkplug B: this is the metric name (slashes make folders)." spellcheck="false">` : ''}</div></td>
+      <td class="c">${(() => { const tip = dev ? 'Device tags cannot be retained (the board overwrites them every scan)' : (ty === 'TIMER' || ty === 'COUNTER') ? `Timer/counter retained — accumulator saved every ${project.retainPeriod || 30} s; values from before a power cut may be off by that much` : 'Keep this tag value across power cycles (saved in NVS on the board every N seconds, set in the scan task menu)'; return `<input type="checkbox" data-f="retain" ${t.retain ? 'checked' : ''} ${dev ? 'disabled' : ''} title="${esc(tip)}">`;})()}</td>
       <td class="c valcell">${valueCell(t, i)}</td>
       <td class="c"><button class="mini rowmenu" data-act="tagmenu" data-ti="${i}" title="What you can do with this tag">⋯</button></td></tr>`;
   }).join('');
@@ -2022,6 +2023,7 @@ function onTagsChange(e) {
     else if (t.kind === 'input' && t.pull === 'none' && t.pin === null) t.pull = 'up';
   } else if (f === 'pin') t.pin = e.target.value === '' ? null : +e.target.value;
   else if (f === 'invert') t.invert = e.target.checked;
+  else if (f === 'retain') t.retain = e.target.checked;
   else if (f === 'preset') t.preset = Math.trunc(+e.target.value) || 0;
   else if (f === 'init') t.init = t.type === 'INT' ? Math.trunc(+e.target.value) || 0 : +e.target.value || 0;
   else if (f === 'mqtt') { if (e.target.value) t.mqtt = e.target.value; else { delete t.mqtt; delete t.topic; } renderTags(); }
@@ -2029,7 +2031,7 @@ function onTagsChange(e) {
   else t[f] = e.target.value;
   // A cell that nothing else in the table depends on is saved without redrawing, so Tab and Enter keep working
   // from cell to cell. Type, kind and MQTT change which other cells are usable, so those do redraw.
-  keepTagsDom = ['name', 'desc', 'preset', 'init', 'topic', 'pin', 'pull', 'invert', 'src'].includes(f);
+  keepTagsDom = ['name', 'desc', 'preset', 'init', 'topic', 'pin', 'pull', 'invert', 'src', 'retain'].includes(f);
   try { changed(); } finally { keepTagsDom = false; }
   if (['name', 'desc', 'preset', 'init', 'topic'].includes(f) && e.target.isConnected) e.target.dataset.orig = e.target.value;
 }
@@ -2103,7 +2105,7 @@ function renderDevice() {
   $('#tab-device').innerHTML = `
 <div class="card"><h3>ESP32 over WiFi</h3>
       <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
-      <div class="btngrid"><button data-act="devinfo">Check connection</button></div>
+      <div class="btngrid"><button data-act="devinfo">Check connection</button><button data-act="devrestart">Restart</button></div>
       <pre id="devinfo" class="console small">${esc(devInfoText)}</pre>
 </div>
     <div class="card"><h3>Network</h3>
@@ -2523,6 +2525,7 @@ async function pushProgram(keep) {
   await sendForces(true);  // the board keeps forces of its own, so a download re-states the editor's list
   await storeProject(project.deviceHost, res.crc);
   warnDevTags(project.deviceHost);
+  warnRetainFw(project.deviceHost);
   return true;
 }
 // Device tags are filled in by firmware 0.2.4 and newer; older firmware leaves them at 0.
@@ -2533,6 +2536,13 @@ async function warnDevTags(host) {
     if (verNum(i.fw) < verNum('0.2.4')) cons('warn', `This program has device tags. They need firmware 0.2.4 or newer and stay at 0 on firmware ${i.fw}. Update the firmware in Controller Properties, Firmware.`);
     // Library core busy came later than the rest, so it gets its own line instead of pushing the whole feature's minimum up.
     else if (verNum(i.fw) < verNum(CORE_LOAD_FW) && project.tags.some((t) => t.kind === 'device' && t.src === 13)) cons('warn', `Library core busy needs firmware ${CORE_LOAD_FW} or newer. On firmware ${i.fw} it reads 0, or close to 100 whatever the board is doing, so do not trust it. The other device tags work. Update the firmware in Controller Properties, Firmware.`);
+  } catch { /* the download itself reports connection problems */ }
+}
+async function warnRetainFw(host) {
+  if (!project.tags.some((t) => t.retain)) return;
+  try {
+    const i = await dev.getInfo(host);
+    if (verNum(i.fw) < verNum(RETAIN_FW)) cons('warn', `This program has retained tags. They need firmware ${RETAIN_FW} or newer and will not persist across power cycles on firmware ${i.fw}. Update the firmware in Controller Properties, Firmware.`);
   } catch { /* the download itself reports connection problems */ }
 }
 
@@ -3030,7 +3040,19 @@ async function onDeviceClick(e) {
   if (host) { project.deviceHost = host.value.trim() || 'espladder.local'; persist(); }
   const a = t.dataset.act;
   if (a === 'devinfo') checkDevice();
-  else if (a === 'download') download();
+  else if (a === 'devrestart') {
+    const who = boardLabel(project.deviceHost);
+    if (!(await askConfirm('Restart the board', `Restart ${project.deviceHost}${who ? ` (${who})` : ''}? Its outputs will drop while it restarts.`, 'Restart', true))) return;
+    try {
+      await dev.restart(project.deviceHost);
+      cons('info', `Restart sent to ${project.deviceHost}. It will be back in a few seconds.`);
+      devInfoText = 'Restarting...';
+      const el = $('#devinfo'); if (el) el.textContent = devInfoText;
+      setTimeout(checkDevice, 6000);
+    } catch {
+      cons('warn', `Could not reach ${project.deviceHost}.`);
+    }
+  } else if (a === 'download') download();
   else if (a === 'devrun' || a === 'devstop') {
     try { await dev.setRun(project.deviceHost, a === 'devrun'); toast(a === 'devrun' ? 'Running' : 'Stopped'); } catch { toast('Could not reach the device'); }
     checkDevice();
@@ -3886,9 +3908,6 @@ function openControllerMenu() {
     { label: 'Remove all forces', fn: removeAllForces, disabled: !nForced, danger: true },
     { sep: true },
     { label: 'Properties...', fn: openDevice },
-    { label: 'Network settings...', fn: () => openSection('Network') },
-    { label: 'Firmware: build and upload...', fn: () => openSection('Firmware (build and flash)') },
-    { label: 'Export firmware .bin...', fn: () => openSection('Export') },
   ]);
 }
 
@@ -4346,10 +4365,20 @@ function setScanTime(x, y) {
     toast(`Scan time ${n} ms. Download to apply it.`);
   }, true);
 }
+function setRetainPeriod(x, y) {
+  miniPrompt(x, y, 'Save retained tags every (s)', String(project.retainPeriod || 30), (v) => {
+    const n = Math.min(65535, Math.max(1, Math.round(+v) || 0));
+    if (!(n >= 1)) return toast('Enter 1 to 65535 seconds');
+    if (n === project.retainPeriod) return;
+    snap(); project.retainPeriod = n; changed();
+    toast(`Retained tags saved every ${n} s. Download to apply it.`);
+  }, true);
+}
 function onTaskMenu(e) {
   e.preventDefault();
   openMenu([
     { label: `Scan time (${project.scanMs || 10} ms)...`, fn: () => setScanTime(e.clientX, e.clientY) },
+    { label: `Retain period (${project.retainPeriod || 30} s)...`, fn: () => setRetainPeriod(e.clientX, e.clientY) },
     { label: 'Add a program', fn: () => $('#progbar [data-act="addprog"]')?.click(), disabled: !ed() },
   ], e.clientX, e.clientY);
 }

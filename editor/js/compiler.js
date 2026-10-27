@@ -1,7 +1,8 @@
-// Compiles a project (tags + programs) into an LDR2 package.
+// Compiles a project (tags + programs) into an LDR4 package.
 // Tags are referenced by name (or Name.MEMBER for timers and counters). Slots are assigned by model.js slotMap.
 import { buildMqttMap } from './mqtt.js';
 import { DEV_BASE, deviceSource, OPS, CONTACTS, COILS, COMPARES, MATHS, TIMERS, COUNTERS, KINDS, DT_SIZE, PROG_MODES, TYPES, TYPE_SIZE, MEMBERS, INSTR, validName, tagByName, slotMap, parseRef, adopt, isOutputLike } from './model.js';
+const MAX_RETAIN = 256;
 import { buildPackage } from './package.js';
 import { resolveLib, getManifest, manifestHash, ARG_TYPE_CODE, RET_TYPE_CODE } from './libs.js';
 
@@ -277,8 +278,20 @@ export function compileProject(project, board) {
     libs.push({ name: man.id, hash: manifestHash(man), args: (man.settings || []).map((st) => Math.trunc(+(inst.settings?.[st.name] ?? st.default ?? 0)) || 0) });
   }
   if (libs.length > 8) err('At most 8 library instances', 'libs');
+  const retains = [];
+  for (const t of project.tags) {
+    if (!t.retain) continue;
+    if (t.kind === 'device') { warn(`Device tag "${t.name}" cannot be retained (the board overwrites it every scan)`, 'tags'); continue; }
+    const ty = t.type || 'BOOL', base = sm.bases.get(t.name)?.base;
+    if (base === undefined) continue;
+    const size = TYPE_SIZE[ty] || 1;
+    if (retains.length + size > MAX_RETAIN) { warn(`Too many retained slots (max ${MAX_RETAIN}); "${t.name}" and later tags were skipped`, 'tags'); break; }
+    if (ty === 'TIMER' || ty === 'COUNTER') warn(`Tag "${t.name}" is a ${ty.toLowerCase()} — its accumulator changes every scan; values from up to ${project.retainPeriod || 30} s before a power cut may be lost`, 'tags');
+    for (let i = 0; i < size; i++) retains.push(base + i);
+  }
+  const retainPeriod = Math.min(65535, Math.max(1, project.retainPeriod | 0 || 30));
   const ok = errors.length === 0;
-  const bytes = ok ? buildPackage({ scanMs, nSlots: Math.min(sm.total, DT_SIZE), inputs, outputs, inits, progs, libs, strings: Uint8Array.from(strBytes) }) : null;
+  const bytes = ok ? buildPackage({ scanMs, nSlots: Math.min(sm.total, DT_SIZE), inputs, outputs, inits, progs, libs, strings: Uint8Array.from(strBytes), retains, retainPeriod: retains.length ? retainPeriod : 0 }) : null;
   for (const m of buildMqttMap(project).problems) warn(m, 'Tags');
   return { ok, errors, warnings, bytes, stats: { rungs: totalRungs, programs: project.programs.length, codeBytes: progs.reduce((a, p) => a + p.code.length, 0), inputs: inputs.filter((i) => i.pin < DEV_BASE).length, outputs: outputs.length, tags: project.tags.length, slots: sm.total } };
 }

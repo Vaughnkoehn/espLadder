@@ -166,6 +166,10 @@ http.createServer((req, res) => {
       if (otaPass && url.searchParams.get('pw') !== otaPass) return send(res, 403, { ok: false, err: 'bad password' });
       otaPass = body.trim(); return send(res, 200, { ok: true, otaPass: !!otaPass });
     }
+    if (url.pathname === '/api/restart' && req.method === 'POST') {
+      console.log('mock: restart requested');
+      return send(res, 200, { ok: true, rebooting: true });
+    }
     if (url.pathname === '/api/ap') {
       if (req.method === 'POST') {
         const n = { ...apCfg }; let pass = apCfg.pass;

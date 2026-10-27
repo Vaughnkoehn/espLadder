@@ -15,6 +15,7 @@
 #define LVM_DEV_BASE 200  // an input entry with pin >= this is a device tag (value about the board), not a GPIO
 #define LVM_MAX_DEV 16
 #define LVM_MAX_FORCE 64  // forces installed at once (editor/js/force.js MAX_FORCES)
+#define LVM_MAX_RETAIN 256  // retained slots (editor/js/compiler.js MAX_RETAIN)
 
 enum LvmOp : uint8_t {
   LVM_SOR = 0x01, LVM_EOR = 0x02,
@@ -63,6 +64,9 @@ struct LvmProgram {
   LvmLib lib[LVM_MAX_LIB];
   uint16_t strLen;
   const uint8_t* strings;  // points into the owned buffer below
+  uint16_t nRetain;
+  uint16_t retainPeriodS;
+  uint16_t retain[LVM_MAX_RETAIN];
   uint16_t codeLen;
   uint8_t* code;  // owned, release with lvm_free (string constants follow the code)
 };

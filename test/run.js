@@ -10,7 +10,7 @@ import { espotaSend } from '../helper/espota.js';
 import { startMockOta } from './mock_arduinoota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
 import { compileProject } from '../editor/js/compiler.js';
-import { parsePackage, toHex, crc32 } from '../editor/js/package.js';
+import { buildPackage, parsePackage, toHex, crc32 } from '../editor/js/package.js';
 import { scan, createRuntime, initTable } from '../editor/js/vm.js';
 
 import { buildMqttMap, validTopic, strayBraces, expandWords, topicFull } from '../editor/js/mqtt.js';
@@ -1328,6 +1328,105 @@ function crossCheck(name, proj, vectors, hooks) {
       r = await post('/api/libs/apply', { cpp: '// glue\n', header: '#pragma once\n', deps: [], files: [] });
       ok(r.status === 400, 'a files block that is not an object is refused');
     } finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+}
+
+// ---- Retain (tag persistence across power cycles, LDR4 package format) ----
+{
+
+  const emptyProg = [{ mode: 'scan', intervalMs: 0, code: new Uint8Array(0) }];
+
+  // LDR4 round-trip: buildPackage with retains produces LDR4, parsePackage reads it back
+  {
+    const base = buildPackage({ scanMs: 10, nSlots: 8, inputs: [], outputs: [], inits: [], progs: emptyProg, libs: [], strings: new Uint8Array(0), retains: [2, 5, 7], retainPeriod: 30 });
+    ok(String.fromCharCode(...base.subarray(0, 4)) === 'LDR4', 'buildPackage writes LDR4 magic when retains are present');
+    const p = parsePackage(base);
+    ok(p.retains.length === 3 && p.retains[0] === 2 && p.retains[1] === 5 && p.retains[2] === 7, 'parsePackage returns retain slot indices');
+    ok(p.retainPeriod === 30, 'parsePackage returns retain period');
+  }
+
+  // LDR3 when retainPeriod 0 and no retains: compiler passes retainPeriod 0 when no retained tags
+  {
+    const base = buildPackage({ scanMs: 10, nSlots: 4, inputs: [], outputs: [], inits: [], progs: emptyProg, libs: [], strings: new Uint8Array(0), retains: [], retainPeriod: 0 });
+    ok(String.fromCharCode(...base.subarray(0, 4)) === 'LDR3', 'no retains and period 0 produces LDR3');
+    const p = parsePackage(base);
+    ok(p.retains.length === 0 && p.retainPeriod === 0, 'parsed LDR3 has empty retains and zero period');
+  }
+
+  // LDR3 backward compat: an LDR3 package parses correctly with no retain data
+  {
+    const base = buildPackage({ scanMs: 10, nSlots: 4, inputs: [], outputs: [], inits: [], progs: emptyProg, libs: [], strings: new Uint8Array(0) });
+    ok(String.fromCharCode(...base.subarray(0, 4)) === 'LDR3', 'buildPackage writes LDR3 when no retains are given');
+    const p = parsePackage(base);
+    ok(Array.isArray(p.retains) && p.retains.length === 0 && p.retainPeriod === 0, 'LDR3 package parses with empty retains and zero retainPeriod');
+  }
+
+  // Compiler: a retained tag's slot appears in the retain list
+  {
+    const proj = adopt(JSON.parse(JSON.stringify(newProject(v3))));
+    proj.tags[0].retain = true;  // Start (BOOL input)
+    const rc = compileProject(proj, v3);
+    ok(rc.ok, 'project with a retained input tag compiles');
+    const p = parsePackage(rc.bytes);
+    ok(p.retains.length >= 1 && p.retains.includes(0), 'the first tag slot (0) is in the retain list');
+    ok(p.retainPeriod === 30, 'default retain period is 30 s');
+  }
+
+  // Compiler: custom retain period
+  {
+    const proj = adopt(JSON.parse(JSON.stringify(newProject(v3))));
+    proj.tags[0].retain = true;
+    proj.retainPeriod = 60;
+    const rc = compileProject(proj, v3);
+    ok(rc.ok, 'compiles with custom retain period');
+    const p = parsePackage(rc.bytes);
+    ok(p.retainPeriod === 60, 'custom retain period is written into the package');
+  }
+
+  // Compiler: device tag with retain=true produces a warning, slot is NOT in retain list
+  {
+    const proj = adopt(JSON.parse(JSON.stringify(newProject(v3))));
+    proj.tags.push({ name: 'ScanTime', type: 'INT', kind: 'device', src: 0, retain: true });
+    const rc = compileProject(proj, v3);
+    ok(rc.warnings.some((w) => /cannot be retained/.test(w.msg)), 'device tag with retain=true produces a warning');
+    ok(rc.ok && parsePackage(rc.bytes).retains.length === 0, 'device tag slot is not added to the retain list');
+  }
+
+  // Compiler: timer retained — produces a warning but all 5 slots are added
+  {
+    const proj = adopt(JSON.parse(JSON.stringify(newProject(v3))));
+    proj.tags.push({ name: 'T1', type: 'TIMER', kind: 'memory', retain: true });
+    const rc = compileProject(proj, v3);
+    ok(rc.ok, 'project with retained timer compiles');
+    const p = parsePackage(rc.bytes);
+    ok(p.retains.length === 5, 'all 5 timer slots are in the retain list');
+    ok(rc.warnings.some((w) => /timer/i.test(w.msg)), 'retained timer gets a warning about accumulator timing');
+  }
+
+  // Firmware source: retain logic exists
+  {
+    const fw = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    ok(/loadRetain\(\)/.test(fw), 'firmware has loadRetain');
+    ok(/clearRetain\(\)/.test(fw), 'firmware has clearRetain');
+    ok(/saveRetain\(\)/.test(fw), 'firmware has saveRetain');
+    ok(/Preferences.*retain/.test(fw), 'firmware uses the Preferences namespace "retain"');
+    ok(/saveRetain\(\);/.test(fw), 'saveRetain is called from loop()');
+    ok(fw.includes('#define FW_VERSION "0.2.21"'), 'firmware version is 0.2.21 for retain support');
+  }
+
+  // Firmware header: LDR4 is parsed and retain fields are in LvmProgram
+  {
+    const h = fs.readFileSync(path.join(here, '../firmware/src/ladder_vm.h'), 'utf8');
+    ok(/LVM_MAX_RETAIN/.test(h), 'ladder_vm.h defines LVM_MAX_RETAIN');
+    ok(/uint16_t nRetain/.test(h) && /uint16_t retainPeriodS/.test(h), 'LvmProgram has nRetain and retainPeriodS fields');
+    ok(/uint16_t retain\[LVM_MAX_RETAIN\]/.test(h), 'LvmProgram has retain slot array');
+  }
+
+  // Firmware VM: accepts both LDR3 and LDR4
+  {
+    const vm = fs.readFileSync(path.join(here, '../firmware/src/ladder_vm.cpp'), 'utf8');
+    ok(/isV4/.test(vm) && /isV3/.test(vm), 'ladder_vm.cpp accepts both LDR3 and LDR4');
+    ok(/nRetain > LVM_MAX_RETAIN/.test(vm), 'firmware bounds-checks nRetain');
   }
 }
 

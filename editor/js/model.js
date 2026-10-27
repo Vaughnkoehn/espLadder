@@ -175,6 +175,7 @@ export function adopt(project) {
   // Forces (see editor/js/force.js): a list of {ref, value} plus the master switch. They are saved with the project.
   if (!Array.isArray(project.forces)) project.forces = [];
   if (project.forcesOn === undefined) project.forcesOn = true;
+  if (!project.retainPeriod) project.retainPeriod = 30;
   Object.defineProperty(project, 'rungs', {
     configurable: true, enumerable: false,
     get() { return this.programs[this.active].rungs; },
@@ -256,3 +257,4 @@ export function emptyProject(board) {
 }
 export const EDITOR_FW = '0.2.0';  // firmware version this editor expects (firmware/src/main.cpp FW_VERSION)
 export const CORE_LOAD_FW = '0.2.18';  // device source 13 (Library core busy) needs at least this firmware
+export const RETAIN_FW = '0.2.21';   // retained tag values (NVS save/restore across power cycles)

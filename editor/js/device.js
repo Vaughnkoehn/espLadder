@@ -50,6 +50,7 @@ export const setForces = (h, text) => req(h, '/api/force', { method: 'POST', hea
 export const getAp = (h) => req(h, '/api/ap');
 // text is "key=value" lines from netText() in netcfg.js; the board restarts when it accepts them
 export const setAp = (h, text) => req(h, '/api/ap', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
+export const restart = (h) => req(h, '/api/restart', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '', timeout: 5000 });
 export const setWifi = (h, ssid, pass) =>
   req(h, `/api/wifi?ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent(pass)}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '' });
 
