@@ -43,6 +43,10 @@ export const DEVICE_SOURCES = [
   { id: 11, name: 'Chip temperature (deg C)', type: 'REAL' },
   { id: 12, name: 'Battery voltage (V, Heltec V3)', type: 'REAL' },
   { id: 13, name: 'Library core busy (%) (libraries, WiFi and the web server share that core)', type: 'INT' },
+  { id: 14, name: 'MQTT enabled (broker host set and the switch is on)', type: 'BOOL' },
+  { id: 15, name: 'MQTT connected to the broker', type: 'BOOL' },
+  { id: 16, name: 'MQTT last connect error (0 none, 4 bad login, 5 not allowed, 3 broker unavailable, -2 no answer, -4 timed out)', type: 'INT' },
+  { id: 17, name: 'Sparkplug B online (birth sent, session open)', type: 'BOOL' },
 ];
 export const deviceSource = (id) => DEVICE_SOURCES.find((s) => s.id === id) || null;
 export const kindsFor = (type) => (type === 'BOOL' ? KINDS : ['memory', 'device']);
@@ -256,5 +260,6 @@ export function emptyProject(board) {
   return adopt(p);
 }
 export const EDITOR_FW = '0.2.0';  // firmware version this editor expects (firmware/src/main.cpp FW_VERSION)
+export const MQTT_DEV_FW = '0.2.23';  // device sources 14 to 17 (MQTT status) need at least this firmware
 export const CORE_LOAD_FW = '0.2.18';  // device source 13 (Library core busy) needs at least this firmware
 export const RETAIN_FW = '0.2.21';   // retained tag values (NVS save/restore across power cycles)

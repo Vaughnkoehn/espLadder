@@ -151,6 +151,9 @@ void mqtt_set_name(const char* name) {
 
 bool mqtt_connected() { return isConn; }
 bool mqtt_enabled() { return cfg.enabled; }
+bool mqtt_ready() { return cfg.enabled && cfg.host[0]; }
+int mqtt_last_error() { return (isConn || !cfg.enabled || lastErr == -99) ? 0 : (int)lastErr; }
+bool mqtt_sp_online() { return spOnline; }
 int mqtt_map_count() { return nShared; }
 
 static bool cleanText(const String& s) {

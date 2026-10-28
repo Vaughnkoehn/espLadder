@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.22"
+#define FW_VERSION "0.2.23"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -225,9 +225,9 @@ static bool core0IdleHook() { core0.idle((uint32_t)micros()); return false; }
 // Slow values (about once a second, from loop(), so they cost the scan nothing).
 static void updateSlowDevTags() {
   if (!progValid || !prog.nDev) return;
-  int32_t v[14] = {0};
-  bool want[14] = {false};
-  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src < 14) want[prog.dev[i].src] = true;
+  int32_t v[18] = {0};
+  bool want[18] = {false};
+  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src < 18) want[prog.dev[i].src] = true;
   bool wifi = !apMode && WiFi.status() == WL_CONNECTED;
   v[5] = ESP.getFreeHeap(); v[6] = ESP.getMinFreeHeap(); v[7] = millis() / 1000;
   v[8] = wifi ? WiFi.RSSI() : 0; v[9] = wifi ? 1 : 0; v[10] = (int)esp_reset_reason();
@@ -236,8 +236,9 @@ static void updateSlowDevTags() {
   if (want[12]) v[12] = floatBits(readBatteryV());
 #endif
   v[13] = core0.read((uint32_t)micros());  // always, so its window keeps a steady one second whether or not a tag reads it
+  v[14] = mqtt_ready() ? 1 : 0; v[15] = mqtt_connected() ? 1 : 0; v[16] = mqtt_last_error(); v[17] = mqtt_sp_online() ? 1 : 0;
   xSemaphoreTake(progLock, portMAX_DELAY);
-  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src >= 5 && prog.dev[i].src < 14) dt[prog.dev[i].slot] = v[prog.dev[i].src];
+  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].src >= 5 && prog.dev[i].src < 18) dt[prog.dev[i].slot] = v[prog.dev[i].src];
   xSemaphoreGive(progLock);
 }
 
