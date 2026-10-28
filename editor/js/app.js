@@ -13,14 +13,14 @@ import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
 import { PulseSim, ioxScale } from './ioext.js';
 import { SKILLS } from './skilltext.js';
-import { OLED_MANIFEST, MQTT_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
+import { OLED_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
 import { generateGlue } from './libgen.js';
 import { libFilesSummary } from './libfiles.js';
 import { updateInfo, updateCheck, updateApply, setAutoCheck, setUpdateSource, updateMenuLabel, MANUAL as UPD_MANUAL } from './update.js';
 import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
-import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces } from './mqtt.js';
+import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, MAX_FORCES, FORCE_FW } from './force.js';
 
@@ -2167,7 +2167,7 @@ function renderDevice() {
           <label for="mqSpDev">Device id</label><input id="mqSpDev" value="${esc(mq.cfg?.spdevice || '')}" placeholder="(empty: tags belong to the edge node)" spellcheck="false">
           <label for="mqSpNtp">Time server</label><input id="mqSpNtp" value="${esc(mq.cfg?.spntp ?? SP_DEF_NTP)}" placeholder="(empty: no timestamps)" spellcheck="false"></div>
         <p class="muted small"><span id="mqSpSum">${esc(spSummary({ group: mq.cfg?.spgroup, node: mq.cfg?.spnode, device: mq.cfg?.spdevice }, { group: mq.cfg?.spdefgroup, node: mq.cfg?.spdefnode }, mqWords()))}</span></p></div></div>
-      <div class="btngrid"><button data-act="mqttread">Read from device</button><button class="primary" data-act="mqttsend">Send to device</button><button data-act="mqhelp">Explain this &#9662;</button></div>
+      <div class="btngrid"><button class="primary" data-act="mqttsend">Send to device</button><button data-act="mqhelp">Explain this &#9662;</button></div>
       <div id="mqStatus" class="small">${esc(mq.msg)}</div>
       <div id="mqHelp" ${mq.cfg?.enabled ? '' : 'hidden'}>
       <p class="muted small"><span id="mqHelpTxt">${mqHelpLine(mq.cfg?.plain !== false, !!mq.cfg?.sp)}</span></p></div></div>
@@ -2708,12 +2708,31 @@ async function loadMqttOnOpen() {
     if (!c || c.ok === false || devModal().classList.contains('hidden') || host !== project.deviceHost) return;
     mq.cfg = c;
     try { mq.tpl = await dev.getMqttTpl(host); } catch { /* older firmware */ }
-    mq.msg = `Read from the board. ${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${spStatus(c)}`;
+    mq.msg = `${mqttConnStatus(c)} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${spStatus(c)}`;
     renderDevice();
+    mqttWatch(!c.connected);
   } catch { /* not reachable or no MQTT in this firmware */ }
 }
+// While Properties is open and the broker is not (yet) connected, poll the board's own state every few seconds so the
+// status line moves from "retrying" to "connected" (or shows a new error) by itself, with no Read button needed.
+let mqttTimer = null;
+function mqttWatch(on) {
+  clearInterval(mqttTimer); mqttTimer = null;
+  if (!on) return;
+  mqttTimer = setInterval(async () => {
+    if (devModal().classList.contains('hidden')) return mqttWatch(false);
+    try {
+      const c = await dev.getMqtt(project.deviceHost);
+      if (!c || c.ok === false) return;
+      mq.cfg = c;
+      mq.msg = `${mqttConnStatus(c)} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${spStatus(c)}`;
+      const el = $('#mqStatus'); if (el) el.textContent = mq.msg;
+      if (c.connected) mqttWatch(false);
+    } catch { /* board went quiet, the next tick tries again */ }
+  }, 4000);
+}
 function openDevice() { devModal().classList.remove('hidden'); renderDevice(); checkDevice(); loadMqttOnOpen(); }
-function closeDevice() { devModal().classList.add('hidden'); }
+function closeDevice() { devModal().classList.add('hidden'); mqttWatch(false); }
 // One reminder per kind of download: a full download in Edit mode and an Online mode download are remembered separately.
 const dlKey = (m) => `esp32-ladder-dl-skip-${m === 'live' ? 'live' : 'edit'}`;
 const dlSkipped = (m = mode) => { try { return localStorage.getItem(dlKey(m)) === '1'; } catch { return false; } };
@@ -2857,43 +2876,43 @@ async function syncDeviceState() {
   updatePill();
 }
 
-async function mqttAct(a) {
+// Send to device: the only MQTT button now. Reading is automatic (loadMqttOnOpen, and mqttWatch while not connected).
+async function mqttAct() {
   let warn = '';
   const show = (m) => { mq.msg = m; const el = $('#mqStatus'); if (el) el.textContent = m; };
   try {
-    if (a === 'mqttsend') {
-      const v = (id) => $(id).value.replace(/[\r\n]/g, '').trim();
-      let text = `enabled=${$('#mqEn').checked ? 1 : 0}\nhost=${v('#mqHost')}\nport=${v('#mqPort') || 1883}\nuser=${v('#mqUser')}\nbase=${v('#mqBase')}\nretain=${$('#mqRet').checked ? 1 : 0}\nplain=${$('#mqPlain').checked ? 1 : 0}\nannounce=${$('#mqAnn').checked ? 1 : 0}\natopic=${v('#mqATopic')}\naretain=${$('#mqARet').checked ? 1 : 0}\ninterval=${v('#mqInt') || 0}\n`;
-      if ($('#mqPass').value) text += `pass=${$('#mqPass').value.replace(/[\r\n]/g, '')}\n`;
-      const sp = { on: $('#mqSp').checked, group: v('#mqSpGroup'), node: v('#mqSpNode'), device: v('#mqSpDev'), ntp: v('#mqSpNtp') };
-      const spBad = spCheck(sp);
-      if (spBad.length) return show(spBad.join(' '));
-      text += spText(sp);
-      if (!$('#mqPlain').checked && !sp.on) warn += ' Warning: simple topics and Sparkplug B are both off, so no tag values are sent.';
-      const sb = strayBraces(v('#mqATopic')), bb = strayBraces(v('#mqBase'), false);
-      if (sb.length) warn += ` Warning: the Tag announce topic has ${sb.join(' ')}, only {base}, {name} and {client} are understood in a topic.`;
-      if (bb.length) warn += ` Warning: the Base topic has ${bb.join(' ')}, only {name} and {client} are understood there ({base} would loop).`;
-      const sbi = [['Group id', sp.group], ['Edge node id', sp.node], ['Device id', sp.device]].filter(([, t]) => strayBraces(t).length).map(([n, t]) => `${n} has ${strayBraces(t).join(' ')}`);
-      if (sbi.length) warn += ` Warning: ${sbi.join(', ')}; only {base}, {name} and {client} are understood in a Sparkplug B id.`;
-      mq.cfg = await dev.setMqtt(project.deviceHost, text);
-      if (mq.cfg.ok === false) { mq.cfg = null; return show('The device rejected the settings (check lengths and characters).'); }
-      // A board with older firmware ignores settings it does not know and sends back a list without them. Say so, and keep what was typed in the
-      // card (otherwise the card redraws without Sparkplug B and the typed ids, and it looks as if the settings were lost).
-      { const miss = [];
-        if (sp.on && mq.cfg.sp === undefined) { miss.push('Sparkplug B'); Object.assign(mq.cfg, { sp: true, spgroup: sp.group, spnode: sp.node, spdevice: sp.device, spntp: sp.ntp }); }
-        if (!$('#mqPlain').checked && mq.cfg.plain === undefined) { miss.push('the simple topics switch'); mq.cfg.plain = false; }
-        if (miss.length) warn += ` Warning: the board accepted the other settings, but its firmware has no ${miss.join(' or ')} yet, so that part was NOT saved on the board. Update the firmware (Properties > Firmware, Build and upload) and send again.`; }
-      const tpl = $('#mqTpl').value.replace(/\r/g, '');
-      if (tpl !== (mq.tpl || '')) {
-        const r = await dev.setMqttTpl(project.deviceHost, tpl);
-        if (r.ok === false) return show('The template was not saved: ' + (r.err || 'rejected') + '.');
-        mq.tpl = tpl;
-      }
-      await sendMqttMap();
-    } else { mq.cfg = await dev.getMqtt(project.deviceHost); try { mq.tpl = await dev.getMqttTpl(project.deviceHost); } catch { /* older firmware */ } }
+    const v = (id) => $(id).value.replace(/[\r\n]/g, '').trim();
+    let text = `enabled=${$('#mqEn').checked ? 1 : 0}\nhost=${v('#mqHost')}\nport=${v('#mqPort') || 1883}\nuser=${v('#mqUser')}\nbase=${v('#mqBase')}\nretain=${$('#mqRet').checked ? 1 : 0}\nplain=${$('#mqPlain').checked ? 1 : 0}\nannounce=${$('#mqAnn').checked ? 1 : 0}\natopic=${v('#mqATopic')}\naretain=${$('#mqARet').checked ? 1 : 0}\ninterval=${v('#mqInt') || 0}\n`;
+    if ($('#mqPass').value) text += `pass=${$('#mqPass').value.replace(/[\r\n]/g, '')}\n`;
+    const sp = { on: $('#mqSp').checked, group: v('#mqSpGroup'), node: v('#mqSpNode'), device: v('#mqSpDev'), ntp: v('#mqSpNtp') };
+    const spBad = spCheck(sp);
+    if (spBad.length) return show(spBad.join(' '));
+    text += spText(sp);
+    if (!$('#mqPlain').checked && !sp.on) warn += ' Warning: simple topics and Sparkplug B are both off, so no tag values are sent.';
+    const sb = strayBraces(v('#mqATopic')), bb = strayBraces(v('#mqBase'), false);
+    if (sb.length) warn += ` Warning: the Tag announce topic has ${sb.join(' ')}, only {base}, {name} and {client} are understood in a topic.`;
+    if (bb.length) warn += ` Warning: the Base topic has ${bb.join(' ')}, only {name} and {client} are understood there ({base} would loop).`;
+    const sbi = [['Group id', sp.group], ['Edge node id', sp.node], ['Device id', sp.device]].filter(([, t]) => strayBraces(t).length).map(([n, t]) => `${n} has ${strayBraces(t).join(' ')}`);
+    if (sbi.length) warn += ` Warning: ${sbi.join(', ')}; only {base}, {name} and {client} are understood in a Sparkplug B id.`;
+    mq.cfg = await dev.setMqtt(project.deviceHost, text);
+    if (mq.cfg.ok === false) { mq.cfg = null; return show('The device rejected the settings (check lengths and characters).'); }
+    // A board with older firmware ignores settings it does not know and sends back a list without them. Say so, and keep what was typed in the
+    // card (otherwise the card redraws without Sparkplug B and the typed ids, and it looks as if the settings were lost).
+    { const miss = [];
+      if (sp.on && mq.cfg.sp === undefined) { miss.push('Sparkplug B'); Object.assign(mq.cfg, { sp: true, spgroup: sp.group, spnode: sp.node, spdevice: sp.device, spntp: sp.ntp }); }
+      if (!$('#mqPlain').checked && mq.cfg.plain === undefined) { miss.push('the simple topics switch'); mq.cfg.plain = false; }
+      if (miss.length) warn += ` Warning: the board accepted the other settings, but its firmware has no ${miss.join(' or ')} yet, so that part was NOT saved on the board. Update the firmware (Properties > Firmware, Build and upload) and send again.`; }
+    const tpl = $('#mqTpl').value.replace(/\r/g, '');
+    if (tpl !== (mq.tpl || '')) {
+      const r = await dev.setMqttTpl(project.deviceHost, tpl);
+      if (r.ok === false) return show('The template was not saved: ' + (r.err || 'rejected') + '.');
+      mq.tpl = tpl;
+    }
+    await sendMqttMap();
     const c = mq.cfg;
-    mq.msg = `${c.enabled ? (c.connected ? 'Connected to the broker.' : 'Enabled, not connected yet (retrying every 5 s).') : 'Disabled.'} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${warn}${spStatus(c)}`;
+    mq.msg = `${mqttConnStatus(c)} Base topic ${c.base}, client ${c.clientId}, ${c.tags} tag${c.tags === 1 ? '' : 's'} mapped.${warn}${spStatus(c)}`;
     renderDevice();
+    mqttWatch(!c.connected);
   } catch { show(`Could not reach ${project.deviceHost}, or its firmware has no MQTT. Build and upload the firmware from the Firmware section of this window.`); }
 }
 
@@ -3074,7 +3093,7 @@ async function onDeviceClick(e) {
   else if (a === 'topichelp') openHelp('mqtt-topics');
   else if (a === 'mqtplai') openSkillPopup('espladder-mqtt-template', mqttSkillExtra());
   else if (a === 'mqtplex') { const t = $('#mqTpl'); if (t) t.value = MQ_TPL_EXAMPLE; }
-  else if (a === 'mqttread' || a === 'mqttsend') await mqttAct(a);
+  else if (a === 'mqttsend') await mqttAct();
   else if (a === 'netread' || a === 'netsend') await apAct(a);
   else if (a === 'expbin') await runExport();
   else if (a === 'otabuild' || a === 'otapass') await otaAct(a);
@@ -3334,7 +3353,7 @@ function openAddLibrary() {
   const mine = Object.values(project.manifests || {}).filter((x) => !BUILTIN[x.id]);
   const rows = [
     ...(board().oled ? [{ man: OLED_MANIFEST, once: true, desc: '128x64 OLED screen: clear, text, numbers, lines, boxes, progress bars, brightness' }] : []),
-    { man: MQTT_MANIFEST, once: true, desc: 'Publish numbers and text to an MQTT broker and read values back (broker set in Controller Properties)' },
+
     { man: PULSE_MANIFEST, desc: 'Count pulses and measure frequency, pulse width and period on a GPIO pin (one per signal)' },
     { man: AIN_MANIFEST, desc: 'Analog input: raw reading, millivolts and scaling to engineering units (one per signal)' },
     { man: AOUT_MANIFEST, desc: 'PWM or DAC analog output set as a percentage (one per output)' },

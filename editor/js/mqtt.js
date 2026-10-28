@@ -35,6 +35,27 @@ export const topicFull = (base, topic, w = {}) => {
   return expandWords((rooted || /\{(?:base|name|client)\}/.test(body) ? '' : '{base}/') + body, { ...w, base });
 };
 
+// What a person can do about a failed broker connect: PubSubClient's state() codes (see lastErr in firmware/src/mqtt.cpp).
+const MQTT_ERR = {
+  '-4': 'the broker did not answer within its keepalive time (host reachable? a firewall blocking the port?)',
+  '-3': 'the connection was made, then dropped',
+  '-2': 'could not open a connection to the broker (check the host and port)',
+  1: 'the broker does not support this version of MQTT',
+  2: 'the broker rejected the client ID',
+  3: 'the broker is not accepting connections right now',
+  4: 'the broker rejected the user name or password',
+  5: 'the client is not authorized to connect',
+};
+// One sentence on the connection, from GET /api/mqtt (c.enabled, c.connected, c.wifi, c.err). wifi and err are
+// missing on firmware older than 0.2.22, so this falls back to the old generic wording there.
+export function mqttConnStatus(c = {}) {
+  if (!c.enabled) return 'Disabled.';
+  if (c.connected) return 'Connected to the broker.';
+  if (c.wifi === false) return 'Waiting for the board to join WiFi (no network yet).';
+  const why = MQTT_ERR[c.err];
+  return why ? `Not connected: ${why}. Retrying every 5 s.` : 'Not connected yet (retrying every 5 s).';
+}
+
 // Returns { text, count, problems[] }.
 export function buildMqttMap(project) {
   const lines = [], problems = [];

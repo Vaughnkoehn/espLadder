@@ -62,6 +62,7 @@ static char clientId[32];
 static char defBase[32];
 static uint32_t lastTry = 0;
 static bool triedOnce = false;
+static volatile int lastErr = -99;  // PubSubClient state() after the last failed connect; -99 = nothing tried yet under the current settings
 static Preferences mp;
 static char annName[40];
 static volatile bool annDue = false;
@@ -165,7 +166,8 @@ String mqtt_config_json() {
          ",\"announce\":" + (c.ann ? "true" : "false") + ",\"atopic\":\"" + c.atopic + "\",\"aretain\":" + (c.aret ? "true" : "false") + ",\"interval\":" + c.intervalS + ",\"connected\":" + (isConn ? "true" : "false") + ",\"clientId\":\"" + clientId + "\",\"tags\":" + n +
          ",\"sp\":" + (c.spOn ? "true" : "false") + ",\"spgroup\":\"" + c.spGroup + "\",\"spnode\":\"" + c.spNode + "\",\"spdevice\":\"" + c.spDev +
          "\",\"plain\":" + (c.plain ? "true" : "false") + ",\"spntp\":\"" + c.spNtp + "\",\"spdefgroup\":\"" SP_DEF_GROUP "\",\"spdefnode\":\"" + clientId +
-         "\",\"sponline\":" + (spOnline ? "true" : "false") + ",\"spbdseq\":" + (int)spBd + "}";
+         "\",\"sponline\":" + (spOnline ? "true" : "false") + ",\"spbdseq\":" + (int)spBd +
+         ",\"wifi\":" + (WiFi.status() == WL_CONNECTED ? "true" : "false") + ",\"err\":" + (int)lastErr + "}";
 }
 
 bool mqtt_set_config(const String& text) {
@@ -487,7 +489,7 @@ void mqtt_loop() {
     portENTER_CRITICAL(&mux); cur = cfg; reconf = false; portEXIT_CRITICAL(&mux);
     spDeath();  // Sparkplug: NDEATH by hand first, the DISCONNECT below would suppress the will
     if (client.connected()) client.disconnect();
-    isConn = false; triedOnce = false; ntpStarted = false;
+    isConn = false; triedOnce = false; ntpStarted = false; lastErr = -99;
     client.setServer(cur.host, cur.port);
     client.setCallback(onMessage);
   }
@@ -528,7 +530,7 @@ void mqtt_loop() {
       ok = cur.user[0] ? client.connect(clientId, cur.user, cur.pass, will, 0, true, "offline")
                        : client.connect(clientId, nullptr, nullptr, will, 0, true, "offline");
     }
-    if (!ok) return;
+    if (!ok) { lastErr = client.state(); return; }
     if (cur.spOn) {
       client.publish(will, (const uint8_t*)"", 0, true);  // clear the retained status a plain session left, nothing keeps it true now
       subscribeAll();

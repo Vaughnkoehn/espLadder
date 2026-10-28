@@ -20,6 +20,7 @@ const verGE = (a, b) => { const p = (v) => String(v).split('.').map(Number); con
 let mockFw = '0.2.0';  // test hook: what /api/info reports, so a version gated feature can be tried both ways
 let forces = [], forcesOn = true;  // forces: see editor/js/force.js, applied the same way the firmware does
 let mqttCfg = { enabled: false, host: '', port: 1883, user: '', pass: '', base: '', retain: false, interval: 60, announce: false, atopic: '', aretain: true, sp: false, spgroup: '', spnode: '', spdevice: '', plain: true, spntp: SP_DEF_NTP }, mqttMap = '', mqttTpl = '';
+let mockWifi = true, mockMqttErr = null;  // test hooks: simulate the board having no WiFi yet, or a failed broker connect (PubSubClient state() code)
 export const log = [];
 const inputs = () => prog?.inputs.map((i) => i.bit) ?? [];
 
@@ -183,6 +184,11 @@ http.createServer((req, res) => {
     }
     if (url.pathname === '/mock/ap') return send(res, 200, { cfg: apCfg, last: apLast, wifi: wifiSent });
     if (url.pathname === '/mock/ota') return send(res, 200, { last: otaLast });
+    if (url.pathname === '/mock/mqttstate') {
+      if (url.searchParams.has('wifi')) mockWifi = url.searchParams.get('wifi') === '1';
+      if (url.searchParams.has('err')) { const v = url.searchParams.get('err'); mockMqttErr = v === '' ? null : +v; }
+      return send(res, 200, { ok: true, wifi: mockWifi, err: mockMqttErr });
+    }
     if (url.pathname === '/api/mqtt') {
       if (req.method === 'POST') {
         const next = { ...mqttCfg };
@@ -192,7 +198,8 @@ http.createServer((req, res) => {
         mqttCfg = next;
       }
       const { pass, ...c } = mqttCfg;
-      return send(res, 200, { ...c, hasPass: !!pass, spdefgroup: SP_DEF_GROUP, spdefnode: 'espLadder-mock', sponline: mqttCfg.sp && mqttCfg.enabled && !!mqttCfg.host, spbdseq: 0, connected: mqttCfg.enabled && !!mqttCfg.host, base: mqttCfg.base || '', baseeff: (mqttCfg.base || 'espLadder/mock').replace(/\{name\}/g, 'Main').replace(/\{client\}/g, 'espLadder-mock'), clientId: 'espLadder-mock', tags: mqttMap.split('\n').filter(Boolean).length });
+      const connected = mockWifi && mockMqttErr === null && mqttCfg.enabled && !!mqttCfg.host;
+      return send(res, 200, { ...c, hasPass: !!pass, spdefgroup: SP_DEF_GROUP, spdefnode: 'espLadder-mock', sponline: connected && mqttCfg.sp, spbdseq: 0, connected, wifi: mockWifi, err: mockMqttErr === null ? -99 : mockMqttErr, base: mqttCfg.base || '', baseeff: (mqttCfg.base || 'espLadder/mock').replace(/\{name\}/g, 'Main').replace(/\{client\}/g, 'espLadder-mock'), clientId: 'espLadder-mock', tags: mqttMap.split('\n').filter(Boolean).length });
     }
     if (url.pathname === '/api/mqtttpl') { if (req.method === 'POST') { if (body.length > 1500) return send(res, 400, { ok: false, err: 'too long' }); mqttTpl = body; return send(res, 200, { ok: true }); } res.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' }); return res.end(mqttTpl); }
     if (url.pathname === '/api/force') {

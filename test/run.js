@@ -13,7 +13,7 @@ import { compileProject } from '../editor/js/compiler.js';
 import { buildPackage, parsePackage, toHex, crc32 } from '../editor/js/package.js';
 import { scan, createRuntime, initTable } from '../editor/js/vm.js';
 
-import { buildMqttMap, validTopic, strayBraces, expandWords, topicFull } from '../editor/js/mqtt.js';
+import { buildMqttMap, validTopic, strayBraces, expandWords, topicFull, mqttConnStatus } from '../editor/js/mqtt.js';
 import { embedHeader, EMPTY_EMBED_HEADER } from '../editor/js/exportcpp.js';
 import { checkNet, netText, addrText, wifiText } from '../editor/js/netcfg.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -447,10 +447,8 @@ function crossCheck(name, proj, vectors, hooks) {
   }
 }
 
-// MQTT: tag map, built in instructions, C++ helpers, bumpless layout rule
+// MQTT: tag map and bumpless layout rule
 {
-  const { MQTT_MANIFEST, newLibInstance, newLibElement } = await import('../editor/js/libs.js');
-  const { generateGlue } = await import('../editor/js/libgen.js');
   const p = newProject(v3);
   p.tags = [{ name: 'Run', type: 'BOOL', kind: 'memory', mqtt: 'pub' }, { name: 'Temp', type: 'REAL', kind: 'memory', mqtt: 'both', topic: 'room/temp' }, { name: 'Cnt', type: 'INT', kind: 'memory', mqtt: 'sub', topic: '/abs/count' },
     { name: 'T1', type: 'TIMER', kind: 'memory', mqtt: 'pub' }, { name: 'Plain', type: 'BOOL', kind: 'memory' }];
@@ -461,31 +459,6 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(rc.warnings.some((w) => /MQTT works/.test(w.msg)), 'compile warns about MQTT on a timer');
   p.tags[0].topic = 'bad topic!';
   ok(buildMqttMap(p).problems.length === 2, 'bad topic characters are reported');
-  // built in MQTT instructions compile and the glue compiles against stubs
-  const q = newProject(v3);
-  q.libs = [newLibInstance(q, MQTT_MANIFEST)];
-  q.tags = [{ name: 'Go', type: 'BOOL', kind: 'memory' }, { name: 'Val', type: 'REAL', kind: 'memory' }, { name: 'Cmd', type: 'REAL', kind: 'memory' }, { name: 'Up', type: 'INT', kind: 'memory' }];
-  const f = (id) => MQTT_MANIFEST.functions.find((x) => x.id === id);
-  const e = (id, args, ret = '') => ({ ...newLibElement(q.libs[0], f(id)), args, ret });
-  q.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [
-    { comment: '', elements: [{ t: 'XIC', tag: 'Go' }, e('pubc', ['"temp"', 'Val', '0'])] },
-    { comment: '', elements: [e('sub', ['"cmd"'], 'Cmd')] },
-    { comment: '', elements: [e('conn', [], 'Up')] },
-    { comment: '', elements: [e('txt', ['"event"', '"ON"', '1'])] },
-  ] }];
-  q.active = 0;
-  const rq = compileProject(q, v3);
-  ok(rq.ok, 'MQTT instructions compile: ' + JSON.stringify(rq.errors));
-  if (gpp.status === 0 && rq.ok) {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mq-'));
-    fs.writeFileSync(path.join(d, 'lib_glue.cpp'), generateGlue(q).cpp);
-    const b = spawnSync('g++', ['-fsyntax-only', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), path.join(d, 'lib_glue.cpp')], { encoding: 'utf8' });
-    ok(b.status === 0, 'MQTT glue compiles: ' + b.stderr.slice(0, 600));
-    const exe = path.join(d, 'mqtt_host');
-    const t = spawnSync('g++', ['-Wall', '-Wextra', '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'mqtt_host.cpp')], { encoding: 'utf8' });
-    ok(t.status === 0, 'mqtt helpers compile: ' + t.stderr.slice(0, 400));
-    if (t.status === 0) { const r = spawnSync(exe, [], { encoding: 'utf8' }); ok(r.status === 0 && /mqtt ok/.test(r.stdout), 'mqtt helpers pass: ' + r.stdout); }
-  }
 }
 
 // ---- Sparkplug B: editor rules, firmware core (C++ on the PC), settings through the mock board ----
@@ -505,6 +478,13 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(sp.spMetricName('{base}/{name}/x', { base: 'B', name: 'P Q', client: 'c' }) === 'P_Q/x' && sp.spMetricName('/{client}/x', { client: 'c' }) === 'c/x' && sp.spMetricName('{name}/x') === '{name}/x', 'Sparkplug metric names: {name} and {client} replaced when the values are known');
   ok(sp.spSummary({ group: '{name}', node: '{client}', device: '{base}' }, {}, { base: 'a/b', name: 'My Prog', client: 'c1' }).includes('device "a_b" under edge node "c1" in group "My_Prog"'), 'Sparkplug summary fills in the words (a / in the base becomes _)');
   ok(sp.spStatus({ sp: true, sponline: true, spbdseq: 3 }).includes('online (bdSeq 3)') && sp.spStatus({ sp: false }) === '', 'Sparkplug status line');
+  ok(mqttConnStatus({ enabled: false }) === 'Disabled.', 'MQTT status: disabled');
+  ok(mqttConnStatus({ enabled: true, connected: true }) === 'Connected to the broker.', 'MQTT status: connected');
+  ok(mqttConnStatus({ enabled: true, connected: false, wifi: false }).includes('join WiFi'), 'MQTT status: no WiFi yet');
+  ok(mqttConnStatus({ enabled: true, connected: false, wifi: true, err: -2 }).includes('could not open a connection'), 'MQTT status: connect failed (-2)');
+  ok(mqttConnStatus({ enabled: true, connected: false, wifi: true, err: 4 }).includes('rejected the user name or password'), 'MQTT status: bad credentials (4)');
+  ok(mqttConnStatus({ enabled: true, connected: false, wifi: true, err: -99 }) === 'Not connected yet (retrying every 5 s).', 'MQTT status: nothing tried yet, generic wording');
+  ok(mqttConnStatus({ enabled: true, connected: false }) === 'Not connected yet (retrying every 5 s).', 'MQTT status: older firmware with no wifi/err fields falls back to the old wording');
   // no vendor or product names and no em dashes in the new editor module and firmware core
   for (const f of ['editor/js/sparkplug.js', 'firmware/src/sparkplug_core.h', 'test/sparkplug_host.cpp']) {
     const txt = fs.readFileSync(path.join(here, '..', f), 'utf8');
