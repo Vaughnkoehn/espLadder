@@ -541,13 +541,13 @@ function crossCheck(name, proj, vectors, hooks) {
       };
       const dump = Object.fromEntries(spawnSync(exe, ['--dump'], { encoding: 'utf8' }).stdout.trim().split('\n').map((l) => l.split(' ')));
       const nb = decodePayload(dump.NBIRTH);
-      ok(nb.seq === 0 && nb.ts === 1700000000123n && nb.metrics.map((m) => m.name).join(',') === 'bdSeq,Node Control/Rebirth,Run,Temp,Cnt', 'Node decode: NBIRTH names, seq and timestamp');
-      ok(nb.metrics[0].dt === 4 && nb.metrics[0].value === 7 && nb.metrics[1].dt === 11 && nb.metrics[1].value === false && nb.metrics[2].dt === 11 && nb.metrics[2].value === true, 'Node decode: bdSeq Int64, Rebirth Boolean false, Run Boolean true');
-      ok(nb.metrics[3].dt === 9 && nb.metrics[3].value === -12.5 && nb.metrics[4].dt === 3 && nb.metrics[4].value === -42, 'Node decode: Float and negative Int32');
+      ok(nb.seq === 0 && nb.ts === 1700000000123n && nb.metrics.map((m) => m.name).join(',') === 'bdSeq,Node Control/Rebirth,Run,Temp,Cnt,WriteOnly', 'Node decode: NBIRTH names, seq and timestamp');
+      ok(nb.metrics[0].dt === 8 && nb.metrics[0].value === 7 && nb.metrics[1].dt === 11 && nb.metrics[1].value === false && nb.metrics[2].dt === 11 && nb.metrics[2].value === true, 'Node decode: bdSeq UInt64, Rebirth Boolean false, Run Boolean true');
+      ok(nb.metrics[3].dt === 9 && nb.metrics[3].value === -12.5 && nb.metrics[4].dt === 3 && nb.metrics[4].value === -42 && nb.metrics[5].dt === 3 && nb.metrics[5].value === 9, 'Node decode: Float, negative Int32, and subscribe-only Int32 in birth');
       const nd = decodePayload(dump.NDATA);
       ok(nd.seq === 255 && nd.metrics.map((m) => m.name).join(',') === 'Temp,Cnt' && nd.metrics.every((m) => m.dt === undefined && m.ts === 1700000000128n), 'Node decode: NDATA has changed metrics only, no datatype, seq 255');
       const db = decodePayload(dump.DBIRTH);
-      ok(db.seq === 1 && db.metrics.map((m) => m.name).join(',') === 'Run,Temp,Cnt', 'Node decode: DBIRTH metrics');
+      ok(db.seq === 1 && db.metrics.map((m) => m.name).join(',') === 'Run,Temp,Cnt,WriteOnly', 'Node decode: DBIRTH metrics');
       const d0 = decodePayload(dump.NDEATH0), d200 = decodePayload(dump.NDEATH200);
       ok(d0.seq === undefined && d0.ts === undefined && d0.metrics.length === 1 && d0.metrics[0].name === 'bdSeq' && d0.metrics[0].value === 0 && d200.metrics[0].value === 200, 'Node decode: NDEATH has only bdSeq, no seq');
       ok(Buffer.from(dump.NDEATH200, 'hex').indexOf(0) < 0, 'NDEATH for bdSeq 200 has no zero byte');

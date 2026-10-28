@@ -2105,7 +2105,7 @@ function renderDevice() {
   $('#tab-device').innerHTML = `
 <div class="card"><h3>ESP32 over WiFi</h3>
       <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
-      <div class="btngrid"><button data-act="devinfo">Check connection</button><button data-act="devrestart">Restart</button></div>
+      <div class="btngrid"><button data-act="devinfo">Check connection</button></div>
       <pre id="devinfo" class="console small">${esc(devInfoText)}</pre>
 </div>
     <div class="card"><h3>Network</h3>
@@ -3033,6 +3033,19 @@ async function apAct(a) {
   } catch (e) { say('Not sent: ' + (e && e.message ? e.message : 'could not reach the board')); }
 }
 
+async function restartController() {
+  const who = boardLabel(project.deviceHost);
+  if (!(await askConfirm('Restart the board', `Restart ${project.deviceHost}${who ? ` (${who})` : ''}? Its outputs will drop while it restarts.`, 'Restart', true))) return;
+  try {
+    await dev.restart(project.deviceHost);
+    cons('info', `Restart sent to ${project.deviceHost}. It will be back in a few seconds.`);
+    devInfoText = 'Restarting...';
+    const el = $('#devinfo'); if (el) el.textContent = devInfoText;
+    setTimeout(checkDevice, 6000);
+  } catch {
+    cons('warn', `Could not reach ${project.deviceHost}.`);
+  }
+}
 async function onDeviceClick(e) {
   const t = e.target.closest('[data-act]');
   if (!t) return;
@@ -3040,19 +3053,8 @@ async function onDeviceClick(e) {
   if (host) { project.deviceHost = host.value.trim() || 'espladder.local'; persist(); }
   const a = t.dataset.act;
   if (a === 'devinfo') checkDevice();
-  else if (a === 'devrestart') {
-    const who = boardLabel(project.deviceHost);
-    if (!(await askConfirm('Restart the board', `Restart ${project.deviceHost}${who ? ` (${who})` : ''}? Its outputs will drop while it restarts.`, 'Restart', true))) return;
-    try {
-      await dev.restart(project.deviceHost);
-      cons('info', `Restart sent to ${project.deviceHost}. It will be back in a few seconds.`);
-      devInfoText = 'Restarting...';
-      const el = $('#devinfo'); if (el) el.textContent = devInfoText;
-      setTimeout(checkDevice, 6000);
-    } catch {
-      cons('warn', `Could not reach ${project.deviceHost}.`);
-    }
-  } else if (a === 'download') download();
+  else if (a === 'devrestart') restartController();
+  else if (a === 'download') download();
   else if (a === 'devrun' || a === 'devstop') {
     try { await dev.setRun(project.deviceHost, a === 'devrun'); toast(a === 'devrun' ? 'Running' : 'Stopped'); } catch { toast('Could not reach the device'); }
     checkDevice();
@@ -3891,16 +3893,14 @@ function insertItems(withCommon) {
 function openInsertMenu() { menuAt('#btnInsert', insertItems(true)); }
 
 function openControllerMenu() {
-  const m = (v, label) => ({ label, check: mode === v, fn: () => { $('#modeSeg').value = v; setMode(v); } });
   const nForced = forceArr(project).length;
   menuAt('#btnCtl', [
     { label: 'Download', fn: download },
     { label: 'Run', fn: () => runStop(true) },
     { label: 'Stop', fn: () => runStop(false), danger: true },
     { sep: true },
-    m('edit', 'Edit mode'), m('sim', 'Simulate'), m('live', 'Online'),
-    { sep: true },
     { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); } },
+    { label: 'Restart controller...', fn: restartController },
     { label: 'Read program from controller...', fn: readFromController },
     { sep: true },
     { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => toggleForces(!forcesOn(project)), disabled: !nForced },

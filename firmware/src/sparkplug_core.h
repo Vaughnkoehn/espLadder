@@ -22,7 +22,7 @@
 #define SP_REBIRTH_NAME "Node Control/Rebirth"
 #define SP_BDSEQ_NAME "bdSeq"
 
-enum { SP_DT_INT32 = 3, SP_DT_INT64 = 4, SP_DT_FLOAT = 9, SP_DT_BOOLEAN = 11 };
+enum { SP_DT_INT32 = 3, SP_DT_INT64 = 4, SP_DT_UINT64 = 8, SP_DT_FLOAT = 9, SP_DT_BOOLEAN = 11 };
 enum { SP_V_NONE = 0, SP_V_INT, SP_V_LONG, SP_V_FLOAT, SP_V_DOUBLE, SP_V_BOOL, SP_V_OTHER };
 
 // ---------- names and validation ----------
@@ -163,13 +163,14 @@ struct SpCtx {
   bool rebirth;    // include Node Control/Rebirth = false
   // optional (leave out or null): the values of {base}, {name} and {client} inside metric names; null leaves that word as typed
   const char* base; const char* name; const char* client;
+  bool allTags; // when true, include all tags in births (not just publish-flagged ones)
 };
 static inline bool sp_src(void* c, int i, SpMetricOut* m) {
   const SpCtx& x = *(const SpCtx*)c;
   static char nbuf[96];   // the expanded name of the metric being encoded (only the MQTT task encodes, one metric at a time)
   *m = SpMetricOut();
   if (x.bd >= 0) {
-    if (i == 0) { m->name = SP_BDSEQ_NAME; m->ts = x.ts; m->dt = SP_DT_INT64; m->withType = true; m->vk = SP_V_LONG; m->u = (uint64_t)x.bd; return true; }
+    if (i == 0) { m->name = SP_BDSEQ_NAME; m->ts = x.ts; m->dt = SP_DT_UINT64; m->withType = true; m->vk = SP_V_LONG; m->u = (uint64_t)x.bd; return true; }
     i--;
   }
   if (x.rebirth) {
@@ -178,7 +179,7 @@ static inline bool sp_src(void* c, int i, SpMetricOut* m) {
   }
   for (int j = 0, k = 0; j < x.n; j++) {
     const MqttEntry& e = x.map[j];
-    if (!(e.flags & 1)) continue;
+    if (!x.allTags && !(e.flags & 1)) continue;
     if (x.sel && !x.sel[j]) continue;
     if (k++ != i) continue;
     m->name = sp_metric_full(nbuf, sizeof nbuf, e.topic, x.base, x.name, x.client) ? nbuf : sp_metric_name(e.topic); m->ts = x.ts; m->withType = x.withType;

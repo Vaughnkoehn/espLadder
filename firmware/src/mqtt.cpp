@@ -326,10 +326,10 @@ static bool spBirth() {
   uint64_t ts = spNowMs();
   bool dev = spDevEff[0] != 0;
   sp_seq_birth(&spSeqNext);
-  SpCtx nb = { localMap, dev ? 0 : nLocal, vals, nullptr, ts, true, (int)spBd, true, spBaseS, spNameS, clientId };
+  SpCtx nb = { localMap, dev ? 0 : nLocal, vals, nullptr, ts, true, (int)spBd, true, spBaseS, spNameS, clientId, true };
   if (!spPublish("NBIRTH", false, ts, sp_seq_take(&spSeqNext), nb)) return false;
   if (dev) {
-    SpCtx db = { localMap, nLocal, vals, nullptr, ts, true, -1, false, spBaseS, spNameS, clientId };
+    SpCtx db = { localMap, nLocal, vals, nullptr, ts, true, -1, false, spBaseS, spNameS, clientId, true };
     if (!spPublish("DBIRTH", true, ts, sp_seq_take(&spSeqNext), db)) return false;
   }
   uint32_t now = millis();

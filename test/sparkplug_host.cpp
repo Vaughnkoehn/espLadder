@@ -9,18 +9,18 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s line %d\n", #c, __LINE__); fails++; } } while (0)
 
 static const struct { const char* k; const char* hex; } GOLD[] = {
-  {"NBIRTH", "08fbd095ffbc3112120a05626453657118fbd095ffbc312004580512210a144e6f646520436f6e74726f6c2f5265626972746818fbd095ffbc31200b700012100a0352756e18fbd095ffbc31200b700112140a0454656d7018fbd095ffbc312009650000ac4112140a03436e7418fbd095ffbc31200350d6ffffff0f12190a096162732f4c6576656c18fbd095ffbc31200965000000001800"},
-  {"NBIRTH_NOTS", "120b0a05626453657120045805121a0a144e6f646520436f6e74726f6c2f52656269727468200b700012090a0352756e200b7001120d0a0454656d702009650000ac41120d0a03436e74200350d6ffffff0f12120a096162732f4c6576656c200965000000001800"},
+  {"NBIRTH", "08fbd095ffbc3112120a05626453657118fbd095ffbc312008580512210a144e6f646520436f6e74726f6c2f5265626972746818fbd095ffbc31200b700012100a0352756e18fbd095ffbc31200b700112140a0454656d7018fbd095ffbc312009650000ac4112140a03436e7418fbd095ffbc31200350d6ffffff0f12160a0957726974654f6e6c7918fbd095ffbc312003504d12190a096162732f4c6576656c18fbd095ffbc31200965000000001800"},
+  {"NBIRTH_NOTS", "120b0a05626453657120085805121a0a144e6f646520436f6e74726f6c2f52656269727468200b700012090a0352756e200b7001120d0a0454656d702009650000ac41120d0a03436e74200350d6ffffff0f120f0a0957726974654f6e6c792003504d12120a096162732f4c6576656c200965000000001800"},
   {"NDATA", "08add195ffbc3112120a0454656d7018add195ffbc31650000b24112120a03436e7418add195ffbc3150ffffffff07120e0a0352756e18add195ffbc3170001801"},
-  {"DBIRTH", "08fbd095ffbc3112100a0352756e18fbd095ffbc31200b700112140a0454656d7018fbd095ffbc312009650000ac4112140a03436e7418fbd095ffbc31200350d6ffffff0f12190a096162732f4c6576656c18fbd095ffbc31200965000000001801"},
+  {"DBIRTH", "08fbd095ffbc3112100a0352756e18fbd095ffbc31200b700112140a0454656d7018fbd095ffbc312009650000ac4112140a03436e7418fbd095ffbc31200350d6ffffff0f12160a0957726974654f6e6c7918fbd095ffbc312003504d12190a096162732f4c6576656c18fbd095ffbc31200965000000001801"},
   {"DDEATH", "08fbd095ffbc311807"},
   {"NCMD_REBIRTH", "08fbd095ffbc3112210a144e6f646520436f6e74726f6c2f5265626972746818fbd095ffbc31200b7001"},
   {"NCMD_WRITE", "08fbd095ffbc3112140a0454656d7018fbd095ffbc312009650000f441120d0a03436e74200350f9ffffff0f12090a0352756e200b700112100a0344626c200a690000000000000440120e0a034c6e6720045894b4e4f4cb03120e0a03537472200c7a0568656c6c6f1863"},
-  {"NDEATH_0", "120b0a05626453657120045800"},
-  {"NDEATH_1", "120b0a05626453657120045801"},
-  {"NDEATH_127", "120b0a0562645365712004587f"},
-  {"NDEATH_128", "120c0a0562645365712004588001"},
-  {"NDEATH_255", "120c0a056264536571200458ff01"}
+  {"NDEATH_0", "120b0a05626453657120085800"},
+  {"NDEATH_1", "120b0a05626453657120085801"},
+  {"NDEATH_127", "120b0a0562645365712008587f"},
+  {"NDEATH_128", "120c0a0562645365712008588001"},
+  {"NDEATH_255", "120c0a056264536571200858ff01"}
 };
 static std::string gold(const char* k) { for (auto& g : GOLD) if (!strcmp(g.k, k)) return g.hex; printf("FAIL no golden %s\n", k); fails++; return ""; }
 static std::string hex(const uint8_t* p, size_t n) { std::string s; char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, 3, "%02x", p[i]); s += b; } return s; }
@@ -54,7 +54,7 @@ static int modeDump() {
   int32_t v[4] = { 1, mqtt_asI(-12.5f), -42, 9 };
   uint8_t sel[4] = { 0, 1, 1, 1 };
   const uint64_t TS = 1700000000123ULL;
-  SpCtx nb = { map, 4, v, nullptr, TS, true, 7, true , nullptr, nullptr, nullptr}, nd = { map, 4, v, sel, TS + 5, false, -1, false , nullptr, nullptr, nullptr}, db = { map, 4, v, nullptr, TS, true, -1, false , nullptr, nullptr, nullptr};
+  SpCtx nb = { map, 4, v, nullptr, TS, true, 7, true , nullptr, nullptr, nullptr, true}, nd = { map, 4, v, sel, TS + 5, false, -1, false , nullptr, nullptr, nullptr}, db = { map, 4, v, nullptr, TS, true, -1, false , nullptr, nullptr, nullptr, true};
   uint8_t b[512];
   struct { const char* k; SpCtx* x; uint64_t ts; int seq; } L[] = { { "NBIRTH", &nb, TS, 0 }, { "NDATA", &nd, TS + 5, 255 }, { "DBIRTH", &db, TS, 1 } };
   for (auto& l : L) { int n = sp_encode_buf(b, sizeof b, l.ts, l.seq, sp_src, l.x); printf("%s %s\n", l.k, hex(b, (size_t)n).c_str()); }
@@ -81,9 +81,9 @@ int main(int argc, char** argv) {
   int32_t v0[5] = { 1, mqtt_asI(21.5f), -42, 77, mqtt_asI(0.0f) };
 
   // ---- encoder against the independent implementation ----
-  SpCtx nb = { map, nm, v0, nullptr, TS, true, 5, true , nullptr, nullptr, nullptr};
-  CHECK(enc(TS, 0, sp_src, &nb) == gold("NBIRTH"));       // subscribe-only tag is left out, a leading '/' is dropped
-  SpCtx nb2 = { map, nm, v0, nullptr, 0, true, 5, true , nullptr, nullptr, nullptr};
+  SpCtx nb = { map, nm, v0, nullptr, TS, true, 5, true , nullptr, nullptr, nullptr, true};
+  CHECK(enc(TS, 0, sp_src, &nb) == gold("NBIRTH"));       // subscribe-only tags included in births, a leading '/' is dropped
+  SpCtx nb2 = { map, nm, v0, nullptr, 0, true, 5, true , nullptr, nullptr, nullptr, true};
   CHECK(enc(0, 0, sp_src, &nb2) == gold("NBIRTH_NOTS"));   // no clock: no timestamps at all
   int32_t v1[5] = { 0, mqtt_asI(22.25f), INT32_MAX, 77, 0 };
   uint8_t sel[5] = { 1, 1, 1, 1, 0 };
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     SpCtx x = { m2, 3, v, nullptr, TS + 50, false, -1, false , nullptr, nullptr, nullptr};
     CHECK(enc(TS + 50, 1, sp_src, &x) == gold("NDATA"));
   }
-  SpCtx db = { map, nm, v0, nullptr, TS, true, -1, false , nullptr, nullptr, nullptr};
+  SpCtx db = { map, nm, v0, nullptr, TS, true, -1, false , nullptr, nullptr, nullptr, true};
   CHECK(enc(TS, 1, sp_src, &db) == gold("DBIRTH"));
   SpCtx none = { map, 0, v0, nullptr, 0, true, -1, false , nullptr, nullptr, nullptr};
   CHECK(enc(TS, 7, sp_src, &none) == gold("DDEATH"));
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
     Got gw, gb; memset(&gw, 0, sizeof gw); memset(&gb, 0, sizeof gb);
     CHECK(sp_decode(w, (size_t)n, collect, &gw) && sp_decode(nbuf, (size_t)bn, collect, &gb));
     CHECK(gw.n == 1 && gb.n == 2 && !strcmp(gw.m[0].name, "bdSeq") && !strcmp(gb.m[0].name, "bdSeq") && gw.m[0].u == (uint64_t)bd && gb.m[0].u == (uint64_t)bd && gw.m[0].vk == SP_V_LONG);
-    CHECK(gw.m[0].dt == SP_DT_INT64 && gb.m[0].dt == SP_DT_INT64);
+    CHECK(gw.m[0].dt == SP_DT_UINT64 && gb.m[0].dt == SP_DT_UINT64);
     if (bd == 0 || bd == 1 || bd == 127 || bd == 128 || bd == 255) { char k[24]; snprintf(k, sizeof k, "NDEATH_%d", bd); CHECK(hex(w, (size_t)n) == gold(k)); }
   }
   {  // patching a CONNECT packet written the way PubSubClient writes it (strlen based, so it sees the placeholder)
