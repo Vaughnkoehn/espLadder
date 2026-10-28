@@ -46,22 +46,6 @@ export const OLED_MANIFEST = {
     { id: 'contrast', name: 'OLED_CONTRAST', label: 'Brightness 0 to 255', args: [{ name: 'level', type: 'int', default: '255' }], ret: null, code: 'u8g2.setContrast(level);' },
   ],
 };
-// MQTT: the client itself lives in the firmware (firmware/src/mqtt.cpp). Broker settings are set in the Device tab.
-// Topics are relative to the device's base topic, or absolute when they start with "/". {base} works anywhere in a topic (for example {base}/x). Tags can also publish or
-// subscribe without any instruction (Tags tab, MQTT column).
-export const MQTT_MANIFEST = {
-  id: 'mqtt', name: 'MQTT', builtin: true,
-  include: [], deps: [],
-  preamble: 'extern void mqtt_publish(const char*, float, bool);\nextern void mqtt_publish_changed(const char*, float, bool);\nextern void mqtt_publish_text(const char*, const char*, bool);\nextern float mqtt_value(const char*);\nextern bool mqtt_connected();',
-  settings: [],
-  functions: [
-    { id: 'pub', name: 'MQTT_PUB', label: 'Publish a number every time the rung is true (use ONS or a timer pulse)', args: [{ name: 'topic', type: 'string', default: '"value"' }, { name: 'value', type: 'float', default: '' }, { name: 'retain', type: 'int', default: '0' }], ret: null, code: 'mqtt_publish(topic, value, retain != 0);' },
-    { id: 'pubc', name: 'MQTT_PUBC', label: 'Publish a number only when it changes', args: [{ name: 'topic', type: 'string', default: '"value"' }, { name: 'value', type: 'float', default: '' }, { name: 'retain', type: 'int', default: '0' }], ret: null, code: 'mqtt_publish_changed(topic, value, retain != 0);' },
-    { id: 'txt', name: 'MQTT_TEXT', label: 'Publish fixed text', args: [{ name: 'topic', type: 'string', default: '"event"' }, { name: 'text', type: 'string', default: '"ON"' }, { name: 'retain', type: 'int', default: '0' }], ret: null, code: 'mqtt_publish_text(topic, text, retain != 0);' },
-    { id: 'sub', name: 'MQTT_SUB', label: 'Latest number received on a topic (ON/OFF read as 1/0)', args: [{ name: 'topic', type: 'string', default: '"cmd"' }], ret: 'float', expr: 'mqtt_value(topic)' },
-    { id: 'conn', name: 'MQTT_CONN', label: 'Result is 1 while connected to the broker', args: [], ret: 'int', expr: '(mqtt_connected() ? 1 : 0)' },
-  ],
-};
 
 // Pulse input: edge interrupt on a GPIO pin (firmware/src/ioext.cpp). The instance counts and times pulses all the time,
 // whether or not a rung calls it; the instructions read the results. Add one instance per signal.
@@ -116,7 +100,7 @@ export const AOUT_MANIFEST = {
     { id: 'set', name: 'AOUT_SET', label: 'Set the output to a percentage, 0 to 100 (while the rung is true)', args: [{ name: 'percent', type: 'float', default: '' }], ret: null, code: '{obj}.set(percent);' },
   ],
 };
-export const BUILTIN = { oled: OLED_MANIFEST, mqtt: MQTT_MANIFEST, pulse: PULSE_MANIFEST, ain: AIN_MANIFEST, aout: AOUT_MANIFEST };
+export const BUILTIN = { oled: OLED_MANIFEST, pulse: PULSE_MANIFEST, ain: AIN_MANIFEST, aout: AOUT_MANIFEST };
 
 export const getManifest = (project, id) => project.manifests?.[id] || BUILTIN[id] || null;
 export const getInstance = (project, name) => (project.libs || []).find((l) => l.name === name) || null;
