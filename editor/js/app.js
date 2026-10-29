@@ -21,6 +21,7 @@ import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
+import { initTouch, touchLifted } from './touch.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, MAX_FORCES, FORCE_FW } from './force.js';
 
@@ -933,6 +934,11 @@ function onPointerDown(e) {
   const t = e.target.closest('[data-act="el"]');
   if (t) drag = { path: t.dataset.path, x: e.clientX, y: e.clientY, active: false };
 }
+// A finger on a rung only drags once it has been held still long enough (touch.js); a swipe scrolls the page.
+function onRungsPointerDown(e) {
+  onPointerDown(e);
+  if (drag && e.pointerType === 'touch') drag.hold = true;
+}
 // Dragging an instruction from the insert bar onto a dot on a rung
 function onPalettePointerDown(e) {
   if (!ed() || e.button !== 0) return;
@@ -980,6 +986,10 @@ function rungDrop(e) {
 }
 function onPointerMove(e) {
   if (!drag) return;
+  if (drag.hold && e.pointerType === 'touch' && !drag.active && !touchLifted()) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 8) drag = null;   // a swipe, not a drag
+    return;
+  }
   if (drag.fromMenu && drag.active) {
     const mn = document.getElementById('ctxmenu');
     if (mn) { const r = mn.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeMenu(); }
@@ -4522,7 +4532,8 @@ async function init() {
   $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
   $('#rungs').addEventListener('click', onRungsClick);
-  $('#rungs').addEventListener('pointerdown', onPointerDown);
+  initTouch();
+  $('#rungs').addEventListener('pointerdown', onRungsPointerDown);
   $('#rungs').addEventListener('contextmenu', onContextMenu);
 
   document.addEventListener('pointermove', onPointerMove);
