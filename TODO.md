@@ -1,5 +1,5 @@
 # TODO - espLadder
-_Last updated: 2026-10-22_
+_Last updated: 2026-10-29_
 
 ## In Progress
 <!-- Claude manages this section -->
@@ -32,6 +32,9 @@ _Last updated: 2026-10-22_
 - Optional wording change in the helper's "PlatformIO not found" message (points at pip), owner's call
 
 ## Done
+- 2026-10-29: Stable tag slots branch (claude/stable-tag-slots) tested in the app (rename, delete, delete then add,
+  Compact, forces, retain, garage project in sync) and main merged into it (MQTT status device tags, license).
+  Branch is ready to merge to main. A pull-up input reading 1 with nothing wired was expected, not a bug.
 - 2026-10-22: Fixed the UI review (ui-review.md, 21 findings). One set of dialog manners (focus goes in, Tab stays
   inside, Enter presses the default, focus goes back, Help closes on Escape, a click outside no longer throws
   away pasted text); the menu bar behaves like one (hover switches, arrows, shortcut column, Ctrl+O, Ctrl+Shift+S,
