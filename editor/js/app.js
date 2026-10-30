@@ -276,7 +276,7 @@ function renderProgram() {
   fitPalette();
   renderProps();
   renderProblems();
-  if (sel && sel.editField) { const f = sel.editField, path = sel.path; sel.editField = null; requestAnimationFrame(() => editInline(path, f)); }
+  if (sel && sel.editField) { const f = sel.editField, path = sel.path; sel.editField = null; editInline(path, f); }
 }
 
 function refreshRungs() {
@@ -1243,8 +1243,8 @@ function onContextMenu(e) {
     renderAll();
     const box = isBox(getEl(project, path).t);
     openMenu([
-      box ? { label: 'Edit parameters', fn: () => requestAnimationFrame(() => openParamDialog(path)) } : { label: 'Edit tag', fn: () => requestAnimationFrame(() => editInline(path, 'tag')) },
-      ...(box ? [] : [{ label: 'Change type', fn: () => requestAnimationFrame(() => editInline(path, 't')) }]),
+      box ? { label: 'Edit parameters', fn: () => openParamDialog(path) } : { label: 'Edit tag', fn: () => editInline(path, 'tag') },
+      ...(box ? [] : [{ label: 'Change type', fn: () => editInline(path, 't') }]),
       { sep: true },
       { label: 'Copy', key: 'Ctrl+C', fn: () => copyEl(false) },
       { label: 'Cut', key: 'Ctrl+X', fn: () => copyEl(true) },
