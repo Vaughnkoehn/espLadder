@@ -463,10 +463,9 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
 .helpitem.hit { border-color: var(--accent, #4c8dff); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
 .helpitem button { margin-top: 4px; }
 
-/* Insert bar lives in the top toolbar; narrow windows fold the less used menus into More */
+/* Insert bar lives in the top toolbar; More (the grouped Insert list) is always on the bar, on a desktop as well as a tablet or phone */
 .palette.inbar { flex: 1 1 300px; min-width: 0; overflow: hidden; flex-wrap: nowrap; margin: 0; padding: 0; background: none; border: 0; border-radius: 0; position: static; white-space: nowrap; }
-.palette.inbar .more { display: none; }
-.palette.inbar.narrow .more { display: inline-flex; }
+.palette.inbar .more { display: inline-flex; }
 .palette.inbar.narrow .full { display: none; }
 .top .spacer { flex: 0 0 0; }
 
