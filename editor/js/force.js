@@ -16,7 +16,7 @@ import { parseRef, tagByName, tagSlot, CONTACTS, COILS } from './model.js';
 
 export const MAX_FORCES = 64;
 // Firmware that answers /api/set (double-click toggles a bit Online).
-export const SET_FW = '0.2.24';
+export const SET_FW = '0.2.25';
 // Firmware that answers /api/force. Older boards take the program but ignore forces.
 export const FORCE_FW = '0.2.15';
 

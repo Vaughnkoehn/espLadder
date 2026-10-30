@@ -305,7 +305,7 @@ function makeTemplate(dir, files) {
   const serve = get(path.join(repo, 'helper/serve.js'));
   ok(serve.includes("'/api/update/source'"), 'the helper can be told where to look');
   ok(serve.includes("'/api/update/check'") && serve.includes("'/api/update/apply'") && serve.includes("'/api/update/info'"), 'the helper has the three update endpoints');
-  ok(/ver: 8/.test(serve), 'the helper reports ver 8, so an older one is called out by the editor');
+  ok(/ver: 9/.test(serve), 'the helper reports ver 9, so an older one is called out by the editor');
   ok(/canApply\(KIND\)/.test(serve), 'apply refuses a copy that cannot install over itself');
   const tray = get(path.join(repo, 'tools/installer/EspLadder.cs'));
   ok(tray.includes('UPDATE-RUN ') && tray.includes('StartUpdate'), 'the tray program acts on the helper line that hands it the setup');
@@ -375,6 +375,7 @@ const exited = (child, ms) => new Promise((res) => { if (child.exitCode !== null
 {
   const stage = tmp('stage'); cleanup.push(stage);
   await stageApp({ repo, out: path.join(stage, 'app'), version: '0.0.0-test' });
+  { const f = path.join(stage, 'app', 'build', 'board-editor.html.gz'); const g = fs.existsSync(f) ? fs.readFileSync(f) : Buffer.alloc(0); ok(g.length > 1000 && g[0] === 0x1f && g[1] === 0x8b, 'the install ships the editor page a board can serve, ready made (no build tools there)'); }
   const data = tmp('data'); cleanup.push(data);
   const port = await freePort();
   const env = { ...process.env, PORT: String(port), ESPLADDER_DATA: data, ESPLADDER_NO_UPDATE_CHECK: '1' };
@@ -388,6 +389,7 @@ const exited = (child, ms) => new Promise((res) => { if (child.exitCode !== null
 
   const a = start(); const r1 = await waitFor(a, /^READY$/m, 20000);
   ok(r1.ok, `launcher reaches READY (${r1.out})`);
+  { const ed = await httpGet(port, '/api/editor/bundle'); ok(ed.status === 200 && ed.body.length > 1000, 'the installed helper hands out the board editor page'); }
   const env1 = await httpGet(port, '/api/env');
   const j = (() => { try { return JSON.parse(env1.body); } catch { return {}; } })();
   ok(env1.status === 200 && j.helper === true, 'helper answers /api/env');

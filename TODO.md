@@ -5,7 +5,7 @@ _Last updated: 2026-10-29_
 <!-- Claude manages this section -->
 
 ## Up Next
-- Flash firmware 0.2.24 to a real board and try double-click toggle Online on a memory bit and an output (not covered by tests: only the mock board and the firmware source text are).
+- Flash firmware 0.2.25 to a real board and try double-click toggle Online on a memory bit and an output (not covered by tests: only the mock board and the firmware source text are).
 - Install espLadder once (dist/installer/espLadder-Setup-0.1.0.exe) so the update button has something to act
   on: a copy run from the source folder can only be updated with git pull. Build a fresh one first, the one on
   disk predates the app window and the update feature.
@@ -33,7 +33,10 @@ _Last updated: 2026-10-29_
 - Optional wording change in the helper's "PlatformIO not found" message (points at pip), owner's call
 
 ## Done
-- 2026-10-29: Double-click on a contact or coil toggles its bit in Simulate and Online (a force that lets go at once); single-click in Simulate no longer toggles; Edit mode double-click no longer edits (right-click Edit tag / Edit parameters, or click the name of a selected instruction). Online uses new POST /api/set, firmware 0.2.24; inputs and device tags are refused Online (a pin overwrites them every scan).
+- 2026-10-29: Double-click on a contact or coil toggles its bit in Simulate and Online (a force that lets go at once); single-click in Simulate no longer toggles; Edit mode double-click no longer edits (right-click Edit tag / Edit parameters, or click the name of a selected instruction). Online uses new POST /api/set, firmware 0.2.25; inputs and device tags are refused Online (a pin overwrites them every scan).
+- 2026-10-29: Stable tag slots branch (claude/stable-tag-slots) tested in the app (rename, delete, delete then add,
+  Compact, forces, retain, garage project in sync) and main merged into it (MQTT status device tags, license).
+  Branch is ready to merge to main. A pull-up input reading 1 with nothing wired was expected, not a bug.
 - 2026-10-22: Fixed the UI review (ui-review.md, 21 findings). One set of dialog manners (focus goes in, Tab stays
   inside, Enter presses the default, focus goes back, Help closes on Escape, a click outside no longer throws
   away pasted text); the menu bar behaves like one (hover switches, arrows, shortcut column, Ctrl+O, Ctrl+Shift+S,

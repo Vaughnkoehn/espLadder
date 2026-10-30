@@ -11,6 +11,7 @@
 <div class="topwrap" id="topwrap">
 <nav class="menubar" aria-label="Menu"><button id="btnFile" title="New, Open, Save, Save As, Preferences">File</button><button id="btnEdit" title="Undo, redo, and cut, copy, paste or delete rungs">Edit</button><button id="btnView" title="Switch page, show the Console, day or night">View</button><button id="btnInsert" title="Every instruction you can add to a rung">Insert</button><button id="btnCtl" title="Download, Run, Stop, forces and the controller settings">Controller</button><button id="btnHelp" title="Getting started, what the Console messages mean, skills for your AI">Help</button></nav>
 <header class="top">
+  <button id="btnDrawer" class="drawerbtn" aria-label="Show the program list and pages" aria-expanded="false">&#9776;</button>
   <button id="projName" class="projlabel" title="Click to rename the project"></button>
       <div id="palette" class="palette inbar">
         <button class="grp more" data-grp="more" title="Timers, counters, compare, math, other and library instructions (the same list is in the Insert menu)">More &#9662;</button>
@@ -25,6 +26,7 @@
 </header>
 <div id="recBanner" class="recbanner hidden" role="status"></div>
 </div>
+<div id="scrim" class="scrim"></div>
 <div class="layout">
 <aside id="side" class="side" aria-label="Controller organizer">
   <div class="sidetree">

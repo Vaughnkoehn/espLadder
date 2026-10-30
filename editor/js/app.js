@@ -1,14 +1,15 @@
-import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, MQTT_DEV_FW, RETAIN_FW } from './model.js';
+import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, compactSlots, slotUsage, slotLayout, bumplessOver, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, MQTT_DEV_FW, RETAIN_FW } from './model.js';
 import { compileProject } from './compiler.js';
 import { parsePackage, crc32 } from './package.js';
 import { scan, createRuntime, initTable, applyForces } from './vm.js';
 import { flowRung } from './flow.js';
 import { renderRung, rungNeed } from './render.js';
 import * as dev from './device.js';
+import { BOARD, BOARD_EDITOR_FW } from './model.js';
 import { boardCopy, packProject, unpackProject, storedState, PROJECT_FW } from './projstore.js';
 import { createLibView } from './libview.js';
 import { checkBoard } from './boardcheck.js';
-import { helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, libReveal, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
+import { helperEditorBundle, helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, libReveal, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
 import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
 import { PulseSim, ioxScale } from './ioext.js';
@@ -21,6 +22,7 @@ import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
+import { initTouch, initDrawer, touchLifted } from './touch.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, toggleTarget, MAX_FORCES, FORCE_FW, SET_FW } from './force.js';
 
@@ -232,7 +234,9 @@ function undo(redo) {
   const from = redo ? redoStack : undoStack, to = redo ? undoStack : redoStack;
   if (!from.length) return;
   to.push(JSON.stringify(project));
+  const top = project.slotTop | 0, seq = project.slotSeq | 0;
   project = adopt(JSON.parse(from.pop()));
+  project.slotTop = Math.max(project.slotTop | 0, top); project.slotSeq = Math.max(project.slotSeq | 0, seq);  // a slot handed out stays burned, so undoing a tag cannot hand its slot to another one
   sel = null;
   changed();            // saved too: an undo that is not saved comes back after a reload
 }
@@ -272,7 +276,7 @@ function renderProgram() {
   fitPalette();
   renderProps();
   renderProblems();
-  if (sel && sel.editField) { const f = sel.editField, path = sel.path; sel.editField = null; requestAnimationFrame(() => editInline(path, f)); }
+  if (sel && sel.editField) { const f = sel.editField, path = sel.path; sel.editField = null; editInline(path, f); }
 }
 
 function refreshRungs() {
@@ -290,8 +294,8 @@ function renderProps() {
   const p = $('#props');
   if (!ed()) {
     p.innerHTML = mode === 'sim'
-      ? '<h4>Simulation</h4><p class="muted">Runs the compiled bytecode in this browser. Double-click a contact or coil to toggle its bit.</p>'
-      : '<h4>Online</h4><p class="muted">Showing live data from the ESP32. Double-click a contact or coil to toggle a memory or output bit (inputs need a force). Switch to Edit to change the program, then download again.</p>';
+      ? '<h4>Simulation</h4><p class="muted">Runs the compiled bytecode in this browser. Double-click (double-tap on a touch screen) a contact or coil to toggle its bit.</p>'
+      : '<h4>Online</h4><p class="muted">Showing live data from the ESP32. Double-click or double-tap a contact or coil to toggle a memory or output bit (inputs need a force). Switch to Edit to change the program, then download again.</p>';
     return;
   }
   if (!sel) { p.innerHTML = '<h4>Properties</h4><p class="muted">Click an instruction, then pick one from the bar to add it to the right. Or drag one from the bar onto a rung. Coils always go to the end.</p>'; return; }
@@ -835,7 +839,7 @@ function onRungsClick(e) {
       const cel = getEl(project, t.dataset.path), top = e.clientY - t.getBoundingClientRect().top < (getEl(project, t.dataset.path)?.t === 'LIB' ? 19 : 24);
       const wasSel = sel && sel.kind === 'el' && sel.path === t.dataset.path;
       // a single click on the instruction name or a parameter of an already selected instruction edits it
-      // (double-click toggles a bit in Simulate and Online; editing is also in the right-click menu)
+      // (double-click or double-tap toggles a bit in Simulate and Online; editing is also in the right-click menu, which a long press opens on touch)
       let ef = null;
       if (cel && cel.t !== 'BR') {
         const rel = e.clientY - t.getBoundingClientRect().top, tc = ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(cel.t);
@@ -944,6 +948,11 @@ function onPointerDown(e) {
   const t = e.target.closest('[data-act="el"]');
   if (t) drag = { path: t.dataset.path, x: e.clientX, y: e.clientY, active: false };
 }
+// A finger on a rung only drags once it has been held still long enough (touch.js); a swipe scrolls the page.
+function onRungsPointerDown(e) {
+  onPointerDown(e);
+  if (drag && e.pointerType === 'touch') drag.hold = true;
+}
 // Dragging an instruction from the insert bar onto a dot on a rung
 function onPalettePointerDown(e) {
   if (!ed() || e.button !== 0) return;
@@ -991,6 +1000,10 @@ function rungDrop(e) {
 }
 function onPointerMove(e) {
   if (!drag) return;
+  if (drag.hold && e.pointerType === 'touch' && !drag.active && !touchLifted()) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 8) drag = null;   // a swipe, not a drag
+    return;
+  }
   if (drag.fromMenu && drag.active) {
     const mn = document.getElementById('ctxmenu');
     if (mn) { const r = mn.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeMenu(); }
@@ -1243,8 +1256,8 @@ function onContextMenu(e) {
     renderAll();
     const box = isBox(getEl(project, path).t);
     openMenu([
-      box ? { label: 'Edit parameters', fn: () => requestAnimationFrame(() => openParamDialog(path)) } : { label: 'Edit tag', fn: () => requestAnimationFrame(() => editInline(path, 'tag')) },
-      ...(box ? [] : [{ label: 'Change type', fn: () => requestAnimationFrame(() => editInline(path, 't')) }]),
+      box ? { label: 'Edit parameters', fn: () => openParamDialog(path) } : { label: 'Edit tag', fn: () => editInline(path, 'tag') },
+      ...(box ? [] : [{ label: 'Change type', fn: () => editInline(path, 't') }]),
       { sep: true },
       { label: 'Copy', key: 'Ctrl+C', fn: () => copyEl(false) },
       { label: 'Cut', key: 'Ctrl+X', fn: () => copyEl(true) },
@@ -1944,6 +1957,28 @@ function renderTags() {
     if (again && !again.disabled) { again.focus(); try { if (keep.s !== null && keep.s !== undefined) again.setSelectionRange(keep.s, keep.e); } catch { /* not a text box */ } }
   }
 }
+// The data table meter: how much of the 1024 slots have been handed out, and how much of that is holes left by deleted tags.
+const pctText = (n, size) => (n > 0 && n * 100 < size ? '<1%' : `${Math.round((n / size) * 100)}%`);
+function slotMeterHtml() {
+  const u = slotUsage(project);
+  const tone = u.usedPct >= 90 ? ' hot' : u.usedPct >= 70 ? ' warm' : '';
+  return `<div class="slotmeter${tone}" id="slotMeter"><div class="slotbar" title="Data table: ${u.live} slots in use, ${u.holes} holes, ${u.size - u.top} never used"><i style="width:${(u.live / u.size) * 100}%"></i><b style="width:${(u.holes / u.size) * 100}%"></b></div>
+    <span class="small">Data table <b>${u.top} of ${u.size}</b> slots (${pctText(u.top, u.size)}).</span>
+    <span class="slotbtns"><button class="mini" data-act="compact" title="Renumber the data table with no holes, then download. Resets all tag values.">Compact and download</button><button class="mini" data-act="slothelp">About this</button></span></div>`;
+}
+// Renumber every tag with no holes, then download. A full download, so the running values are reset.
+async function compactAndDownload() {
+  if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Compact stopped: the program has errors'); return; }
+  const u = slotUsage(project);
+  if (!(await askConfirm('Compact the data table and download', `This renumbers the data table in tag list order, which frees ${u.holes} hole slot${u.holes === 1 ? '' : 's'} (${u.top} of ${u.size} slots handed out now, ${u.live} after). The board cannot keep its running values across that, so the download resets all tag values and restarts timers. Undo brings the old numbering back if you cancel the download.`, 'Compact and download', true))) return;
+  snap();
+  compactSlots(project);
+  changed();
+  if (!compileResult.ok) return;
+  deviceSig = null; compactSure = true;  // the board's layout is not this one any more
+  await download();
+  compactSure = false;
+}
 function drawTags() {
   const b = board();
   const order = project.tags.map((_, i) => i);
@@ -1971,7 +2006,7 @@ function drawTags() {
       <td class="c"><button class="mini rowmenu" data-act="tagmenu" data-ti="${i}" title="What you can do with this tag">⋯</button></td></tr>`;
   }).join('');
   $('#tab-tags').innerHTML = `
-    <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
+    ${slotMeterHtml()}
     <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
     <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     <button class="addrow" data-act="addtag">+ Add row</button>`;
@@ -2058,6 +2093,8 @@ function onTagsClick(e) {
     renderTags(); refreshValues();
     return;
   }
+  if (t.dataset.act === 'compact') return compactAndDownload();
+  if (t.dataset.act === 'slothelp') return openHelp('slots-what');
   if (t.dataset.act === 'addtag' && ed()) {
     if (project.tags.length >= DT_SIZE) return toast('Tag limit reached');
     snap();
@@ -2102,11 +2139,15 @@ let fwLog = '';
 
 // Controller Properties: sections listed on the left, the chosen one on the right.
 let propSec = 'Board';
+// A page the board serves has no computer behind it: nothing that builds or exports firmware.
+const BOARD_HIDDEN = new Set(['Export', 'Firmware (build and flash)']);
 const SEC_NAME = { 'ESP32 over WiFi': 'Connection', 'Firmware (build and flash)': 'Firmware' };
 function propLayout() {
   const pane = document.querySelector('#devModal .proppane'), nav = $('#propNav');
   if (!pane || !nav) return;
-  const cards = [...pane.querySelectorAll('.card:not(.notice)')].filter((c) => c.querySelector('h3'));
+  const all = [...pane.querySelectorAll('.card:not(.notice)')].filter((c) => c.querySelector('h3'));
+  const cards = all.filter((c) => !(BOARD && BOARD_HIDDEN.has(c.querySelector('h3').textContent.trim())));
+  all.forEach((c) => { if (!cards.includes(c)) c.classList.add('hidden'); });
   const names = cards.map((c) => c.querySelector('h3').textContent.trim());
   if (!names.includes(propSec)) propSec = names[0];
   nav.innerHTML = names.map((n) => `<button class="${n === propSec ? 'active' : ''}" data-sec="${esc(n)}">${esc(SEC_NAME[n] || n)}</button>`).join('');
@@ -2117,9 +2158,13 @@ function renderDevice() {
   const b = board();
   $('#tab-device').innerHTML = `
 <div class="card"><h3>ESP32 over WiFi</h3>
-      <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+      <div class="fg"><label for="devHost">Device address</label><input id="devHost" value="${esc(project.deviceHost)}" spellcheck="false"${BOARD ? ' readonly title="This page is served by the controller, so this is always its own address"' : ''}></div>
       <div class="btngrid"><button data-act="devinfo">Check connection</button></div>
       <pre id="devinfo" class="console small">${esc(devInfoText)}</pre>
+      ${BOARD ? '' : `<h4 class="sub">Editor on the board</h4>
+      <p class="muted small">Puts this editor on the board itself, so a phone or tablet on the board's network can open the board's address and edit the running program with no computer. Needs firmware ${BOARD_EDITOR_FW} or newer. Firmware updates do not remove it. Adding or changing libraries still needs this computer.</p>
+      <div class="btngrid"><button data-act="edput">Put the editor on the board</button><button data-act="edrm">Remove it</button></div>
+      <p id="edStatus" class="small" aria-live="polite"></p>`}
 </div>
     <div class="card"><h3>Network</h3>
       <p class="muted small">How the board gets on a network. It can join your WiFi, make a hotspot of its own for a phone to join, or both. A board that has not joined any WiFi always makes its hotspot, so that is how you reach a brand new one: join <code>espLadder-xxxx</code> (password ladder123), set the device address (Connection) to 192.168.4.1, then fill this in. One Send writes both halves and restarts the board once.</p>
@@ -2219,7 +2264,7 @@ async function refreshHelper() {
   if (el) {
     if (!helper) el.textContent = 'Local helper not detected. Start it with: node helper/serve.js and open http://localhost:9091. Firmware build and flash need it.';
     else if (!helper.pio) el.textContent = 'Helper is running but PlatformIO was not found. Install the PlatformIO extension in VS Code, or pip install platformio.';
-    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 8 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
+    else el.textContent = `Helper running. ${helper.pio}` + (helper.ver >= 9 ? '' : ' This helper is older than the editor: close it and start node helper/serve.js again.');
   }
   usbPorts = helper ? await helperPorts() : [];
   drawPortList();
@@ -2292,6 +2337,7 @@ async function installViaAota(ip) {
 // What the picker beside Download currently points at. Its last three entries are actions
 // (Arduino OTA board..., Enter address..., Refresh list), so those fall back to the remembered route.
 function topRoute() {
+  if (BOARD) return 'wifi:' + location.host;   // there is only this board
   const v = $('#portSel')?.value || '';
   return v === '__refresh' || v === '__addr' || v === '__aota' ? portKeep : v;
 }
@@ -2473,7 +2519,7 @@ async function checkDevice() {
   const host = project.deviceHost;
   try {
     const i = await dev.getInfo(host);
-    if (i.ip && !i.ap && /^\d+\.\d+\.\d+\.\d+$/.test(i.ip) && host === project.deviceHost) useIp(i.ip);
+    if (!BOARD && i.ip && !i.ap && /^\d+\.\d+\.\d+\.\d+$/.test(i.ip) && host === project.deviceHost) useIp(i.ip);
     const r = compileResult && compileResult.ok ? compileResult.bytes : null;
     const same = r ? crc32(r.subarray(0, r.length - 4)) === i.crc : null;
     devInfoText = `Connected to ${i.board} (${i.chip}), firmware ${i.fw}\nAddress ${i.ip}${i.ap ? ' (setup network)' : ''}   MAC ${i.mac}\n${i.hasProgram ? (i.run ? 'RUNNING' : 'STOPPED') + `, scan ${i.scanMs} ms` : 'No program loaded'}\nFree heap ${i.freeHeap} bytes` + (i.maxAlloc ? `, largest block ${i.maxAlloc}, lowest ever ${i.minHeap}` : '') + (i.reset ? `\nUp ${i.uptime} s, last restart: ${i.reset}` : '') +
@@ -2493,6 +2539,25 @@ async function checkDevice() {
   if (el) el.textContent = devInfoText;
 }
 
+// Put the editor on the board (or take it off): the helper builds the one-file page, the board stores it and serves it at /.
+async function editorAct(kind) {
+  const host = project.deviceHost, say = (m) => { const el = $('#edStatus'); if (el) el.textContent = m; };
+  try {
+    const info = await dev.getInfo(host);
+    if (verNum(info.fw) < verNum(BOARD_EDITOR_FW)) return say(`This board runs firmware ${info.fw}. Serving the editor needs ${BOARD_EDITOR_FW} or newer, so update the firmware first.`);
+    if (kind === 'rm') { await dev.removeEditor(host); return say('Removed. The board shows its plain status page again.'); }
+    if (!helper) helper = await helperEnv();
+    if (!helper || !(helper.ver >= 9)) return say('This needs the local helper, version 9 or newer. Close it and start it again.');
+    say('Preparing the editor page...');
+    const bytes = await helperEditorBundle();
+    say(`Sending ${Math.round(bytes.length / 1024)} KB to the board...`);
+    const r = await dev.sendEditor(host, bytes);
+    if (!r || r.ok === false) return say('The board refused it: ' + ((r && r.err) || 'no answer'));
+    const addrs = [info.ip, info.apip].filter(Boolean).map((a) => `http://${a}/`);
+    say(`Done (${Math.round(r.bytes / 1024)} KB). On a phone or tablet on the board's network, open ${addrs.join(' or ') || 'the board address'}${info.host ? ` or http://${info.host}.local/` : ''}.`);
+  } catch (e) { say('Could not do that: ' + (e && e.message ? e.message : e)); }
+}
+
 async function runStop(on) {
   const who = boardLabel(project.deviceHost);
   // Stop lets go of every output on a machine that may be running, so it asks, and says which board it means.
@@ -2502,9 +2567,10 @@ async function runStop(on) {
 }
 
 // ---------- download and online edit ----------
-// The data table layout is the tag list in order. A bumpless push is only safe when the tags the device already has did
-// not move, that is when the device's layout is a prefix of the new one (new tags were only added at the end).
-const layoutSig = () => project.tags.map((t) => `${t.name}:${t.type || 'BOOL'}`).join('|') + '|';
+// Every tag keeps its own slot (model.js assignSlots), so renaming, reordering and deleting tags move nothing. A bumpless
+// push is safe when every slot the board already has still means the same thing (bumplessOver). deviceSig is the
+// per slot layout the board is running, null when the editor does not know it.
+let compactSure = false;
 let deviceSig = null, devicePushedCrc = null, pushTimer = null, pushBusy = false, pushState = '';
 const progCrc = () => (compileResult && compileResult.ok ? crc32(compileResult.bytes.subarray(0, compileResult.bytes.length - 4)) : null);
 // After "could not reach" during a download: ask again a few seconds later and say whether the board restarted and why.
@@ -2532,7 +2598,7 @@ async function pushProgram(keep) {
   const res = await dev.sendProgram(project.deviceHost, compileResult.bytes, keep, project.name);
   if (!res.ok) { fail(errText(res.err)); return false; }
   cons('info', `Sent ${compileResult.bytes.length} bytes to ${project.deviceHost}${keep ? ' (kept values)' : ''}`);
-  deviceSig = layoutSig(); devicePushedCrc = progCrc();
+  deviceSig = slotLayout(project); devicePushedCrc = progCrc();
   rememberProg(project.deviceHost); drawPortList(); fillFwPort();
   await sendMqttMap();
   await sendForces(true);  // the board keeps forces of its own, so a download re-states the editor's list
@@ -2686,7 +2752,7 @@ function schedulePush() {
   clearTimeout(pushTimer);
   if (!compileResult.ok) { pushState = 'errors'; updatePill(); return; }
   if (progCrc() === devicePushedCrc && !mapDirty()) { pushState = ''; updatePill(); return; }
-  pushState = deviceSig === null || !layoutSig().startsWith(deviceSig) ? 'layout' : 'pending';
+  pushState = bumplessOver(deviceSig, project) ? 'pending' : 'layout';
   updatePill();
 }
 
@@ -2694,11 +2760,12 @@ async function doPush(manual) {
   clearTimeout(pushTimer);
   if (pushBusy) { pushTimer = setTimeout(() => doPush(manual), 300); return; }
   if (!compileResult.ok) { pushState = 'errors'; updatePill(); if (manual) consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); return; }
-  const bumpless = deviceSig !== null && layoutSig().startsWith(deviceSig);
+  const bumpless = bumplessOver(deviceSig, project);
+  const sure = compactSure; compactSure = false;  // Compact and download already asked
   if (!bumpless) {
     if (!manual) { pushState = 'layout'; updatePill(); return; }
-    if (!(await askConfirm('Download will reset the values', deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
-      : 'Tags were removed, renamed or reordered, so the running values cannot be kept. Download resets all tag values and restarts timers. Continue?', 'Download', true))) return;
+    if (!sure && !(await askConfirm('Download will reset the values', deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
+      : 'The data table no longer lines up with what the board is running (a slot the board uses for one tag is used for another now, which happens when the table ran out of room at the end, or after Compact). Download resets all tag values and restarts timers. Continue?', 'Download', true))) return;
   }
   pushBusy = true; pushState = 'pushing'; updatePill();
   try {
@@ -2818,6 +2885,7 @@ async function ensureLibFirmware() {
   const miss = await libsMissingOnDevice();
   if (!miss) return true;
   helper = helper || await helperEnv();
+  if (BOARD && !helper) { fail('This program uses a library the board does not have, or a different version of one. Adding or changing a library needs the computer: open the editor there, which builds and loads the firmware. Library functions the board already has can be used here.'); return false; }
   if (!helper || !helper.pio) { fail('This project needs library firmware on the board. Building needs the local helper with PlatformIO (node helper/serve.js).'); return false; }
   const route = topRoute();
   if (!(await confirmLibFirmware(miss.bad, miss.glue, route))) return false;
@@ -2884,7 +2952,7 @@ async function syncDeviceState() {
   readDeviceForces();
   try {
     const i = await dev.getInfo(project.deviceHost);
-    if (compileResult.ok && i.hasProgram && i.crc === progCrc()) { deviceSig = layoutSig(); devicePushedCrc = i.crc; }
+    if (compileResult.ok && i.hasProgram && i.crc === progCrc()) { deviceSig = slotLayout(project); devicePushedCrc = i.crc; }
     else if (compileResult.ok && i.hasProgram) pushState = 'layout';
   } catch { /* offline, the pill shows it */ }
   updatePill();
@@ -3086,6 +3154,7 @@ async function onDeviceClick(e) {
   if (host) { project.deviceHost = host.value.trim() || 'espladder.local'; persist(); }
   const a = t.dataset.act;
   if (a === 'devinfo') checkDevice();
+  else if (a === 'edput' || a === 'edrm') editorAct(a === 'edput' ? 'put' : 'rm');
   else if (a === 'devrestart') restartController();
   else if (a === 'download') download();
   else if (a === 'devrun' || a === 'devstop') {
@@ -3843,7 +3912,7 @@ function openFileMenu() {
     { label: 'Import and Export', sub: [
       { label: 'Import a project file...', fn: openProjectFile },
       { label: 'Export the project to a file...', fn: saveAsFile },
-      { label: 'Export firmware .bin...', fn: () => openSection('Export') },
+      ...(BOARD ? [] : [{ label: 'Export firmware .bin...', fn: () => openSection('Export') }]),
     ] },
     { sep: true },
     { label: 'Rename project...', fn: renameProject },
@@ -3935,6 +4004,7 @@ function openControllerMenu() {
     { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); } },
     { label: 'Restart controller...', fn: restartController },
     { label: 'Read program from controller...', fn: readFromController },
+    { label: 'Compact the data table and download...', fn: compactAndDownload },
     { sep: true },
     { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => toggleForces(!forcesOn(project)), disabled: !nForced },
     { label: 'Force list...', fn: () => goTab('forces') },
@@ -4448,6 +4518,7 @@ function onProgBarMenu(e) {
 async function init() {
   boards = window.__BOARDS__ || (await (await fetch('boards.json')).json()).boards;
   try { project = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch { project = null; }
+  const hadSaved = !!project && project.format === 'esp32-ladder';
   if (!project || project.format !== 'esp32-ladder') project = newProject(boards[0]);
   else adopt(project);
   if (!allBoards().some((b) => b.id === project.board)) project.board = boards[0].id;
@@ -4506,7 +4577,9 @@ async function init() {
   $('#palette').addEventListener('click', (e) => { if (suppressClick) return; const b = e.target.closest('[data-ins]'); if (b) insertInstr(b.dataset.ins); });
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
   $('#rungs').addEventListener('click', onRungsClick);
-  $('#rungs').addEventListener('pointerdown', onPointerDown);
+  initTouch();
+  initDrawer();
+  $('#rungs').addEventListener('pointerdown', onRungsPointerDown);
   $('#rungs').addEventListener('contextmenu', onContextMenu);
 
   document.addEventListener('pointermove', onPointerMove);
@@ -4752,8 +4825,34 @@ async function init() {
   $('#progbar').addEventListener('dblclick', (e) => { const c = e.target.closest('.progchip'); if (c && ed()) renameProgram(+c.dataset.pi, e.clientX, e.clientY); });
   initConsole();
   initModals();
+  if (BOARD) { $('#portSel').style.display = 'none'; project.deviceHost = location.host; }
   changed(true);
-  restoreMode();
+  if (BOARD) boardStart(hadSaved).then(restoreMode); else restoreMode();
+}
+
+// First thing on a page the board serves: the controller is the one it was loaded from, and a browser that has no
+// saved project of its own (a phone or tablet opened it for the first time) takes the project the board keeps.
+// A browser that does have one keeps it, so edits made here are never replaced behind your back; the status pill
+// says when it differs from what is running and Controller > Read program from controller still opens the board's copy.
+async function boardStart(hadSaved) {
+  const host = location.host;
+  let info;
+  try { info = await dev.getInfo(host); } catch { cons('error', 'This controller did not answer, so the editor opened without its program.', false); return; }
+  if (hadSaved) return;
+  if (info.proj > 0) {
+    try {
+      const bytes = await dev.getProject(host);
+      if (bytes) {
+        const u = await unpackProject(bytes);
+        openRecovered({ host, info, crc: u.crc, savedAt: u.savedAt, project: u.project });
+        cons('info', 'Opened the project the controller keeps.');
+        return;
+      }
+    } catch (e) { cons('error', 'Could not read the project the controller keeps: ' + (e && e.message || e), false); }
+  } else if (info.hasProgram) {
+    cons('info', 'The controller runs a program, but it has no stored project (it was loaded before it kept one), so only a blank project could be opened. Download once from the computer to give it one.');
+  }
+  if (info.board && allBoards().some((b) => b.id === info.board)) { project.board = info.board; changed(); }
 }
 
 // Online is remembered across a reload (owner: a refresh dropped him back to Edit and he lost the live view).
@@ -4762,6 +4861,7 @@ async function init() {
 async function restoreMode() {
   let want = null;
   try { want = localStorage.getItem('esp32-ladder-mode'); } catch { /* storage may be blocked */ }
+  if (BOARD && !want) want = 'live';   // a controller's own page is for watching and editing the running program
   if (want !== 'live' || !project.deviceHost) return;
   try {
     await dev.getInfo(project.deviceHost);

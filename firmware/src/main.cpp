@@ -20,13 +20,16 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.24"
+#define FW_VERSION "0.2.25"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
 #define PROJECT_TMP "/project.tmp"
+#define EDITOR_PATH "/editor.bin"   // the gzipped editor page the board serves at "/" (see "board served editor" below)
+#define EDITOR_TMP "/editor.tmp"
 static size_t fsFree();
 static size_t projectSize();
+static size_t editorSize();
 
 static int32_t dt[LVM_DT_SIZE];  // data table, one 32 bit slot per tag (REAL values share the slots as floats)
 static LvmRuntime rt;
@@ -502,7 +505,7 @@ static void handleInfo() {
   String s = String("{\"app\":\"espLadder\",\"bin\":true,\"name\":\"") + devName + "\",\"prog\":\"" + progName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_ID "\",\"chip\":\"" BOARD_CHIP "\",\"ip\":\"" + ipString() +
              "\",\"ap\":" + (apMode ? "true" : "false") + ",\"apmode\":" + String(apCfgMode) + ",\"apssid\":\"" + apName + "\",\"apip\":\"" + (((int)WiFi.getMode() & (int)WIFI_MODE_AP) ? WiFi.softAPIP().toString() : String("")) + "\",\"host\":\"" + hostName + "\",\"run\":" + (running ? "true" : "false") +
              ",\"mqtt\":{\"on\":" + String(mqtt_enabled() ? "true" : "false") + ",\"connected\":" + String(mqtt_connected() ? "true" : "false") + "},\"otaPass\":" + String(otaPassSet() ? "true" : "false") + ",\"libs\":" LIB_JSON ",\"hasProgram\":" + (progValid ? "true" : "false") + ",\"scanMs\":" + String(progValid ? prog.scanMs : 0) +
-             ",\"forces\":" + String(nForces) + ",\"forcesOn\":" + (forcesOn ? "true" : "false") + ",\"proj\":" + String(projectSize()) + ",\"fsFree\":" + String(fsFree()) +
+             ",\"forces\":" + String(nForces) + ",\"forcesOn\":" + (forcesOn ? "true" : "false") + ",\"proj\":" + String(projectSize()) + ",\"ed\":" + String(editorSize()) + ",\"fsFree\":" + String(fsFree()) +
              ",\"crc\":" + String(progCrc) + ",\"mac\":\"" + WiFi.macAddress() + "\",\"freeHeap\":" + String(ESP.getFreeHeap()) + ",\"maxAlloc\":" + String(ESP.getMaxAllocHeap()) + ",\"minHeap\":" + String(ESP.getMinFreeHeap()) + ",\"uptime\":" + String(millis() / 1000) + ",\"reset\":\"" + resetReasonName() + "\"}";
   sendJson(200, s);
 }
@@ -630,6 +633,58 @@ static void handleProjectGet() {
   cors();
   server.streamFile(f, "application/octet-stream");
   f.close();
+}
+// ---------- board served editor (POST /api/editor, GET /) ----------
+// The editor page itself, gzipped by the editor's own tools (tools/build_board_editor.mjs) and sent here once from a
+// computer. From then on a phone or tablet on the board's network opens the board's address and gets the editor,
+// which talks to this same address. Stored as one opaque file in LittleFS; OTA does not touch it. POST with
+// delete=1 removes it. Like the project copy it never takes the room the program, forces or MQTT files need.
+static const size_t ED_MAX = 450000;
+static File edFile;
+static size_t edLen = 0;
+static const char* edErr = nullptr;
+static size_t editorSize() {
+  File f = LittleFS.open(EDITOR_PATH, "r");
+  if (!f) return 0;
+  size_t n = f.size(); f.close();
+  return n;
+}
+static void handleEditorUpload() {
+  HTTPUpload& u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    if (edFile) edFile.close();
+    LittleFS.remove(EDITOR_TMP);
+    edErr = nullptr; edLen = 0;
+    edFile = LittleFS.open(EDITOR_TMP, "w");
+    if (!edFile) edErr = "could not open the file";
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (edErr || !edFile) return;
+    if (edLen + u.currentSize > ED_MAX) { edErr = "editor too big"; return; }
+    if (fsFree() < FS_RESERVE + u.currentSize) { edErr = "not enough free space on the board"; return; }
+    if (edFile.write(u.buf, u.currentSize) != u.currentSize) { edErr = "write failed"; return; }
+    edLen += u.currentSize;
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (edFile) edFile.close();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    if (edFile) edFile.close();
+    edErr = "upload aborted";
+  }
+}
+static void handleEditorDone() {
+  if (server.hasArg("delete")) { LittleFS.remove(EDITOR_PATH); sendJson(200, String("{\"ok\":true,\"fsFree\":") + fsFree() + "}"); return; }
+  if (edErr || edLen == 0) {
+    LittleFS.remove(EDITOR_TMP);
+    sendJson(400, String("{\"ok\":false,\"err\":\"") + (edErr ? edErr : "no data") + "\"}");
+    return;
+  }
+  // a gzip file starts 1f 8b; refuse anything else so "/" can never serve garbage
+  File t = LittleFS.open(EDITOR_TMP, "r");
+  bool gz = t && t.size() > 2 && t.read() == 0x1f && t.read() == 0x8b;
+  if (t) t.close();
+  if (!gz) { LittleFS.remove(EDITOR_TMP); sendJson(400, "{\"ok\":false,\"err\":\"not a gzip file\"}"); return; }
+  LittleFS.remove(EDITOR_PATH);
+  if (!LittleFS.rename(EDITOR_TMP, EDITOR_PATH)) { LittleFS.remove(EDITOR_TMP); sendJson(500, "{\"ok\":false,\"err\":\"could not save\"}"); return; }
+  sendJson(200, String("{\"ok\":true,\"bytes\":") + edLen + ",\"fsFree\":" + fsFree() + "}");
 }
 // ---------- trend (scan-exact capture) ----------
 // POST /api/trend: lines "every N", "pre N", "post N", "trig <slot> <none|rise|fall|change|true|false>",
@@ -893,6 +948,17 @@ static void handleApPost() {
   ESP.restart();
 }
 static void handleRoot() {
+  // With the editor on the board, the page the board serves IS the editor (same address, so no CORS and no PC).
+  File ed = LittleFS.open(EDITOR_PATH, "r");
+  if (ed && ed.size() > 0) {
+    cors();
+    server.sendHeader("Content-Encoding", "gzip");   // set here, not left to the web library: the file name has no .gz on purpose
+    server.sendHeader("Cache-Control", "no-cache");
+    server.streamFile(ed, "text/html");
+    ed.close();
+    return;
+  }
+  if (ed) ed.close();
   cors();
   server.send(200, "text/html",
               "<html><body style='font-family:sans-serif'><h3>espLadder runtime " FW_VERSION "</h3>"
@@ -1077,6 +1143,7 @@ void setup() {
   server.on("/api/programbin", HTTP_POST, handleProgBinDone, handleProgBinUpload);
   server.on("/api/project", HTTP_POST, handleProjectDone, handleProjectUpload);
   server.on("/api/project", HTTP_GET, handleProjectGet);
+  server.on("/api/editor", HTTP_POST, handleEditorDone, handleEditorUpload);
   server.on("/api/trend", HTTP_POST, handleTrendPost);
   server.on("/api/trend", HTTP_GET, handleTrendGet);
   server.on("/api/run", HTTP_POST, handleRun);

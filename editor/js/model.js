@@ -97,21 +97,97 @@ export function tagByName(project, name) {
   return project.tags.find((t) => t.name === name);
 }
 
-// Slot layout: tags get slots in list order. BOOL, INT and REAL use one slot, TIMER five, COUNTER seven.
+// Slot layout. A tag keeps the slot it was given (tag.slot, with tag.slotType saying what it was given it for and
+// tag.slotId a number that is new every time a slot is handed out), whatever
+// its place in the list, so renaming, reordering and deleting tags never moves another tag's data. That is what lets an
+// Online download keep the running values. BOOL, INT and REAL use one slot, TIMER five, COUNTER seven.
+//  - A tag with no slot (new, or a project saved before slots were stored) gets the next free one at the end. The first
+//    time an old project opens, every tag is without a slot, so they are numbered in list order: the same layout as before.
+//  - A deleted tag leaves a hole. Holes are not reused, because the board may still hold the old tag's value there. They
+//    stay until Compact (compactSlots), which renumbers everything in list order and needs a full download.
+//  - Changing a tag's type gives it a new slot (a BOOL and a REAL do not mean the same bits); the old slot becomes a hole.
+//  - project.slotTop is the high-water mark: the end of the furthest slot ever handed out since the last compact.
+//    project.slotSeq counts the slotIds handed out. A board's slot is only the same tag if its slotId is the same, so a
+//    new tag that lands in a deleted tag's slot (a full table) is never mistaken for it.
+//  - Only when the end of the table is used up does a new tag take a hole (so a full table still works). The Online
+//    download then notices the board's slot meant something else and does a full download instead of a bumpless one.
+const slotSize = (t) => TYPE_SIZE[t.type || 'BOOL'] || 1;
+export function assignSlots(project) {
+  const tags = project.tags;
+  const legacy = !tags.some((t) => Number.isInteger(t.slot));
+  const occ = [];
+  const free = (s, n) => { for (let i = 0; i < n; i++) if (occ[s + i]) return false; return true; };
+  const take = (s, n) => { for (let i = 0; i < n; i++) occ[s + i] = true; };
+  let top = legacy ? 0 : Math.max(0, project.slotTop | 0);
+  let seq = Math.max(0, project.slotSeq | 0);
+  for (const t of tags) if (Number.isInteger(t.slotId)) seq = Math.max(seq, t.slotId);
+  const todo = [];
+  for (const t of tags) {
+    const n = slotSize(t), ty = t.type || 'BOOL';
+    if (!legacy && Number.isInteger(t.slot) && t.slot >= 0 && t.slotType === ty && free(t.slot, n)) {
+      take(t.slot, n); top = Math.max(top, t.slot + n);
+      if (!Number.isInteger(t.slotId)) t.slotId = ++seq;
+    } else todo.push(t);
+  }
+  for (const t of todo) {
+    const n = slotSize(t);
+    let s = top;
+    if (s + n > DT_SIZE) { for (let a = 0; a + n <= DT_SIZE; a++) if (free(a, n)) { s = a; break; } }
+    t.slot = s; t.slotType = t.type || 'BOOL'; t.slotId = ++seq;
+    take(s, n); top = Math.max(top, s + n);
+  }
+  if (project.slotTop !== top) project.slotTop = top;
+  if (project.slotSeq !== seq) project.slotSeq = seq;
+}
+// Renumber every tag in list order and forget the holes. The board's old values cannot be kept across this, so it is
+// followed by a full download.
+export function compactSlots(project) {
+  for (const t of project.tags) { delete t.slot; delete t.slotType; delete t.slotId; }
+  project.slotTop = 0;
+  assignSlots(project);
+}
+// How full the data table is: top is what has been handed out, live what tags really use, holes what deleted tags left.
+export function slotUsage(project) {
+  slotMap(project);
+  const live = project.tags.reduce((n, t) => n + slotSize(t), 0);
+  const top = project.slotTop | 0;
+  const holes = Math.max(0, top - live);
+  return { size: DT_SIZE, top, live, holes, usedPct: Math.round((top / DT_SIZE) * 100), untilCompactPct: Math.max(0, Math.round(((DT_SIZE - top) / DT_SIZE) * 100)), compactSavesPct: Math.round((holes / DT_SIZE) * 100) };
+}
+// One entry per slot in use: what the board's data table means there. '' is a hole. Two layouts can swap values safely
+// when every slot the board has that is still used means the same thing.
+export function slotLayout(project) {
+  const m = slotMap(project), out = new Array(m.total).fill('');
+  project.tags.forEach((t, i) => { const ty = t.type || 'BOOL', n = slotSize(t); for (let k = 0; k < n; k++) out[m.baseOfIndex[i] + k] = t.slotId + ':' + ty + k; });
+  return out;
+}
+// May a download over the board's current layout keep the running values? Slots past the board's table are new and get
+// their start values; a slot the board has must either be unused in the new layout or mean exactly what it meant.
+export function bumplessOver(deviceLayout, project) {
+  if (!deviceLayout) return false;
+  const now = slotLayout(project);
+  for (let i = 0; i < now.length; i++) {
+    if (!now[i] || i >= deviceLayout.length) continue;
+    if (deviceLayout[i] !== now[i]) return false;
+  }
+  return true;
+}
 const slotCache = new WeakMap();
 export function slotMap(project) {
-  const sig = project.tags.map((t) => `${t.name}:${t.type || 'BOOL'}`).join('|');
-  const c = slotCache.get(project.tags);
-  if (c && c.sig === sig) return c;
+  const tags = project.tags;
+  const sigOf = () => tags.map((t) => `${t.name}:${t.type || 'BOOL'}:${t.slot}:${t.slotType}:${t.slotId}`).join('|');
+  const c = slotCache.get(tags);
+  if (c && c.sig === sigOf()) return c;
+  assignSlots(project);
   const bases = new Map(), baseOfIndex = [];
   let n = 0;
-  project.tags.forEach((t, i) => {
-    baseOfIndex.push(n);
-    if (!bases.has(t.name)) bases.set(t.name, { base: n, idx: i, type: t.type || 'BOOL' });
-    n += TYPE_SIZE[t.type || 'BOOL'] || 1;
+  tags.forEach((t, i) => {
+    baseOfIndex.push(t.slot);
+    if (!bases.has(t.name)) bases.set(t.name, { base: t.slot, idx: i, type: t.type || 'BOOL' });
+    n = Math.max(n, t.slot + slotSize(t));
   });
-  const m = { sig, bases, baseOfIndex, total: n };
-  slotCache.set(project.tags, m);
+  const m = { sig: sigOf(), bases, baseOfIndex, total: n };
+  slotCache.set(tags, m);
   return m;
 }
 export const slotBase = (project, tagIdx) => slotMap(project).baseOfIndex[tagIdx];
@@ -168,7 +244,12 @@ export function flattenBranches(project) {
   for (const pr of project.programs || []) for (const r of pr.rungs || []) walk(r.elements || []);
   return hit;
 }
+// True when this page was served by the controller itself (firmware 0.2.24+, GET /). The page then has no helper and
+// no computer: the controller it talks to is the address it was loaded from, whatever a project file says.
+export const BOARD = typeof window !== 'undefined' && !!window.ESPLADDER_BOARD;
+
 export function adopt(project) {
+  if (BOARD) project.deviceHost = location.host;
   if (!project.programs) {
     project.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: project.rungs || [{ comment: '', elements: [] }] }];
     project.version = Math.max(project.version || 0, 3);
@@ -259,6 +340,7 @@ export function emptyProject(board) {
   p.active = 0;
   return adopt(p);
 }
+export const BOARD_EDITOR_FW = '0.2.24';  // firmware that can store and serve the editor page (POST /api/editor, GET /)
 export const EDITOR_FW = '0.2.0';  // firmware version this editor expects (firmware/src/main.cpp FW_VERSION)
 export const MQTT_DEV_FW = '0.2.23';  // device sources 14 to 17 (MQTT status) need at least this firmware
 export const CORE_LOAD_FW = '0.2.18';  // device source 13 (Library core busy) needs at least this firmware

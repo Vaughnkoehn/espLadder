@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches } from '../editor/js/model.js';
+import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
 import { espotaSend } from '../helper/espota.js';
 import { startMockOta } from './mock_arduinoota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
@@ -1215,7 +1215,7 @@ function crossCheck(name, proj, vectors, hooks) {
     } finally { mk.kill(); }
   }
 
-  // double-click toggle Online: /api/set against the mock board (needs 0.2.24)
+  // double-click toggle Online: /api/set against the mock board (needs 0.2.25)
   {
     const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9188'], { stdio: 'ignore' });
     await new Promise((r) => setTimeout(r, 600));
@@ -1227,7 +1227,7 @@ function crossCheck(name, proj, vectors, hooks) {
       let refused = false;
       try { refused = (await dv.setValue(H, 5, 1)).ok === false; } catch { refused = true; }
       ok(refused, 'old firmware has no /api/set, so the call fails and the editor can say which firmware it needs');
-      await j('/mock/fw?v=0.2.24');
+      await j('/mock/fw?v=0.2.25');
       const slot = tagSlot(p, 'Motor');
       const r1 = await dv.setValue(H, slot, 1);
       ok(r1.ok === true && (await j(`/mock/get?slot=${slot}`)).v === 1, 'set: one write reaches the data table');
@@ -1474,6 +1474,93 @@ function crossCheck(name, proj, vectors, hooks) {
   }
 }
 
+// ---- stable slots: edit tags freely and still download without a reset ----
+{
+  const mkTags = () => {
+    const p = newProject(v3);
+    p.tags = [newTag(p, 'memory', 'BOOL'), newTag(p, 'memory', 'INT'), newTag(p, 'memory', 'TIMER'), newTag(p, 'memory', 'BOOL')];
+    ['A', 'B', 'T', 'C'].forEach((n, i) => { p.tags[i].name = n; });
+    p.programs[0].rungs = [{ comment: '', elements: [] }];
+    return p;
+  };
+  const slots = (p) => Object.fromEntries(p.tags.map((t) => [t.name, tagSlot(p, t.name)]));
+  // a project saved before slots were stored opens with the same layout as before (list order)
+  let p = mkTags();
+  ok(JSON.stringify(slots(p)) === JSON.stringify({ A: 0, B: 1, T: 2, C: 7 }), 'old projects keep their list order layout');
+  const bytes0 = compileProject(p, v3).bytes;
+  for (const t of p.tags) { delete t.slot; delete t.slotType; } delete p.slotTop;
+  ok(Buffer.compare(Buffer.from(bytes0), Buffer.from(compileProject(p, v3).bytes)) === 0, 'an old project compiles to exactly the same bytes');
+  const dev = slotLayout(p);
+  ok(bumplessOver(dev, p) && !bumplessOver(null, p), 'same layout is bumpless, unknown board layout is not');
+  // rename and reorder move nothing
+  p.tags[1].name = 'Renamed';
+  ok(tagSlot(p, 'Renamed') === 1 && bumplessOver(dev, p), 'rename keeps the slot and is bumpless');
+  p.tags.reverse();
+  ok(tagSlot(p, 'Renamed') === 1 && tagSlot(p, 'C') === 7 && tagSlot(p, 'A') === 0 && bumplessOver(dev, p), 'reorder keeps every slot and is bumpless');
+  p.tags.reverse();
+  // delete in the middle leaves a hole, the rest stay, a new tag goes on the end
+  p.tags.splice(1, 1);
+  ok(tagSlot(p, 'T') === 2 && tagSlot(p, 'C') === 7 && bumplessOver(dev, p), 'deleting a tag moves nothing else');
+  let u = slotUsage(p);
+  ok(u.live === 7 && u.top === 8 && u.holes === 1, 'a deleted tag is a hole: ' + JSON.stringify(u));
+  p.tags.push(Object.assign(newTag(p, 'memory', 'INT'), { name: 'New1' }));
+  ok(tagSlot(p, 'New1') === 8 && bumplessOver(dev, p), 'a new tag goes on the end, not into the hole, and is bumpless');
+  // deleting the last tag and adding another does not reuse its slot (the board may still hold the old value)
+  p.tags.pop();
+  p.tags.push(Object.assign(newTag(p, 'memory', 'INT'), { name: 'New2' }));
+  ok(tagSlot(p, 'New2') === 9 && slotUsage(p).top === 10, 'a vacated end slot is not handed out again');
+  // changing the type gives a new slot and leaves a hole
+  const bs = tagSlot(p, 'C');
+  p.tags.find((t) => t.name === 'C').type = 'REAL';
+  ok(tagSlot(p, 'C') !== bs && tagSlot(p, 'C') >= 9, 'a type change moves the tag to a fresh slot');
+  // a copied tag (same slot) does not share a slot with the original
+  const q = mkTags(); slotMap(q);
+  q.tags.push({ ...q.tags[0], name: 'Copy' });
+  ok(tagSlot(q, 'Copy') !== tagSlot(q, 'A') && slotMap(q).total === 9, 'a tag copied with its slot gets its own');
+  // compact closes the holes, and cannot be bumpless over the old layout
+  const before = slotLayout(p);
+  ok(slotUsage(p).holes > 0, 'there are holes before compact');
+  compactSlots(p);
+  u = slotUsage(p);
+  ok(u.holes === 0 && u.top === u.live && !bumplessOver(before, p), 'compact removes every hole and is a full download');
+  ok(p.tags.every((t, i) => t.slot === (i ? p.tags[i - 1].slot + (p.tags[i - 1].type === 'TIMER' ? 5 : p.tags[i - 1].type === 'COUNTER' ? 7 : 1) : 0)), 'compact numbers in list order');
+  // when the end of the table is used up a new tag takes a hole, and that is no longer bumpless
+  const r = newProject(v3); r.tags = [];
+  for (let i = 0; i < DT_SIZE; i++) r.tags.push({ ...newTag(r, 'memory', 'BOOL'), name: 'B' + i });
+  slotMap(r);
+  const devFull = slotLayout(r);
+  r.tags.splice(10, 1);
+  r.tags.push({ ...newTag(r, 'memory', 'BOOL'), name: 'Late' });
+  ok(tagSlot(r, 'Late') === 10 && slotMap(r).total === DT_SIZE, 'a full table hands a hole to the next tag');
+  ok(!bumplessOver(devFull, r), 'a tag that took a hole is not bumpless');
+  // usage numbers and the warning
+  const w = newProject(v3); w.tags = [];
+  for (let i = 0; i < 950; i++) w.tags.push({ ...newTag(w, 'memory', 'BOOL'), name: 'X' + i });
+  slotMap(w);
+  w.tags.splice(0, 40);
+  const uw = slotUsage(w);
+  ok(uw.usedPct === 93 && uw.holes === 40 && uw.untilCompactPct === 7, 'percent used and until compact: ' + JSON.stringify(uw));
+  ok(compileProject(w, v3).warnings.some((x) => /Compact/.test(x.msg)), 'compile warns near the end of the table when there are holes');
+  ok(!compileProject(p, v3).warnings.some((x) => /Compact/.test(x.msg)), 'no warning on a small table');
+  // the program still means the same thing after edits: a rung on A reads the same slot
+  const g = mkTags(); g.tags[0].kind = 'memory';
+  g.programs[0].rungs = [{ comment: '', elements: [{ t: 'XIC', tag: 'A' }, { t: 'OTE', tag: 'C' }] }];
+  const c1 = compileProject(g, v3); ok(c1.ok, 'edit test compiles');
+  g.tags.splice(1, 2);
+  const c2 = compileProject(g, v3); ok(c2.ok && tagSlot(g, 'A') === 0 && tagSlot(g, 'C') === 7, 'rungs keep pointing at the same slots after tags are deleted');
+  // firmware side did not change: it only gets a slot count, and zeroes and inits slots past what it had
+  const vm = fs.readFileSync(new URL('../firmware/src/ladder_vm.cpp', import.meta.url), 'utf8');
+  ok(/p->init\[i\]\.slot >= oldSlots/.test(vm), 'a bumpless load gives start values only to slots the board did not have');
+  // the editor wiring
+  const app = fs.readFileSync(new URL('../editor/js/app.js', import.meta.url), 'utf8');
+  ok(/bumplessOver\(deviceSig, project\)/.test(app) && !/layoutSig/.test(app), 'Online download uses the per slot comparison');
+  ok(/slotTop \| 0, top\)/.test(app) && /slotSeq \| 0, seq\)/.test(app), 'Undo never lowers the slots handed out');
+  ok(/async function compactAndDownload/.test(app) && /Compact the data table and download/.test(app) && /slots-what/.test(app), 'compact button, menu item and help menu item exist');
+  const help = fs.readFileSync(new URL('../editor/js/help.js', import.meta.url), 'utf8');
+  ok(['slots-what', 'slots-holes', 'slots-compact', 'slots-when'].every((id) => help.includes("id: '" + id + "'")), 'help explains stable slots, holes, compact and when a reset is still needed');
+  ok(!/\u2014/.test(help.slice(help.indexOf("id: 'slots-what'"), help.indexOf("id: 'mqtt-topics'"))), 'no em dashes in the new help text');
+}
+
 // ---- UI manners (source checks: these are click-handler behaviours, so the browser run is the real test, but a
 // regression of any of them is easy to introduce and easy to spot in the source) ----
 {
@@ -1490,6 +1577,88 @@ function crossCheck(name, proj, vectors, hooks) {
   const html = fs.readFileSync(new URL('../editor/index.html', import.meta.url), 'utf8');
   ok(/id="askModal"/.test(html), 'the styled question dialog exists in the page');
   ok(/role="button" tabindex="0"/.test(app) && /id="pill"[^>]*tabindex="0"/.test(html), 'sidebar rows, program chips and the status pill can take keyboard focus');
+}
+
+// The board serves the editor itself (firmware 0.2.24): the one file page, the firmware that stores and serves it,
+// the helper that hands it out, and the page's behaviour when the board is the server.
+{
+  const zlib = await import('node:zlib');
+  const dv = await import('../editor/js/device.js');
+  const { buildBoardEditor } = await import('../tools/build_board_editor.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'espladder-bored-'));
+  const file = path.join(dir, 'board-editor.html.gz');
+  const built = await buildBoardEditor(file);
+  const gz = fs.readFileSync(file);
+  const html = zlib.gunzipSync(gz).toString('utf8');
+  const fw = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+  const app = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
+
+  ok(gz[0] === 0x1f && gz[1] === 0x8b, 'the board page is a gzip file');
+  ok(/window\.ESPLADDER_BOARD = true/.test(html) && /window\.__BOARDS__ = \[/.test(html), 'the page knows the board serves it and carries the board list');
+  ok(!/<script[^>]*\bsrc=/.test(html) && !/<link[^>]*rel="stylesheet"/.test(html) && !/type="module"/.test(html), 'the page is one file: no script, style or module it would have to fetch');
+  const edMax = +(/ED_MAX = (\d+)/.exec(fw) || [])[1];
+  ok(edMax > 0 && gz.length < edMax / 2, `the gzipped page (${gz.length} bytes) leaves plenty of room under the board's limit (${edMax})`);
+  ok(built.bytes === gz.length, 'the build reports the size it wrote');
+
+  // firmware source: stored without a .gz name (so the web library cannot add a second Content-Encoding), served at /, checked, bounded
+  ok(/#define EDITOR_PATH "\/editor\.bin"/.test(fw), 'the stored page has no .gz in its name');
+  ok(/server\.on\("\/api\/editor", HTTP_POST, handleEditorDone, handleEditorUpload\)/.test(fw), 'firmware has the editor upload route');
+  ok(/sendHeader\("Content-Encoding", "gzip"\)[\s\S]{0,300}streamFile\(ed, "text\/html"\)/.test(fw), 'the root page streams the stored page as gzip');
+  ok(/handleRoot[\s\S]{0,900}espLadder runtime/.test(fw), 'a board with no editor stored still answers / with the plain status page');
+  ok(/read\(\) == 0x1f && t\.read\(\) == 0x8b/.test(fw), 'firmware refuses a file that is not gzip');
+  ok(/fsFree\(\) < FS_RESERVE \+ u\.currentSize/.test(fw.slice(fw.indexOf('handleEditorUpload'))), 'the editor upload never takes the room the program needs');
+  ok(fw.includes('\\"ed\\":" + String(editorSize())'), '/api/info reports the stored editor size');
+  ok((fw.match(/FW_VERSION "(\d+\.\d+\.\d+)"/) || [])[1].split('.').map(Number).reduce((a, v, i) => a + v * [10000, 100, 1][i], 0) >= 224, 'firmware is 0.2.24 or newer');
+
+  // editor source: what changes when the page came from the board
+  ok(/export const BOARD = typeof window !== 'undefined' && !!window\.ESPLADDER_BOARD/.test(fs.readFileSync(path.join(here, '../editor/js/model.js'), 'utf8')), 'the editor has one BOARD switch');
+  ok(/function topRoute\(\) \{\s*if \(BOARD\) return 'wifi:' \+ location\.host;/.test(app), 'a board served page sends everything to its own address');
+  ok(/if \(BOARD && !want\) want = 'live'/.test(app), 'a board served page opens in Online mode');
+  ok(/BOARD_HIDDEN = new Set\(\['Export', 'Firmware \(build and flash\)'\]\)/.test(app), 'a board served page hides the sections that build firmware');
+
+  // end to end against the mock board
+  {
+    const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9188'], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 600));
+    const H = '127.0.0.1:9188';
+    try {
+      const j = (u) => fetch('http://' + H + u).then((r) => r.json());
+      let info = await dv.getInfo(H);
+      ok(info.ed === undefined, 'a board on older firmware reports no ed, so the editor knows it cannot serve itself');
+      await j('/mock/fw?v=0.2.24');
+      info = await dv.getInfo(H);
+      ok(info.ed === 0, 'new firmware with no editor stored reports ed 0');
+      let r;
+
+      const sent = await dv.sendEditor(H, new Uint8Array(gz));
+      ok(sent.ok === true && sent.bytes === gz.length, 'the board stores the page');
+      info = await dv.getInfo(H);
+      ok(info.ed === gz.length, 'ed now reports the stored size');
+      r = await fetch('http://' + H + '/');
+      ok(r.headers.get('content-encoding') === 'gzip' && (await r.text()) === html, 'GET / hands out the stored page, gzip encoded, byte for byte');
+      const bad = await dv.sendEditor(H, new TextEncoder().encode('<html>not gzip</html>'));
+      ok(bad.ok === false && /gzip/.test(bad.err), 'a file that is not gzip is refused');
+      r = await fetch('http://' + H + '/');
+      ok((await r.text()) === html, 'a refused upload leaves the stored page alone');
+      const del = await dv.removeEditor(H);
+      ok(del.ok === true && (await dv.getInfo(H)).ed === 0, 'removing the page works and ed goes back to 0');
+    } finally { mk.kill(); }
+  }
+
+  // the helper hands out the page (a ready made file, as an installed copy has)
+  {
+    const srv = spawn(process.execPath, [path.join(here, '../helper/serve.js')], { env: { ...process.env, PORT: '9196', ESPLADDER_NO_OPEN: '1', ESPLADDER_BOARD_EDITOR: file }, stdio: 'ignore' });
+    try {
+      for (let i = 0; i < 60; i++) { try { if ((await fetch('http://localhost:9196/api/env')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
+      const env = await (await fetch('http://localhost:9196/api/env')).json();
+      ok(env.ver >= 9, 'the helper is version 9 or newer, the one that can hand out the page');
+      const r = await fetch('http://localhost:9196/api/editor/bundle');
+      const got = Buffer.from(await r.arrayBuffer());
+      ok(r.status === 200 && got.length > 1000 && got[0] === 0x1f && got[1] === 0x8b, 'GET /api/editor/bundle gives a gzip file');
+      ok(zlib.gunzipSync(got).toString('utf8').includes('window.ESPLADDER_BOARD = true'), 'and it is the board page');
+    } finally { srv.kill(); }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(`${passes} passed, ${fails} failed`);

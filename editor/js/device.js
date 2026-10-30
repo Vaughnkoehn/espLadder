@@ -48,7 +48,7 @@ export const setMqttMap = (h, text) => req(h, '/api/mqttmap', { method: 'POST', 
 export const getForces = async (h) => { const r = await fetch(`http://${h}/api/force`); if (!r.ok) throw new Error('no force support'); return r.text(); };
 export const setForces = (h, text) => req(h, '/api/force', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
 // One write into the data table, not kept: the program may change it again on the next scan. Body is "<slot> <value>".
-// The board refuses input and device slots. Needs firmware 0.2.24 (force.js SET_FW).
+// The board refuses input and device slots. Needs firmware 0.2.25 (force.js SET_FW).
 export const setValue = (h, slot, value) => req(h, '/api/set', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: `${slot} ${value | 0}` });
 export const getAp =(h) => req(h, '/api/ap');
 // text is "key=value" lines from netText() in netcfg.js; the board restarts when it accepts them
@@ -114,6 +114,13 @@ export async function getProject(h) {
     return new Uint8Array(await r.arrayBuffer());
   } finally { clearTimeout(timer); }
 }
+// The editor page the board serves at / (firmware 0.2.24+). bytes is a gzip file; the board refuses anything else.
+export function sendEditor(h, bytes) {
+  const fd = new FormData();
+  fd.append('editor', new Blob([bytes], { type: 'application/octet-stream' }), 'editor.bin');
+  return req(h, '/api/editor', { method: 'POST', body: fd, timeout: 30000 });
+}
+export const removeEditor = (h) => req(h, '/api/editor?delete=1', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '' });
 export function sendProject(h, bytes) {
   const fd = new FormData();
   fd.append('project', new Blob([bytes], { type: 'application/octet-stream' }), 'project.bin');
