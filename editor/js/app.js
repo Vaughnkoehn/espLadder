@@ -1938,9 +1938,8 @@ const pctText = (n, size) => (n > 0 && n * 100 < size ? '<1%' : `${Math.round((n
 function slotMeterHtml() {
   const u = slotUsage(project);
   const tone = u.usedPct >= 90 ? ' hot' : u.usedPct >= 70 ? ' warm' : '';
-  const holes = u.holes ? `${u.holes} slot${u.holes === 1 ? ' is a hole' : 's are holes'} left by deleted or retyped tags, Compact frees ${u.holes === 1 ? 'it' : 'them'}.` : 'No holes yet.';
   return `<div class="slotmeter${tone}" id="slotMeter"><div class="slotbar" title="Data table: ${u.live} slots in use, ${u.holes} holes, ${u.size - u.top} never used"><i style="width:${(u.live / u.size) * 100}%"></i><b style="width:${(u.holes / u.size) * 100}%"></b></div>
-    <span class="small">Data table <b>${u.top} of ${u.size}</b> slots handed out (${pctText(u.top, u.size)}), <b>${u.untilCompactPct}%</b> until a Compact is needed. ${esc(holes)}</span>
+    <span class="small">Data table <b>${u.top} of ${u.size}</b> slots (${pctText(u.top, u.size)}).</span>
     <span class="slotbtns"><button class="mini" data-act="compact" title="Renumber the data table with no holes, then download. Resets all tag values.">Compact and download</button><button class="mini" data-act="slothelp">About this</button></span></div>`;
 }
 // Renumber every tag with no holes, then download. A full download, so the running values are reset.
@@ -1983,7 +1982,6 @@ function drawTags() {
       <td class="c"><button class="mini rowmenu" data-act="tagmenu" data-ti="${i}" title="What you can do with this tag">⋯</button></td></tr>`;
   }).join('');
   $('#tab-tags').innerHTML = `
-    <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
     ${slotMeterHtml()}
     <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
     <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -3965,7 +3963,6 @@ function openHelpMenu() {
   menuAt('#btnHelp', [
     { label: 'Getting started', fn: () => openHelp('gs-what') },
     { label: 'Help topics', fn: () => openHelp() },
-    { label: 'Tags and the data table', fn: () => openHelp('slots-what') },
     { sep: true },
     { label: 'Skills for your AI...', fn: () => openSkillPopup('espladder-program-writer') },
     { label: updateMenuLabel(updState), fn: openUpdatePopup, disabled: !helper },

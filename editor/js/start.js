@@ -24,7 +24,7 @@ export const START = [
       'Connect the board by USB. Open the Controller menu, choose Properties, and pick your board in Board. If it is not listed, use Add board.',
       'In Properties, open the Firmware card. Under Upload via pick the USB port, then click Build and upload. This installs the espLadder runtime. It takes a few minutes the first time.',
       'A board with no WiFi set starts its own hotspot called espLadder-xxxx (password ladder123). Join it with this computer.',
-      'In Properties, open ESP32 over WiFi and set Device address to 192.168.4.1. Then open Network, type your WiFi name and password under Join your WiFi, and click Send. The board restarts and joins your network. If the board has a screen, it shows its new address.',
+      'In Properties, open Connection and set Device address to 192.168.4.1. Then open Network, type your WiFi name and password under Join your WiFi, and click Send. The board restarts and joins your network. If the board has a screen, it shows its new address.',
       'Close Properties. Next to the Download button there is a list. Your board should appear under WiFi devices. Pick it. If it is missing, choose Enter address and type the address the board shows.',
     ],
     tip: 'Boards only use 2.4 GHz WiFi. Use the address, not the .local name, if the name does not resolve on your network.' },
@@ -39,7 +39,7 @@ export const START = [
     paras: [
       'Everything a program touches is a tag, listed under Controller Tags. Each tag has a data type and, for yes/no tags, a kind.',
       'BOOL is a bit. Its kind says where it lives: input reads a pin, output drives a pin, memory is internal. Pin, pull and invert only matter for input and output. Invert flips the logic, useful for a button that connects the pin to ground when pressed. INT and REAL hold numbers. A TIMER has PRE, ACC, EN, TT and DN. A COUNTER has PRE, ACC, CU, CD, DN, OV and UN. You use them as Name.ACC or Name.DN.',
-      'You can type a new tag name straight onto a rung and the editor will offer to create it. Tag order matters a little: tags are stored in list order. In Online mode, adding tags at the end keeps the running values, while reordering or removing tags makes the next Download restart the program from scratch.',
+      'You can type a new tag name straight onto a rung and the editor will offer to create it. In Online mode, you can rename, reorder and delete tags freely and the next Download keeps the running values: timers keep counting, outputs stay as they are. Only tags you added get their start values. If the table fills up over time, Controller > Compact the data table renumbers everything, which does restart the board.',
     ] },
   { id: 'gs-programs', title: 'Programs and when they run',
     paras: [
