@@ -109,3 +109,11 @@ export async function helperDiscover(extra) {
     return [];
   }
 }
+
+// The editor as one gzipped page, ready to send to a board that serves it (helper ver 9 and up).
+export async function helperEditorBundle() {
+  const r = await fetch('/api/editor/bundle');
+  if (r.status === 404) throw new Error('the running helper is older than this editor. Close it and start node helper/serve.js again');
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `helper answered ${r.status}`); }
+  return new Uint8Array(await r.arrayBuffer());
+}

@@ -15,6 +15,7 @@ let otaPass = '', otaLast = null;
 let wifiSent = {};
 let apCfg = { mode: 0, ssid: '', pass: '', ip: '', host: '', fixed: false, fip: '', fgw: '', fmask: '', fdns: '' }, apLast = '';
 let noBin = false;   // test hook: refuse /api/programbin the way a board with a fragmented heap does
+let edBlob = null;  // the gzipped editor page a 0.2.24+ board serves at / (opaque bytes)
 let projBlob = null, projCap = 300000;  // the project copy a 0.2.20+ board keeps (opaque bytes); projCap is a test hook for 'does not fit'
 const verGE = (a, b) => { const p = (v) => String(v).split('.').map(Number); const x = p(a), y = p(b); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return true; };
 let mockFw = '0.2.0';  // test hook: what /api/info reports, so a version gated feature can be tried both ways
@@ -107,7 +108,7 @@ http.createServer((req, res) => {
       const w = new Int32Array(rows.length * (1 + trend.nch)); rows.forEach((r, i) => w.set(r, i * (1 + trend.nch)));
       return send(res, 200, { state: trend.state, nch: trend.nch, every: trend.every || 1, got: trend.written ? trend.count() : 0, cap: trend.cap || 0, n: rows.length, trig: done && !running ? trend.trigPos() : -1, first, from, written: trend.written, scanMs: prog?.scanMs ?? 0, data: toHex(new Uint8Array(w.buffer)) });
     }
-    if (url.pathname === '/api/info') return send(res, 200, { app: 'espLadder', bin: true, name: 'espLadder-mock', fw: mockFw, ...(verGE(mockFw, '0.2.20') ? { proj: projBlob ? projBlob.length : 0, fsFree: 900000 } : {}), board: 'mock', chip: 'MOCK', ip: '127.0.0.1', ap: false, apmode: apCfg.mode, apssid: apCfg.ssid || 'espLadder-mock', apip: apCfg.ip || '192.168.4.1', host: apCfg.host || 'espladder-mock', libs: {}, otaPass: !!otaPass, mqtt: { on: mqttCfg.enabled, connected: false }, run: running, hasProgram: !!prog, prog: progName, scanMs: prog?.scanMs ?? 0, forces: forces.length, forcesOn, crc, mac: '00:00:00:00:00:00', freeHeap: 123456 });
+    if (url.pathname === '/api/info') return send(res, 200, { app: 'espLadder', bin: true, name: 'espLadder-mock', fw: mockFw, ...(verGE(mockFw, '0.2.20') ? { proj: projBlob ? projBlob.length : 0, fsFree: 900000 } : {}), ...(verGE(mockFw, '0.2.24') ? { ed: edBlob ? edBlob.length : 0 } : {}), board: 'mock', chip: 'MOCK', ip: '127.0.0.1', ap: false, apmode: apCfg.mode, apssid: apCfg.ssid || 'espLadder-mock', apip: apCfg.ip || '192.168.4.1', host: apCfg.host || 'espladder-mock', libs: {}, otaPass: !!otaPass, mqtt: { on: mqttCfg.enabled, connected: false }, run: running, hasProgram: !!prog, prog: progName, scanMs: prog?.scanMs ?? 0, forces: forces.length, forcesOn, crc, mac: '00:00:00:00:00:00', freeHeap: 123456 });
     if (url.pathname === '/api/state') {
       const n = prog ? prog.nSlots : 0;
       return send(res, 200, { run: running, scanUs: 7, scanMaxUs: 12, avgUs: 8, over: 0, pus: (prog?.progs || []).map((_, i) => 10 + i), pmax: (prog?.progs || []).map((_, i) => 20 + i), scans, n, data: toHex(new Uint8Array(dt.buffer, 0, n * 4)) });
@@ -146,6 +147,21 @@ http.createServer((req, res) => {
       if (f[0] !== 0xe9) return send(res, 400, { ok: false, err: 'not an ESP32 app image' });
       otaLast = { bytes: f.length, crc: crc32(f) }; log.push('ota');
       return send(res, 200, { ok: true, rebooting: true });
+    }
+    // the board served editor (firmware 0.2.24): GET / hands out the stored gzip page, POST /api/editor (multipart) replaces it
+    if (url.pathname === '/' && req.method === 'GET' && edBlob) {
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Cache-Control': 'no-cache', 'Content-Length': edBlob.length });
+      return res.end(edBlob);
+    }
+    if (url.pathname === '/api/editor' && verGE(mockFw, '0.2.24') && req.method === 'POST') {
+      if (url.searchParams.has('delete')) { edBlob = null; log.push('editor-delete'); return send(res, 200, { ok: true }); }
+      const buf = Buffer.concat(chunks), a = buf.indexOf('\r\n\r\n'), z = buf.lastIndexOf('\r\n--');
+      if (a < 0 || z < a) return send(res, 400, { ok: false, err: 'no data' });
+      const f = buf.subarray(a + 4, z);
+      if (f.length > 450000) return send(res, 400, { ok: false, err: 'editor too big' });
+      if (f[0] !== 0x1f || f[1] !== 0x8b) return send(res, 400, { ok: false, err: 'not a gzip file' });
+      edBlob = Buffer.from(f); log.push('editor');
+      return send(res, 200, { ok: true, bytes: edBlob.length, fsFree: 900000 - edBlob.length });
     }
     // the project copy (firmware 0.2.20): GET returns the stored bytes, POST (multipart) replaces them
     if (url.pathname === '/api/project' && verGE(mockFw, '0.2.20')) {

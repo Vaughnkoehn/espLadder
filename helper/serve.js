@@ -67,6 +67,25 @@ const originOk = (req) => {
   const o = (req.headers.origin || '').toLowerCase();
   return o === `http://localhost:${PORT}` || o === `http://127.0.0.1:${PORT}`;
 };
+// The editor as the board serves it: one gzipped page. Built on demand while editor files are newer (a checkout has
+// esbuild); an installed copy has no build tools and ships the page ready made.
+const BOARD_EDITOR = process.env.ESPLADDER_BOARD_EDITOR || path.join(ROOT, 'build', 'board-editor.html.gz');
+function newestMtime(dir) {
+  let m = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name);
+    m = Math.max(m, e.isDirectory() ? newestMtime(f) : fs.statSync(f).mtimeMs);
+  }
+  return m;
+}
+async function boardEditorBundle() {
+  const have = fs.existsSync(BOARD_EDITOR);
+  if (!have || fs.statSync(BOARD_EDITOR).mtimeMs < newestMtime(EDITOR)) {
+    try { await (await import('../tools/build_board_editor.mjs')).buildBoardEditor(BOARD_EDITOR); }
+    catch (e) { if (!have) throw new Error('no ready made page and no build tools here (' + (e && e.message || e) + ')'); }
+  }
+  return fs.readFileSync(BOARD_EDITOR);
+}
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
 
 function runPio(res, args) {
@@ -228,7 +247,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
     if (url.pathname === '/api/env') {
       if (!pio) pio = findPio();
-      return json(res, 200, { helper: true, ver: 8, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
+      return json(res, 200, { helper: true, ver: 9, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
     }
     // ---------- updates (helper/update.mjs) ----------
     if (url.pathname === '/api/update/info') {
@@ -340,6 +359,13 @@ const server = http.createServer(async (req, res) => {
       if (!allowedEnvs().has(env) || !fs.existsSync(f)) return json(res, 404, { error: 'no binary built yet' });
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="ladder-${env}-firmware.bin"`, 'Cache-Control': 'no-store' });
       return res.end(fs.readFileSync(f));
+    }
+    if (url.pathname === '/api/editor/bundle') {   // the editor as one gzipped page, for the board to serve (firmware 0.2.24+)
+      try {
+        const buf = await boardEditorBundle();
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'Content-Length': buf.length });
+        return res.end(buf);
+      } catch (e) { return json(res, 500, { error: 'could not build the editor page: ' + (e && e.message || e) }); }
     }
     if (url.pathname === '/api/arduinoota' && req.method === 'POST') {
       const env = url.searchParams.get('env') || '', host = url.searchParams.get('host') || '', pw = url.searchParams.get('pw') || '';
