@@ -21,7 +21,7 @@ import { createTrendUI } from './trendui.js';
 import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
-import { initTouch, touchLifted } from './touch.js';
+import { initTouch, initDrawer, touchLifted } from './touch.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, MAX_FORCES, FORCE_FW } from './force.js';
 
@@ -4533,6 +4533,7 @@ async function init() {
   $('#palette').addEventListener('pointerdown', onPalettePointerDown);
   $('#rungs').addEventListener('click', onRungsClick);
   initTouch();
+  initDrawer();
   $('#rungs').addEventListener('pointerdown', onRungsPointerDown);
   $('#rungs').addEventListener('contextmenu', onContextMenu);
 

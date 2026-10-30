@@ -75,3 +75,16 @@ export function initTouch() {
     if (e.isTrusted && Date.now() - lastTouchAt < 1500) { e.preventDefault(); e.stopPropagation(); }
   }, true);
 }
+
+// Phone: the organizer is a drawer over the page (a button in the toolbar opens it) so the rungs get the screen.
+export function initDrawer() {
+  const btn = document.getElementById('btnDrawer'), scrim = document.getElementById('scrim'), side = document.getElementById('side');
+  if (!btn || !scrim || !side) return;
+  const set = (on) => { document.body.classList.toggle('drawer', on); btn.setAttribute('aria-expanded', String(on)); };
+  btn.addEventListener('click', () => set(!document.body.classList.contains('drawer')));
+  scrim.addEventListener('click', () => set(false));
+  // going somewhere closes it; opening or closing a group (summary) does not
+  side.addEventListener('click', (e) => { if (!e.target.closest('summary') && e.target.closest('button, .progchip, .treeitem')) setTimeout(() => set(false), 0); });
+  const q = window.matchMedia('(pointer: coarse) and (max-width: 760px)');
+  q.addEventListener('change', (m) => { if (!m.matches) set(false); });
+}

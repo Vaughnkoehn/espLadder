@@ -617,3 +617,22 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
   input, select, textarea, .tagedit { font-size: 16px; }       /* below 16 px iOS zooms the page when a field takes focus */
   .tagedit { height: 32px; }
 }
+
+/* Phone (touch screen under 760 px): the organizer is a drawer, the rungs scroll sideways at full size. */
+.drawerbtn, .scrim { display: none; }
+@media (pointer: coarse) and (max-width: 760px) {
+  .drawerbtn { display: inline-flex; align-items: center; justify-content: center; width: 40px; padding: 0; font-size: 20px; line-height: 1; }
+  .layout { display: block; }
+  .side, .layout .side { position: fixed; left: 0; top: var(--topH, 64px); bottom: 0; height: auto; min-height: 0; width: min(300px, 85vw); z-index: 55;
+    transform: translateX(-102%); transition: transform .18s ease; overflow-y: auto; border-right: 1px solid var(--line); border-bottom: 0; }
+  body.drawer .side { transform: none; box-shadow: 4px 0 24px rgba(0, 0, 0, .3); }
+  body.drawer .scrim { display: block; position: fixed; left: 0; right: 0; bottom: 0; top: var(--topH, 64px); z-index: 54; background: rgba(0, 0, 0, .35); }
+  main { padding: 10px 8px; }
+  .rungs { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .rung { overflow: visible; width: max-content; min-width: 100%; }
+  .rungsvg { max-width: none; }
+  .addrung { position: sticky; left: 0; }
+  .palette.inbar { overflow-x: auto; flex-wrap: nowrap; }
+  .palette.inbar button { flex: none; }
+  .palette button[data-ins] { touch-action: pan-x; }   /* sideways swipe scrolls the bar, dragging out of it still works */
+}
