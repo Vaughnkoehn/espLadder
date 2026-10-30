@@ -21,6 +21,17 @@ See CLAUDE.md, section Updating in place.
 
 No install step, no dependencies.
 
+Building the firmware from a fresh clone (the Firmware card's **Build and upload**, or `pio run` in `firmware/`) needs the library glue,
+which the editor generates and git does not keep. Without it the build stops with `lib_glue.h: No such file or directory`.
+For a build with no libraries, copy both files from `firmware/glue-example/` into `firmware/src/`:
+
+```
+cp firmware/glue-example/lib_glue.* firmware/src/
+```
+
+(on Windows: `copy firmware\glue-example\lib_glue.* firmware\src\`). If your program uses library instructions, press **Download** in the editor once
+instead, which writes the glue that matches your libraries.
+
 ## First time on a board
 1. Connect the board by USB. Open **Controller > Properties** and pick the board in **Board**.
 2. Open the **Firmware** card, choose the USB port under Upload via, click **Build and upload**.
@@ -28,7 +39,7 @@ No install step, no dependencies.
 4. Pick your board in the list next to the Download button (under WiFi devices), press **Download**, then **Controller > Run**.
 
 ## Without hardware
-- **Simulate** mode runs the compiled bytecode in the browser. Click inputs to toggle them.
+- **Simulate** mode runs the compiled bytecode in the browser. Double-click a contact or coil (double-tap on a touch screen) to toggle its bit.
 - `node test/mock_device.js` starts a fake ESP32 on port 9092 for testing Download and Online mode (use `localhost:9092` as the device address).
 - `node test/run.js` runs the compiler tests and the firmware VM cross-check (needs g++).
 

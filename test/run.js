@@ -1250,10 +1250,11 @@ function crossCheck(name, proj, vectors, hooks) {
 
 // Only one file under firmware/src may define the library glue. A second copy there (a .example.cpp, a backup)
 // links as a duplicate symbol and every firmware build fails, which is exactly what happened once.
+// The glue is generated and gitignored, so a fresh clone has none until the editor writes one or the example is copied in (README).
 {
   const srcDir = path.join(here, '../firmware/src');
   const defines = fs.readdirSync(srcDir).filter((f) => f.endsWith('.cpp') && /\bint\s+lvm_lib_attach\s*\(/.test(fs.readFileSync(path.join(srcDir, f), 'utf8')));
-  ok(defines.length === 1 && defines[0] === 'lib_glue.cpp', `exactly one glue in firmware/src, and it is lib_glue.cpp (found ${JSON.stringify(defines)})`);
+  ok(defines.length === 0 || (defines.length === 1 && defines[0] === 'lib_glue.cpp'), `at most one glue in firmware/src, and it is lib_glue.cpp (found ${JSON.stringify(defines)})`);
   ok(fs.existsSync(path.join(here, '../firmware/glue-example/lib_glue.cpp')), 'the no-library example glue is kept outside src, where PlatformIO will not compile it');
 }
 
