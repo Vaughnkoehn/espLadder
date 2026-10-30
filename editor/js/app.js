@@ -23,6 +23,7 @@ import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
 import { initTouch, initDrawer, touchLifted } from './touch.js';
+import { sendWifiOverUsb, WIFI_USB_FW } from './usbwifi.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, toggleTarget, MAX_FORCES, FORCE_FW, SET_FW } from './force.js';
 
@@ -2170,7 +2171,7 @@ function renderDevice() {
       <p class="muted small">How the board gets on a network. It can join your WiFi, make a hotspot of its own for a phone to join, or both. A board that has not joined any WiFi always makes its hotspot, so that is how you reach a brand new one: join <code>espLadder-xxxx</code> (password ladder123), set the device address (Connection) to 192.168.4.1, then fill this in. One Send writes both halves and restarts the board once.</p>
       ${(() => { const nt = project.net || {}; return `
       <h4 class="sub">Join your WiFi</h4>
-      <p class="muted small">Leave the SSID empty to keep the WiFi the board already has.</p>
+      <p class="muted small">Leave the SSID empty to keep the WiFi the board already has. With the board plugged in by USB, <b>Send WiFi over USB</b> gives it just this login with no network needed (Chrome or Edge, firmware ${esc(WIFI_USB_FW)} or newer).</p>
       <div class="fg">
         <label for="wifiSsid">SSID</label><input id="wifiSsid" value="${esc(nt.wssid || '')}" spellcheck="false" autocomplete="off">
         <label for="wifiPass">Password</label><input id="wifiPass" type="password" value="${esc(nt.wpass || '')}" placeholder="${!nt.wpass && nt.wpassFor && nt.wpassFor === nt.wssid ? 'Kept as the board has it' : ''}" autocomplete="new-password">
@@ -2192,7 +2193,7 @@ function renderDevice() {
         <label for="apIp">Board address</label><input id="apIp" value="${esc(nt.ip || '')}" placeholder="192.168.4.1 (default)" spellcheck="false"></div>
       <p id="apReach" class="small muted"></p>
       <div class="inl"><input type="checkbox" id="apBake" ${nt.bake ? 'checked' : ''}><label for="apBake">Build the hotspot settings into the firmware .bin</label></div>`; })()}
-      <div class="btngrid"><button data-act="netread">Read from device</button><button class="primary" data-act="netsend">Send to device</button></div>
+      <div class="btngrid"><button data-act="netread">Read from device</button><button data-act="netusb" title="Sends only the WiFi name and password over the USB cable. Needs firmware ${esc(WIFI_USB_FW)} or newer on the board.">Send WiFi over USB</button><button class="primary" data-act="netsend">Send to device</button></div>
       <div id="netStatus" class="small"></div>
       <p class="muted small">Leave a box empty for its default. Send writes everything on this card, so read from the device first if you are not sure what it already has. Passwords are saved in the project file in plain text, and in a .bin built with the box ticked. When a board with hotspot settings baked in boots that .bin for the first time it adopts them; a later change from this card sticks until you load a .bin with different settings.</p></div>
     <div class="card"><h3>MQTT</h3>
@@ -3121,6 +3122,12 @@ async function apAct(a) {
     return;
   }
   const nt = readNetFields();
+  if (a === 'netusb') {   // only the WiFi login goes over the cable, so the hotspot and address boxes are not checked
+    const r = await sendWifiOverUsb(nt.wssid, nt.wpass, say);
+    if (r.ok) { say('Sent over USB. The board is restarting and will join that WiFi. Its address shows on its screen; once it is on the network, pick it in the list next to Download.'); toast('WiFi sent over USB'); }
+    else say('Not sent: ' + r.text);
+    return;
+  }
   const bad = checkNet(nt);
   if (bad.length) return say(bad[0]);
   try {
@@ -3177,7 +3184,7 @@ async function onDeviceClick(e) {
   else if (a === 'mqtplai') openSkillPopup('espladder-mqtt-template', mqttSkillExtra());
   else if (a === 'mqtplex') { const t = $('#mqTpl'); if (t) t.value = MQ_TPL_EXAMPLE; }
   else if (a === 'mqttsend') await mqttAct();
-  else if (a === 'netread' || a === 'netsend') await apAct(a);
+  else if (a === 'netread' || a === 'netsend' || a === 'netusb') await apAct(a);
   else if (a === 'expbin') await runExport();
   else if (a === 'otabuild' || a === 'otapass') await otaAct(a);
   else if (a === 'fwbuild') fw('build');

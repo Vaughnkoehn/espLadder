@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.25"
+#define FW_VERSION "0.2.26"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -810,6 +810,57 @@ static void handleMqttMap() {
   if (!mqtt_set_map(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"bad map\"}"); return; }
   sendJson(200, "{\"ok\":true,\"tags\":" + String(mqtt_map_count()) + "}");
 }
+// ---------- WiFi login over USB ----------
+// One line on the USB serial port: "ESPLADDER-WIFI <ssid as hex> <password as hex, or - for an open network>".
+// Hex, so a name with spaces or any other character arrives unchanged. It goes into the same store as
+// POST /api/wifi and the board restarts to join. The answer is "ESPLADDER-WIFI OK" or "ESPLADDER-WIFI ERR <why>".
+// editor/js/usbwifi.js is the sender. Needs no network, which is the point: it is how a board that cannot be
+// reached any other way gets its first WiFi.
+static bool hexDecode(const String& h, String& out) {
+  if (h.length() % 2) return false;
+  out = "";
+  for (unsigned i = 0; i < h.length(); i += 2) {
+    int v = 0;
+    for (int k = 0; k < 2; k++) {
+      char c = h[i + k];
+      int n = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+      if (n < 0) return false;
+      v = v * 16 + n;
+    }
+    out += (char)v;
+  }
+  return true;
+}
+static void serialWifiLine(String line) {
+  static const char TAG[] = "ESPLADDER-WIFI ";
+  if (!line.startsWith(TAG)) return;
+  String rest = line.substring(sizeof(TAG) - 1);
+  rest.trim();
+  int sp = rest.indexOf(' ');
+  String ssid, pass;
+  if (sp < 1 || !hexDecode(rest.substring(0, sp), ssid)) { Serial.println("ESPLADDER-WIFI ERR format"); return; }
+  String ph = rest.substring(sp + 1);
+  ph.trim();
+  if (ph != "-" && !hexDecode(ph, pass)) { Serial.println("ESPLADDER-WIFI ERR format"); return; }
+  if (ssid.length() < 1 || ssid.length() > 32) { Serial.println("ESPLADDER-WIFI ERR ssid"); return; }
+  if (pass.length() && (pass.length() < 8 || pass.length() > 63)) { Serial.println("ESPLADDER-WIFI ERR password"); return; }
+  prefs.begin("net", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+  Serial.println("ESPLADDER-WIFI OK");
+  Serial.flush();
+  delay(300);
+  ESP.restart();
+}
+static void serialPoll() {
+  static String line;
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') { String l = line; line = ""; if (l.length()) serialWifiLine(l); continue; }
+    if (line.length() < 300) line += c; else line = "";   // far longer than a valid line: drop it
+  }
+}
 static void handleWifi() {
   String ssid = server.arg("ssid"), pass = server.arg("pass");
   if (!ssid.length()) { sendJson(400, "{\"ok\":false,\"err\":\"ssid\"}"); return; }
@@ -1184,6 +1235,7 @@ void loop() {
   static uint32_t lastDraw = 0;
   if (millis() - lastDraw > 250) { lastDraw = millis(); drawStatus(); }
   mqtt_loop();
+  serialPoll();
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 1000) { lastSlow = millis(); updateSlowDevTags(); }
   saveRetain();

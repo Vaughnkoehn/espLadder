@@ -829,6 +829,54 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(checkNet({ wssid: 'Shop', wpass: 'abc' }).length === 1 && checkNet({ wssid: 'Shop', wpass: '' }).length === 0 && checkNet({ wssid: 'a"b' }).length === 1 && checkNet({ wpass: 'abc' }).length === 0, 'wifi setup: ssid and password rules');
   ok(['Pump', '-a', 'a-', 'a_b', 'a.b'].every((host) => checkNet({ host }).length === 1) && checkNet({ host: 'a' }).length === 0, 'own network: web name rules');
   ok(netText({ mode: 2 }) === 'mode=2\nssid=\nip=\nhost=\n', 'own network text without a password has no pass line');
+
+  // WiFi login over USB (editor/js/usbwifi.js, firmware serialWifiLine)
+  {
+    const uw = await import('../editor/js/usbwifi.js');
+    const unhex = (h) => Buffer.from(h, 'hex').toString('utf8');
+    const parts = (l) => l.trimEnd().split(' ');
+    let p = parts(uw.wifiUsbLine('Shop WiFi', 'p@ss word"1'));
+    ok(p[0] === 'ESPLADDER-WIFI' && unhex(p[1]) === 'Shop WiFi' && unhex(p[2]) === 'p@ss word"1' && uw.wifiUsbLine('a', 'bbbbbbbb').endsWith('\n'), 'usb wifi: the line carries a name with spaces and a password with quotes unchanged');
+    p = parts(uw.wifiUsbLine('Café', ''));
+    ok(unhex(p[1]) === 'Café' && p[2] === '-' && p.length === 3, 'usb wifi: non-ASCII goes as UTF-8 bytes, an empty password is a dash');
+    ok(uw.checkWifiUsb('', 'abcdefgh') && uw.checkWifiUsb('x'.repeat(33), '') && uw.checkWifiUsb('Shop', 'abc') && uw.checkWifiUsb('Shop', 'x'.repeat(64)), 'usb wifi: empty or long names and short or long passwords are refused');
+    ok(uw.checkWifiUsb('Shop', '') === null && uw.checkWifiUsb('Shop', 'abcdefgh') === null && uw.checkWifiUsb('x'.repeat(32), 'y'.repeat(63)) === null, 'usb wifi: an open network and the limits themselves are fine');
+    ok(uw.checkWifiUsb('é'.repeat(17), '') !== null, 'usb wifi: the name limit is bytes, not characters');
+    ok(uw.parseWifiReply('boot...\nIP 0.0.0.0, board x\n') === null && uw.parseWifiReply('x\nESPLADDER-WIFI OK\r\n').ok === true && uw.parseWifiReply('ESPLADDER-WIFI ERR ssid\n').err === 'ssid', 'usb wifi: board replies are found among its other output');
+    // a fake Web Serial port that ignores the first line (still booting) then answers
+    const fakePort = (answer) => {
+      const q = []; let wake = null, writes = 0, signals = null;
+      return {
+        writes: () => writes, signals: () => signals,
+        open: async () => {}, close: async () => {},
+        setSignals: async (s) => { signals = s; },
+        readable: { getReader: () => ({ read: () => new Promise((res) => { const go = () => (q.length ? res({ value: q.shift(), done: false }) : (wake = go)); go(); }), cancel: async () => { if (wake) { const w = wake; wake = null; q.push(new Uint8Array(0)); w(); } }, releaseLock() {} }) },
+        writable: { getWriter: () => ({ write: async (b) => { writes++; if (writes >= 2 && Buffer.from(b).toString().startsWith('ESPLADDER-WIFI ')) { q.push(new TextEncoder().encode(answer)); if (wake) { const w = wake; wake = null; w(); } } }, releaseLock() {} }) },
+      };
+    };
+    const withPort = async (port, fn) => {
+      Object.defineProperty(globalThis, 'navigator', { value: { serial: { requestPort: async () => port } }, configurable: true });
+      try { return await fn(); } finally { delete globalThis.navigator; }
+    };
+    let port = fakePort('boot\nESPLADDER-WIFI OK\n');
+    let r = await withPort(port, () => uw.sendWifiOverUsb('Shop', 'abcdefgh', () => {}, 5000));
+    ok(r.ok === true && port.writes() >= 2 && port.signals() && port.signals().dataTerminalReady === false && port.signals().requestToSend === false, 'usb wifi: the line is repeated until the board answers, and the cable lines are let go');
+    port = fakePort('ESPLADDER-WIFI ERR password\n');
+    r = await withPort(port, () => uw.sendWifiOverUsb('Shop', 'abcdefgh', () => {}, 5000));
+    ok(r.err === 'password' && /password/.test(r.text), 'usb wifi: a refusal from the board is reported with its reason');
+    r = await uw.sendWifiOverUsb('', 'abcdefgh');
+    ok(r.err === 'input', 'usb wifi: a bad login is refused before any port is asked for');
+    r = await uw.sendWifiOverUsb('Shop', 'abcdefgh');
+    ok(r.err === 'unsupported', 'usb wifi: a page with no Web Serial says so');
+    const fwUsb = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    const usbFn = fwUsb.slice(fwUsb.indexOf('static bool hexDecode'), fwUsb.indexOf('static void handleWifi()'));
+    ok(/startsWith\(TAG\)/.test(usbFn) && /ssid\.length\(\) > 32/.test(usbFn) && /pass\.length\(\) < 8 \|\| pass\.length\(\) > 63/.test(usbFn) && /prefs\.begin\("net", false\)/.test(usbFn) && /ESP\.restart\(\)/.test(usbFn) && /ESPLADDER-WIFI OK/.test(usbFn) && /ESPLADDER-WIFI ERR/.test(usbFn),
+      'firmware: the USB line is checked with the same limits, saved with the HTTP route\'s store, and answered');
+    ok(/mqtt_loop\(\);\s*serialPoll\(\);/.test(fwUsb), 'firmware: the main loop reads the serial port');
+    ok(!/Serial\.print[^;]*\bpass\b/.test(usbFn.replace(/"[^"]*"/g, '""')), 'firmware: the password is never printed');
+    const fwv = (fwUsb.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+    ok(fwv >= uw.WIFI_USB_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that reads the USB line');
+  }
   {
     const fwSrc = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
     ok(/dnsServer\.start\(53, "\*", apIp\)/.test(fwSrc) && /dnsServer\.processNextRequest\(\)/.test(fwSrc), 'firmware answers every name with its own address on its own network');
