@@ -60,6 +60,9 @@ export async function stageApp({ repo, out, version }) {
   put(path.join(out, 'package.json'), JSON.stringify({ name: 'espladder', private: true, type: 'module', version }, null, 2) + '\n');
   copyTree(path.join(repo, 'helper'), path.join(out, 'helper'));
   copyTree(path.join(repo, 'editor'), path.join(out, 'editor'));
+  // the editor as one gzipped page for a board to serve (Properties > Connection > Put the editor on the board);
+  // an installed copy has no build tools, so the page is made here and the helper hands it out as it is
+  { const { buildBoardEditor } = await import(pathToFileURL(path.join(repo, 'tools', 'build_board_editor.mjs')).href); await buildBoardEditor(path.join(out, 'build', 'board-editor.html.gz')); }
   const L = path.join(repo, 'tools', 'installer');
   for (const f of ['launch.mjs', 'openapp.mjs', 'paths.mjs', 'sync-firmware.mjs']) put(path.join(out, 'launcher', f), read(path.join(L, f)));
   for (const f of ['install-platformio.ps1', 'install-platformio.sh']) put(path.join(out, 'tools', f), read(path.join(L, f)));

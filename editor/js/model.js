@@ -244,7 +244,12 @@ export function flattenBranches(project) {
   for (const pr of project.programs || []) for (const r of pr.rungs || []) walk(r.elements || []);
   return hit;
 }
+// True when this page was served by the controller itself (firmware 0.2.24+, GET /). The page then has no helper and
+// no computer: the controller it talks to is the address it was loaded from, whatever a project file says.
+export const BOARD = typeof window !== 'undefined' && !!window.ESPLADDER_BOARD;
+
 export function adopt(project) {
+  if (BOARD) project.deviceHost = location.host;
   if (!project.programs) {
     project.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: project.rungs || [{ comment: '', elements: [] }] }];
     project.version = Math.max(project.version || 0, 3);
@@ -335,6 +340,7 @@ export function emptyProject(board) {
   p.active = 0;
   return adopt(p);
 }
+export const BOARD_EDITOR_FW = '0.2.24';  // firmware that can store and serve the editor page (POST /api/editor, GET /)
 export const EDITOR_FW = '0.2.0';  // firmware version this editor expects (firmware/src/main.cpp FW_VERSION)
 export const MQTT_DEV_FW = '0.2.23';  // device sources 14 to 17 (MQTT status) need at least this firmware
 export const CORE_LOAD_FW = '0.2.18';  // device source 13 (Library core busy) needs at least this firmware

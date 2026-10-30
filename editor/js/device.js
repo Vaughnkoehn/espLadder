@@ -111,6 +111,13 @@ export async function getProject(h) {
     return new Uint8Array(await r.arrayBuffer());
   } finally { clearTimeout(timer); }
 }
+// The editor page the board serves at / (firmware 0.2.24+). bytes is a gzip file; the board refuses anything else.
+export function sendEditor(h, bytes) {
+  const fd = new FormData();
+  fd.append('editor', new Blob([bytes], { type: 'application/octet-stream' }), 'editor.bin');
+  return req(h, '/api/editor', { method: 'POST', body: fd, timeout: 30000 });
+}
+export const removeEditor = (h) => req(h, '/api/editor?delete=1', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '' });
 export function sendProject(h, bytes) {
   const fd = new FormData();
   fd.append('project', new Blob([bytes], { type: 'application/octet-stream' }), 'project.bin');

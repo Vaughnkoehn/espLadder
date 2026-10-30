@@ -1525,5 +1525,87 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(/role="button" tabindex="0"/.test(app) && /id="pill"[^>]*tabindex="0"/.test(html), 'sidebar rows, program chips and the status pill can take keyboard focus');
 }
 
+// The board serves the editor itself (firmware 0.2.24): the one file page, the firmware that stores and serves it,
+// the helper that hands it out, and the page's behaviour when the board is the server.
+{
+  const zlib = await import('node:zlib');
+  const dv = await import('../editor/js/device.js');
+  const { buildBoardEditor } = await import('../tools/build_board_editor.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'espladder-bored-'));
+  const file = path.join(dir, 'board-editor.html.gz');
+  const built = await buildBoardEditor(file);
+  const gz = fs.readFileSync(file);
+  const html = zlib.gunzipSync(gz).toString('utf8');
+  const fw = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+  const app = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
+
+  ok(gz[0] === 0x1f && gz[1] === 0x8b, 'the board page is a gzip file');
+  ok(/window\.ESPLADDER_BOARD = true/.test(html) && /window\.__BOARDS__ = \[/.test(html), 'the page knows the board serves it and carries the board list');
+  ok(!/<script[^>]*\bsrc=/.test(html) && !/<link[^>]*rel="stylesheet"/.test(html) && !/type="module"/.test(html), 'the page is one file: no script, style or module it would have to fetch');
+  const edMax = +(/ED_MAX = (\d+)/.exec(fw) || [])[1];
+  ok(edMax > 0 && gz.length < edMax / 2, `the gzipped page (${gz.length} bytes) leaves plenty of room under the board's limit (${edMax})`);
+  ok(built.bytes === gz.length, 'the build reports the size it wrote');
+
+  // firmware source: stored without a .gz name (so the web library cannot add a second Content-Encoding), served at /, checked, bounded
+  ok(/#define EDITOR_PATH "\/editor\.bin"/.test(fw), 'the stored page has no .gz in its name');
+  ok(/server\.on\("\/api\/editor", HTTP_POST, handleEditorDone, handleEditorUpload\)/.test(fw), 'firmware has the editor upload route');
+  ok(/sendHeader\("Content-Encoding", "gzip"\)[\s\S]{0,300}streamFile\(ed, "text\/html"\)/.test(fw), 'the root page streams the stored page as gzip');
+  ok(/handleRoot[\s\S]{0,900}espLadder runtime/.test(fw), 'a board with no editor stored still answers / with the plain status page');
+  ok(/read\(\) == 0x1f && t\.read\(\) == 0x8b/.test(fw), 'firmware refuses a file that is not gzip');
+  ok(/fsFree\(\) < FS_RESERVE \+ u\.currentSize/.test(fw.slice(fw.indexOf('handleEditorUpload'))), 'the editor upload never takes the room the program needs');
+  ok(fw.includes('\\"ed\\":" + String(editorSize())'), '/api/info reports the stored editor size');
+  ok((fw.match(/FW_VERSION "(\d+\.\d+\.\d+)"/) || [])[1].split('.').map(Number).reduce((a, v, i) => a + v * [10000, 100, 1][i], 0) >= 224, 'firmware is 0.2.24 or newer');
+
+  // editor source: what changes when the page came from the board
+  ok(/export const BOARD = typeof window !== 'undefined' && !!window\.ESPLADDER_BOARD/.test(fs.readFileSync(path.join(here, '../editor/js/model.js'), 'utf8')), 'the editor has one BOARD switch');
+  ok(/function topRoute\(\) \{\s*if \(BOARD\) return 'wifi:' \+ location\.host;/.test(app), 'a board served page sends everything to its own address');
+  ok(/if \(BOARD && !want\) want = 'live'/.test(app), 'a board served page opens in Online mode');
+  ok(/BOARD_HIDDEN = new Set\(\['Export', 'Firmware \(build and flash\)'\]\)/.test(app), 'a board served page hides the sections that build firmware');
+
+  // end to end against the mock board
+  {
+    const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9188'], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 600));
+    const H = '127.0.0.1:9188';
+    try {
+      const j = (u) => fetch('http://' + H + u).then((r) => r.json());
+      let info = await dv.getInfo(H);
+      ok(info.ed === undefined, 'a board on older firmware reports no ed, so the editor knows it cannot serve itself');
+      await j('/mock/fw?v=0.2.24');
+      info = await dv.getInfo(H);
+      ok(info.ed === 0, 'new firmware with no editor stored reports ed 0');
+      let r;
+
+      const sent = await dv.sendEditor(H, new Uint8Array(gz));
+      ok(sent.ok === true && sent.bytes === gz.length, 'the board stores the page');
+      info = await dv.getInfo(H);
+      ok(info.ed === gz.length, 'ed now reports the stored size');
+      r = await fetch('http://' + H + '/');
+      ok(r.headers.get('content-encoding') === 'gzip' && (await r.text()) === html, 'GET / hands out the stored page, gzip encoded, byte for byte');
+      const bad = await dv.sendEditor(H, new TextEncoder().encode('<html>not gzip</html>'));
+      ok(bad.ok === false && /gzip/.test(bad.err), 'a file that is not gzip is refused');
+      r = await fetch('http://' + H + '/');
+      ok((await r.text()) === html, 'a refused upload leaves the stored page alone');
+      const del = await dv.removeEditor(H);
+      ok(del.ok === true && (await dv.getInfo(H)).ed === 0, 'removing the page works and ed goes back to 0');
+    } finally { mk.kill(); }
+  }
+
+  // the helper hands out the page (a ready made file, as an installed copy has)
+  {
+    const srv = spawn(process.execPath, [path.join(here, '../helper/serve.js')], { env: { ...process.env, PORT: '9196', ESPLADDER_NO_OPEN: '1', ESPLADDER_BOARD_EDITOR: file }, stdio: 'ignore' });
+    try {
+      for (let i = 0; i < 60; i++) { try { if ((await fetch('http://localhost:9196/api/env')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
+      const env = await (await fetch('http://localhost:9196/api/env')).json();
+      ok(env.ver >= 9, 'the helper is version 9 or newer, the one that can hand out the page');
+      const r = await fetch('http://localhost:9196/api/editor/bundle');
+      const got = Buffer.from(await r.arrayBuffer());
+      ok(r.status === 200 && got.length > 1000 && got[0] === 0x1f && got[1] === 0x8b, 'GET /api/editor/bundle gives a gzip file');
+      ok(zlib.gunzipSync(got).toString('utf8').includes('window.ESPLADDER_BOARD = true'), 'and it is the board page');
+    } finally { srv.kill(); }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
