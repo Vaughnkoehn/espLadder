@@ -1,7 +1,7 @@
 // Compiles a project (tags + programs) into an LDR4 package.
 // Tags are referenced by name (or Name.MEMBER for timers and counters). Slots are assigned by model.js slotMap.
 import { buildMqttMap } from './mqtt.js';
-import { DEV_BASE, deviceSource, OPS, CONTACTS, COILS, COMPARES, MATHS, TIMERS, COUNTERS, KINDS, DT_SIZE, PROG_MODES, TYPES, TYPE_SIZE, MEMBERS, INSTR, validName, tagByName, slotMap, parseRef, adopt, isOutputLike } from './model.js';
+import { DEV_BASE, deviceSource, OPS, CONTACTS, COILS, COMPARES, MATHS, TIMERS, COUNTERS, KINDS, DT_SIZE, PROG_MODES, TYPES, TYPE_SIZE, MEMBERS, INSTR, validName, tagByName, slotMap, slotUsage, parseRef, adopt, isOutputLike } from './model.js';
 const MAX_RETAIN = 256;
 import { buildPackage } from './package.js';
 import { resolveLib, getManifest, manifestHash, ARG_TYPE_CODE, RET_TYPE_CODE } from './libs.js';
@@ -17,7 +17,9 @@ export function compileProject(project, board) {
   const names = new Set();
   const sm = slotMap(project);
 
-  if (sm.total > DT_SIZE) err(`Too many tags (the data table holds ${DT_SIZE} slots, timers use 5 and counters 7)`, 'tags');
+  const use = slotUsage(project);
+  if (sm.total > DT_SIZE) err(`Too many tags (the data table holds ${DT_SIZE} slots, timers use 5 and counters 7${use.holes ? `; ${use.holes} slots are holes left by deleted tags, Controller > Compact the data table frees them` : ''})`, 'tags');
+  else if (use.usedPct >= 90 && use.holes > 0) warn(`The data table is ${use.usedPct}% used and ${use.holes} slots of it are holes left by deleted tags. Compact it before it runs out (Controller > Compact the data table and download, or Help > Tags and the data table).`, 'tags');
 
   // Tags, I/O mapping and initial values
   const inputs = [], outputs = [], inits = [];

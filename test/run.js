@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches } from '../editor/js/model.js';
+import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
 import { espotaSend } from '../helper/espota.js';
 import { startMockOta } from './mock_arduinoota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
@@ -1408,6 +1408,93 @@ function crossCheck(name, proj, vectors, hooks) {
     ok(/isV4/.test(vm) && /isV3/.test(vm), 'ladder_vm.cpp accepts both LDR3 and LDR4');
     ok(/nRetain > LVM_MAX_RETAIN/.test(vm), 'firmware bounds-checks nRetain');
   }
+}
+
+// ---- stable slots: edit tags freely and still download without a reset ----
+{
+  const mkTags = () => {
+    const p = newProject(v3);
+    p.tags = [newTag(p, 'memory', 'BOOL'), newTag(p, 'memory', 'INT'), newTag(p, 'memory', 'TIMER'), newTag(p, 'memory', 'BOOL')];
+    ['A', 'B', 'T', 'C'].forEach((n, i) => { p.tags[i].name = n; });
+    p.programs[0].rungs = [{ comment: '', elements: [] }];
+    return p;
+  };
+  const slots = (p) => Object.fromEntries(p.tags.map((t) => [t.name, tagSlot(p, t.name)]));
+  // a project saved before slots were stored opens with the same layout as before (list order)
+  let p = mkTags();
+  ok(JSON.stringify(slots(p)) === JSON.stringify({ A: 0, B: 1, T: 2, C: 7 }), 'old projects keep their list order layout');
+  const bytes0 = compileProject(p, v3).bytes;
+  for (const t of p.tags) { delete t.slot; delete t.slotType; } delete p.slotTop;
+  ok(Buffer.compare(Buffer.from(bytes0), Buffer.from(compileProject(p, v3).bytes)) === 0, 'an old project compiles to exactly the same bytes');
+  const dev = slotLayout(p);
+  ok(bumplessOver(dev, p) && !bumplessOver(null, p), 'same layout is bumpless, unknown board layout is not');
+  // rename and reorder move nothing
+  p.tags[1].name = 'Renamed';
+  ok(tagSlot(p, 'Renamed') === 1 && bumplessOver(dev, p), 'rename keeps the slot and is bumpless');
+  p.tags.reverse();
+  ok(tagSlot(p, 'Renamed') === 1 && tagSlot(p, 'C') === 7 && tagSlot(p, 'A') === 0 && bumplessOver(dev, p), 'reorder keeps every slot and is bumpless');
+  p.tags.reverse();
+  // delete in the middle leaves a hole, the rest stay, a new tag goes on the end
+  p.tags.splice(1, 1);
+  ok(tagSlot(p, 'T') === 2 && tagSlot(p, 'C') === 7 && bumplessOver(dev, p), 'deleting a tag moves nothing else');
+  let u = slotUsage(p);
+  ok(u.live === 7 && u.top === 8 && u.holes === 1, 'a deleted tag is a hole: ' + JSON.stringify(u));
+  p.tags.push(Object.assign(newTag(p, 'memory', 'INT'), { name: 'New1' }));
+  ok(tagSlot(p, 'New1') === 8 && bumplessOver(dev, p), 'a new tag goes on the end, not into the hole, and is bumpless');
+  // deleting the last tag and adding another does not reuse its slot (the board may still hold the old value)
+  p.tags.pop();
+  p.tags.push(Object.assign(newTag(p, 'memory', 'INT'), { name: 'New2' }));
+  ok(tagSlot(p, 'New2') === 9 && slotUsage(p).top === 10, 'a vacated end slot is not handed out again');
+  // changing the type gives a new slot and leaves a hole
+  const bs = tagSlot(p, 'C');
+  p.tags.find((t) => t.name === 'C').type = 'REAL';
+  ok(tagSlot(p, 'C') !== bs && tagSlot(p, 'C') >= 9, 'a type change moves the tag to a fresh slot');
+  // a copied tag (same slot) does not share a slot with the original
+  const q = mkTags(); slotMap(q);
+  q.tags.push({ ...q.tags[0], name: 'Copy' });
+  ok(tagSlot(q, 'Copy') !== tagSlot(q, 'A') && slotMap(q).total === 9, 'a tag copied with its slot gets its own');
+  // compact closes the holes, and cannot be bumpless over the old layout
+  const before = slotLayout(p);
+  ok(slotUsage(p).holes > 0, 'there are holes before compact');
+  compactSlots(p);
+  u = slotUsage(p);
+  ok(u.holes === 0 && u.top === u.live && !bumplessOver(before, p), 'compact removes every hole and is a full download');
+  ok(p.tags.every((t, i) => t.slot === (i ? p.tags[i - 1].slot + (p.tags[i - 1].type === 'TIMER' ? 5 : p.tags[i - 1].type === 'COUNTER' ? 7 : 1) : 0)), 'compact numbers in list order');
+  // when the end of the table is used up a new tag takes a hole, and that is no longer bumpless
+  const r = newProject(v3); r.tags = [];
+  for (let i = 0; i < DT_SIZE; i++) r.tags.push({ ...newTag(r, 'memory', 'BOOL'), name: 'B' + i });
+  slotMap(r);
+  const devFull = slotLayout(r);
+  r.tags.splice(10, 1);
+  r.tags.push({ ...newTag(r, 'memory', 'BOOL'), name: 'Late' });
+  ok(tagSlot(r, 'Late') === 10 && slotMap(r).total === DT_SIZE, 'a full table hands a hole to the next tag');
+  ok(!bumplessOver(devFull, r), 'a tag that took a hole is not bumpless');
+  // usage numbers and the warning
+  const w = newProject(v3); w.tags = [];
+  for (let i = 0; i < 950; i++) w.tags.push({ ...newTag(w, 'memory', 'BOOL'), name: 'X' + i });
+  slotMap(w);
+  w.tags.splice(0, 40);
+  const uw = slotUsage(w);
+  ok(uw.usedPct === 93 && uw.holes === 40 && uw.untilCompactPct === 7, 'percent used and until compact: ' + JSON.stringify(uw));
+  ok(compileProject(w, v3).warnings.some((x) => /Compact/.test(x.msg)), 'compile warns near the end of the table when there are holes');
+  ok(!compileProject(p, v3).warnings.some((x) => /Compact/.test(x.msg)), 'no warning on a small table');
+  // the program still means the same thing after edits: a rung on A reads the same slot
+  const g = mkTags(); g.tags[0].kind = 'memory';
+  g.programs[0].rungs = [{ comment: '', elements: [{ t: 'XIC', tag: 'A' }, { t: 'OTE', tag: 'C' }] }];
+  const c1 = compileProject(g, v3); ok(c1.ok, 'edit test compiles');
+  g.tags.splice(1, 2);
+  const c2 = compileProject(g, v3); ok(c2.ok && tagSlot(g, 'A') === 0 && tagSlot(g, 'C') === 7, 'rungs keep pointing at the same slots after tags are deleted');
+  // firmware side did not change: it only gets a slot count, and zeroes and inits slots past what it had
+  const vm = fs.readFileSync(new URL('../firmware/src/ladder_vm.cpp', import.meta.url), 'utf8');
+  ok(/p->init\[i\]\.slot >= oldSlots/.test(vm), 'a bumpless load gives start values only to slots the board did not have');
+  // the editor wiring
+  const app = fs.readFileSync(new URL('../editor/js/app.js', import.meta.url), 'utf8');
+  ok(/bumplessOver\(deviceSig, project\)/.test(app) && !/layoutSig/.test(app), 'Online download uses the per slot comparison');
+  ok(/slotTop \| 0, top\)/.test(app) && /slotSeq \| 0, seq\)/.test(app), 'Undo never lowers the slots handed out');
+  ok(/async function compactAndDownload/.test(app) && /Compact the data table and download/.test(app) && /slots-what/.test(app), 'compact button, menu item and help menu item exist');
+  const help = fs.readFileSync(new URL('../editor/js/help.js', import.meta.url), 'utf8');
+  ok(['slots-what', 'slots-holes', 'slots-compact', 'slots-when'].every((id) => help.includes("id: '" + id + "'")), 'help explains stable slots, holes, compact and when a reset is still needed');
+  ok(!/\u2014/.test(help.slice(help.indexOf("id: 'slots-what'"), help.indexOf("id: 'mqtt-topics'"))), 'no em dashes in the new help text');
 }
 
 // ---- UI manners (source checks: these are click-handler behaviours, so the browser run is the real test, but a

@@ -591,3 +591,12 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
 .recbanner { display: flex; align-items: center; gap: 12px; padding: 6px 12px; font-size: 13px; background: var(--panel); border-top: 1px solid var(--warn); border-bottom: 1px solid var(--warn); box-shadow: inset 4px 0 0 var(--warn); }
 .recbanner span { flex: 1; min-width: 0; }
 .recbanner.hidden { display: none; }
+
+/* Data table meter above the Controller Tags table */
+.slotmeter { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 8px; }
+.slotbar { flex: 0 0 160px; height: 8px; border-radius: 4px; background: var(--line, #8884); overflow: hidden; display: flex; }
+.slotbar i { background: var(--accent, #475569); display: block; }
+.slotbar b { background: var(--warn, #d97706); display: block; }
+.slotmeter.hot .slotbar i { background: var(--warn, #d97706); }
+.slotmeter .slotbtns { margin-left: auto; display: inline-flex; gap: 8px; }
+.slotmeter > span.small { flex: 1 1 260px; }

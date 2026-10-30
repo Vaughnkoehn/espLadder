@@ -1,4 +1,4 @@
-import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, RETAIN_FW } from './model.js';
+import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, compactSlots, slotUsage, slotLayout, bumplessOver, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, RETAIN_FW } from './model.js';
 import { compileProject } from './compiler.js';
 import { parsePackage, crc32 } from './package.js';
 import { scan, createRuntime, initTable, applyForces } from './vm.js';
@@ -232,7 +232,9 @@ function undo(redo) {
   const from = redo ? redoStack : undoStack, to = redo ? undoStack : redoStack;
   if (!from.length) return;
   to.push(JSON.stringify(project));
+  const top = project.slotTop | 0, seq = project.slotSeq | 0;
   project = adopt(JSON.parse(from.pop()));
+  project.slotTop = Math.max(project.slotTop | 0, top); project.slotSeq = Math.max(project.slotSeq | 0, seq);  // a slot handed out stays burned, so undoing a tag cannot hand its slot to another one
   sel = null;
   changed();            // saved too: an undo that is not saved comes back after a reload
 }
@@ -1931,6 +1933,29 @@ function renderTags() {
     if (again && !again.disabled) { again.focus(); try { if (keep.s !== null && keep.s !== undefined) again.setSelectionRange(keep.s, keep.e); } catch { /* not a text box */ } }
   }
 }
+// The data table meter: how much of the 1024 slots have been handed out, and how much of that is holes left by deleted tags.
+const pctText = (n, size) => (n > 0 && n * 100 < size ? '<1%' : `${Math.round((n / size) * 100)}%`);
+function slotMeterHtml() {
+  const u = slotUsage(project);
+  const tone = u.usedPct >= 90 ? ' hot' : u.usedPct >= 70 ? ' warm' : '';
+  const holes = u.holes ? `${u.holes} slot${u.holes === 1 ? ' is a hole' : 's are holes'} left by deleted or retyped tags, Compact frees ${u.holes === 1 ? 'it' : 'them'}.` : 'No holes yet.';
+  return `<div class="slotmeter${tone}" id="slotMeter"><div class="slotbar" title="Data table: ${u.live} slots in use, ${u.holes} holes, ${u.size - u.top} never used"><i style="width:${(u.live / u.size) * 100}%"></i><b style="width:${(u.holes / u.size) * 100}%"></b></div>
+    <span class="small">Data table <b>${u.top} of ${u.size}</b> slots handed out (${pctText(u.top, u.size)}), <b>${u.untilCompactPct}%</b> until a Compact is needed. ${esc(holes)}</span>
+    <span class="slotbtns"><button class="mini" data-act="compact" title="Renumber the data table with no holes, then download. Resets all tag values.">Compact and download</button><button class="mini" data-act="slothelp">About this</button></span></div>`;
+}
+// Renumber every tag with no holes, then download. A full download, so the running values are reset.
+async function compactAndDownload() {
+  if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Compact stopped: the program has errors'); return; }
+  const u = slotUsage(project);
+  if (!(await askConfirm('Compact the data table and download', `This renumbers the data table in tag list order, which frees ${u.holes} hole slot${u.holes === 1 ? '' : 's'} (${u.top} of ${u.size} slots handed out now, ${u.live} after). The board cannot keep its running values across that, so the download resets all tag values and restarts timers. Undo brings the old numbering back if you cancel the download.`, 'Compact and download', true))) return;
+  snap();
+  compactSlots(project);
+  changed();
+  if (!compileResult.ok) return;
+  deviceSig = null; compactSure = true;  // the board's layout is not this one any more
+  await download();
+  compactSure = false;
+}
 function drawTags() {
   const b = board();
   const order = project.tags.map((_, i) => i);
@@ -1959,6 +1984,7 @@ function drawTags() {
   }).join('');
   $('#tab-tags').innerHTML = `
     <div class="muted small tagintro">Programs use tags by name. Click a cell to edit it. While simulating or online, type a value in Value and press Enter to force the tag to it; the × beside a forced value removes the force.</div>
+    ${slotMeterHtml()}
     <details class="taghelp"><summary>What do the types mean?</summary><p class="muted small">A <b>BOOL</b> tag is a bit: <b>input</b> reads a pin, <b>output</b> drives a pin, <b>memory</b> is internal (leave the pin empty for a virtual one). <b>INT</b> and <b>REAL</b> hold numbers, a <b>TIMER</b> has PRE, ACC, EN, TT and DN, a <b>COUNTER</b> has PRE, ACC, CU, CD, DN, OV and UN (use them as Name.ACC, Name.DN). Invert flips a pin's logic (use it for a button that pulls the pin to ground). A tag of kind <b>device</b> (BOOL, INT or REAL) is kept up to date by the board with something about itself, chosen in the Pin column: scan time (last, longest, average), scan overrun, free memory, uptime, WiFi signal, restart reason, chip temperature or battery voltage. Ladder can read them like any tag but cannot write them. They need firmware 0.2.4 and show 0 in Simulate.</p></details>
     <div class="tablewrap"><table class="tagtable"><thead><tr>${th}<th title="While simulating or online, type a value here to force the tag to it">Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     <button class="addrow" data-act="addtag">+ Add row</button>`;
@@ -2045,6 +2071,8 @@ function onTagsClick(e) {
     renderTags(); refreshValues();
     return;
   }
+  if (t.dataset.act === 'compact') return compactAndDownload();
+  if (t.dataset.act === 'slothelp') return openHelp('slots-what');
   if (t.dataset.act === 'addtag' && ed()) {
     if (project.tags.length >= DT_SIZE) return toast('Tag limit reached');
     snap();
@@ -2489,9 +2517,10 @@ async function runStop(on) {
 }
 
 // ---------- download and online edit ----------
-// The data table layout is the tag list in order. A bumpless push is only safe when the tags the device already has did
-// not move, that is when the device's layout is a prefix of the new one (new tags were only added at the end).
-const layoutSig = () => project.tags.map((t) => `${t.name}:${t.type || 'BOOL'}`).join('|') + '|';
+// Every tag keeps its own slot (model.js assignSlots), so renaming, reordering and deleting tags move nothing. A bumpless
+// push is safe when every slot the board already has still means the same thing (bumplessOver). deviceSig is the
+// per slot layout the board is running, null when the editor does not know it.
+let compactSure = false;
 let deviceSig = null, devicePushedCrc = null, pushTimer = null, pushBusy = false, pushState = '';
 const progCrc = () => (compileResult && compileResult.ok ? crc32(compileResult.bytes.subarray(0, compileResult.bytes.length - 4)) : null);
 // After "could not reach" during a download: ask again a few seconds later and say whether the board restarted and why.
@@ -2519,7 +2548,7 @@ async function pushProgram(keep) {
   const res = await dev.sendProgram(project.deviceHost, compileResult.bytes, keep, project.name);
   if (!res.ok) { fail(errText(res.err)); return false; }
   cons('info', `Sent ${compileResult.bytes.length} bytes to ${project.deviceHost}${keep ? ' (kept values)' : ''}`);
-  deviceSig = layoutSig(); devicePushedCrc = progCrc();
+  deviceSig = slotLayout(project); devicePushedCrc = progCrc();
   rememberProg(project.deviceHost); drawPortList(); fillFwPort();
   await sendMqttMap();
   await sendForces(true);  // the board keeps forces of its own, so a download re-states the editor's list
@@ -2672,7 +2701,7 @@ function schedulePush() {
   clearTimeout(pushTimer);
   if (!compileResult.ok) { pushState = 'errors'; updatePill(); return; }
   if (progCrc() === devicePushedCrc && !mapDirty()) { pushState = ''; updatePill(); return; }
-  pushState = deviceSig === null || !layoutSig().startsWith(deviceSig) ? 'layout' : 'pending';
+  pushState = bumplessOver(deviceSig, project) ? 'pending' : 'layout';
   updatePill();
 }
 
@@ -2680,11 +2709,12 @@ async function doPush(manual) {
   clearTimeout(pushTimer);
   if (pushBusy) { pushTimer = setTimeout(() => doPush(manual), 300); return; }
   if (!compileResult.ok) { pushState = 'errors'; updatePill(); if (manual) consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); return; }
-  const bumpless = deviceSig !== null && layoutSig().startsWith(deviceSig);
+  const bumpless = bumplessOver(deviceSig, project);
+  const sure = compactSure; compactSure = false;  // Compact and download already asked
   if (!bumpless) {
     if (!manual) { pushState = 'layout'; updatePill(); return; }
-    if (!(await askConfirm('Download will reset the values', deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
-      : 'Tags were removed, renamed or reordered, so the running values cannot be kept. Download resets all tag values and restarts timers. Continue?', 'Download', true))) return;
+    if (!sure && !(await askConfirm('Download will reset the values', deviceSig === null ? 'The editor does not know what is running on the device. Download resets all tag values and restarts timers. Continue?'
+      : 'The data table no longer lines up with what the board is running (a slot the board uses for one tag is used for another now, which happens when the table ran out of room at the end, or after Compact). Download resets all tag values and restarts timers. Continue?', 'Download', true))) return;
   }
   pushBusy = true; pushState = 'pushing'; updatePill();
   try {
@@ -2870,7 +2900,7 @@ async function syncDeviceState() {
   readDeviceForces();
   try {
     const i = await dev.getInfo(project.deviceHost);
-    if (compileResult.ok && i.hasProgram && i.crc === progCrc()) { deviceSig = layoutSig(); devicePushedCrc = i.crc; }
+    if (compileResult.ok && i.hasProgram && i.crc === progCrc()) { deviceSig = slotLayout(project); devicePushedCrc = i.crc; }
     else if (compileResult.ok && i.hasProgram) pushState = 'layout';
   } catch { /* offline, the pill shows it */ }
   updatePill();
@@ -3921,6 +3951,7 @@ function openControllerMenu() {
     { label: 'Check connection', fn: () => { openDevice(); openSection('ESP32 over WiFi'); } },
     { label: 'Restart controller...', fn: restartController },
     { label: 'Read program from controller...', fn: readFromController },
+    { label: 'Compact the data table and download...', fn: compactAndDownload },
     { sep: true },
     { label: `Forces enabled${nForced ? ` (${nForced})` : ''}`, check: forcesOn(project), fn: () => toggleForces(!forcesOn(project)), disabled: !nForced },
     { label: 'Force list...', fn: () => goTab('forces') },
@@ -3934,6 +3965,7 @@ function openHelpMenu() {
   menuAt('#btnHelp', [
     { label: 'Getting started', fn: () => openHelp('gs-what') },
     { label: 'Help topics', fn: () => openHelp() },
+    { label: 'Tags and the data table', fn: () => openHelp('slots-what') },
     { sep: true },
     { label: 'Skills for your AI...', fn: () => openSkillPopup('espladder-program-writer') },
     { label: updateMenuLabel(updState), fn: openUpdatePopup, disabled: !helper },
