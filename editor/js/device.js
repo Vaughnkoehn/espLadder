@@ -47,7 +47,10 @@ export const setMqttMap = (h, text) => req(h, '/api/mqttmap', { method: 'POST', 
 // GET gives the same text back; it throws on firmware older than 0.2.15, which has no /api/force.
 export const getForces = async (h) => { const r = await fetch(`http://${h}/api/force`); if (!r.ok) throw new Error('no force support'); return r.text(); };
 export const setForces = (h, text) => req(h, '/api/force', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
-export const getAp = (h) => req(h, '/api/ap');
+// One write into the data table, not kept: the program may change it again on the next scan. Body is "<slot> <value>".
+// The board refuses input and device slots. Needs firmware 0.2.24 (force.js SET_FW).
+export const setValue = (h, slot, value) => req(h, '/api/set', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: `${slot} ${value | 0}` });
+export const getAp =(h) => req(h, '/api/ap');
 // text is "key=value" lines from netText() in netcfg.js; the board restarts when it accepts them
 export const setAp = (h, text) => req(h, '/api/ap', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text });
 export const restart = (h) => req(h, '/api/restart', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '', timeout: 5000 });

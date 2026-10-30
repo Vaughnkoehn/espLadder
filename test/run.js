@@ -920,6 +920,32 @@ function crossCheck(name, proj, vectors, hooks) {
     ok(filled === MAX_FORCES && !!setForce(q, `B${MAX_FORCES}`, 1) && q.forces.length === MAX_FORCES, `force: at most ${MAX_FORCES} forces, the next one is refused`);
   }
 
+  // double-click on an instruction flips its bit once (Simulate and Online)
+  {
+    const { toggleTarget } = await import('../editor/js/force.js');
+    const p = adopt(newProject(v3));
+    p.tags.push({ name: 'Heap', type: 'INT', kind: 'device', src: 5 });
+    p.tags.push({ name: 'Flag', type: 'BOOL', kind: 'memory' });
+    p.tags.push({ name: 'Steps', type: 'INT', kind: 'memory', init: 0 });
+    const dt = new Int32Array(DT_SIZE), S = (n) => tagSlot(p, n);
+    const t = (el, mode) => toggleTarget(p, dt, el, mode);
+    let r = t({ t: 'XIC', tag: 'Start' }, 'sim');
+    ok(r && r.slot === S('Start') && r.value === 1, 'toggle: a contact on an input flips it on in Simulate');
+    dt[S('Start')] = 1;
+    ok(t({ t: 'XIC', tag: 'Start' }, 'sim').value === 0, 'toggle: and off again');
+    ok(t({ t: 'XIO', tag: 'Flag' }, 'sim').value === 1 && t({ t: 'OTE', tag: 'Motor' }, 'sim').value === 1, 'toggle: a contact on a memory bit and a coil both toggle');
+    ok(/read from its pin/.test(t({ t: 'XIC', tag: 'Start' }, 'live').error || ''), 'toggle: an input Online is refused, the pin overwrites it every scan');
+    ok(t({ t: 'XIC', tag: 'Flag' }, 'live').value === 1, 'toggle: a memory bit Online is allowed');
+    p.tags.push({ name: 'Wifi', type: 'BOOL', kind: 'device', src: 9 });
+    ok(/device tag/.test(t({ t: 'XIC', tag: 'Wifi' }, 'sim').error || ''), 'toggle: a device tag is refused');
+    ok(t({ t: 'TON', tag: 'Steps' }, 'sim') === null && t({ t: 'ADD', dest: 'Steps' }, 'sim') === null && t({ t: 'BR', legs: [] }, 'sim') === null && t(null, 'sim') === null, 'toggle: instructions with no bit do nothing');
+    ok(t({ t: 'XIC', tag: 'Steps' }, 'sim') === null && t({ t: 'XIC', tag: 'Ghost' }, 'sim') === null, 'toggle: a number tag or an unknown tag does nothing');
+    setForce(p, 'Flag', 0);
+    ok(/is forced/.test(t({ t: 'XIC', tag: 'Flag' }, 'sim').error || ''), 'toggle: a forced tag says so instead of silently not changing');
+    p.forcesOn = false;
+    ok(t({ t: 'XIC', tag: 'Flag' }, 'sim').value === 1, 'toggle: a force that is switched off does not block it');
+  }
+
   // typing in the Value column of Controller Tags: what a typed value means
   {
     const { parseForceInput, forcesOnTag, clearTagForces } = await import('../editor/js/force.js');
@@ -1002,6 +1028,12 @@ function crossCheck(name, proj, vectors, hooks) {
     ok(/loadStoredForces\(\);/.test(fw) && /LittleFS\.open\(FORCE_PATH, "w"\)/.test(fw), 'firmware: the force list is stored and read back, so it survives a power cycle');
     ok(/"forces\\":" \+ String\(nForces\)/.test(fw), 'firmware: /api/info reports how many forces are installed');
     ok(/FORCED/.test(fw), 'firmware: the status line says FORCED');
+    const setFn = fw.slice(fw.indexOf('static void handleSet()'), fw.indexOf('static void handleMqttMap()'));
+    ok(/server\.on\("\/api\/set", HTTP_POST, handleSet\)/.test(fw) && /prog\.in\[i\]\.slot == slot/.test(setFn) && /prog\.dev\[i\]\.slot == slot/.test(setFn) && /xSemaphoreTake\(progLock/.test(setFn),
+      'firmware: /api/set is served, takes the program lock and refuses input and device slots');
+    const { SET_FW } = await import('../editor/js/force.js');
+    const fwVer = (fw.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+    ok(fwVer >= SET_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that serves /api/set');
   }
 
   // C++ lvm_apply_forces against the JS mirror
@@ -1180,6 +1212,28 @@ function crossCheck(name, proj, vectors, hooks) {
       ok(r2.ok === false && /free space/.test(r2.err), 'a copy that does not fit is refused with a reason');
       info = await dv.getInfo(H);
       ok(info.hasProgram && info.proj === 0, 'a refused copy leaves the program alone');
+    } finally { mk.kill(); }
+  }
+
+  // double-click toggle Online: /api/set against the mock board (needs 0.2.24)
+  {
+    const mk = spawn(process.execPath, [path.join(here, 'mock_device.js'), '9188'], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 600));
+    const H = '127.0.0.1:9188';
+    try {
+      const j = (u) => fetch('http://' + H + u).then((r) => r.json());
+      const sentOk = await dv.sendProgram(H, c1.bytes, false, p.name);
+      ok(sentOk.ok, 'mock accepts the program for the set test');
+      let refused = false;
+      try { refused = (await dv.setValue(H, 5, 1)).ok === false; } catch { refused = true; }
+      ok(refused, 'old firmware has no /api/set, so the call fails and the editor can say which firmware it needs');
+      await j('/mock/fw?v=0.2.24');
+      const slot = tagSlot(p, 'Motor');
+      const r1 = await dv.setValue(H, slot, 1);
+      ok(r1.ok === true && (await j(`/mock/get?slot=${slot}`)).v === 1, 'set: one write reaches the data table');
+      const inSlot = tagSlot(p, 'Start');
+      const r2 = await dv.setValue(H, inSlot, 1);
+      ok(r2.ok === false && (await j(`/mock/get?slot=${inSlot}`)).v === 0, 'set: an input slot is refused and left alone');
     } finally { mk.kill(); }
   }
 

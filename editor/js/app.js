@@ -22,7 +22,7 @@ import { HELP, GO_LABEL, helpFor, helpById } from './help.js';
 import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
-import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, MAX_FORCES, FORCE_FW } from './force.js';
+import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, toggleTarget, MAX_FORCES, FORCE_FW, SET_FW } from './force.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -290,8 +290,8 @@ function renderProps() {
   const p = $('#props');
   if (!ed()) {
     p.innerHTML = mode === 'sim'
-      ? '<h4>Simulation</h4><p class="muted">Runs the compiled bytecode in this browser. Click an input contact to toggle it.</p>'
-      : '<h4>Online</h4><p class="muted">Showing live data from the ESP32. Switch to Edit to change the program, then download again.</p>';
+      ? '<h4>Simulation</h4><p class="muted">Runs the compiled bytecode in this browser. Double-click a contact or coil to toggle its bit.</p>'
+      : '<h4>Online</h4><p class="muted">Showing live data from the ESP32. Double-click a contact or coil to toggle a memory or output bit (inputs need a force). Switch to Edit to change the program, then download again.</p>';
     return;
   }
   if (!sel) { p.innerHTML = '<h4>Properties</h4><p class="muted">Click an instruction, then pick one from the bar to add it to the right. Or drag one from the bar onto a rung. Coils always go to the end.</p>'; return; }
@@ -320,7 +320,7 @@ function renderProps() {
   p.innerHTML = `<h4>${el.t} <span class="muted">${INSTR_NAMES[el.t]}</span></h4>
     <label>Type <select id="elType">${[...CONTACTS, ...COILS].map((t) => `<option ${t === el.t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
     <label>Tag <input id="elTag" data-sug="tag" value="${esc(el.tag)}" autocomplete="off" spellcheck="false"></label>
-    <p class="muted small">Type a new name to create a tag, or pick an existing one. New tags start as memory, change them to input or output in the Tags tab. Double-click the tag name on the rung to edit it there, or the symbol to change the type.</p>
+    <p class="muted small">Type a new name to create a tag, or pick an existing one. New tags start as memory, change them to input or output in the Tags tab. Click the tag name of a selected instruction to edit it there, or right-click it and choose Edit tag or Change type.</p>
     <h4 class="sub">Move</h4>
     ${moveButtons(sel.path, false)}
     <button class="danger" data-act="delel">Delete instruction</button>`;
@@ -328,7 +328,7 @@ function renderProps() {
   if (inp && sel.focusTag) { sel.focusTag = false; inp.focus(); inp.select(); }
 }
 
-// Double-click the tag name (top of the instruction) or the symbol: the tag name or the type turns into an input box.
+// Right-click, Edit tag or Change type (or a click on the name of a selected instruction): the tag name or the type turns into an input box.
 // Every instruction you can type in place (library functions keep their own function list)
 const TYPE_LIST = Object.keys(INSTR).filter((k) => k !== 'LIB');
 // Point a library instruction at another function of its library (arguments go back to the defaults)
@@ -803,6 +803,23 @@ function moveSlot(d) {
   renderAll();
 }
 
+// Double-click in Simulate or Online: flip the instruction's bit once (see toggleTarget in force.js).
+async function toggleBit(el) {
+  const r = toggleTarget(project, dt, el, mode);
+  if (!r) return;
+  if (r.error) { toast(r.error); return; }
+  if (mode === 'sim') { dt[r.slot] = r.value; refreshRungs(); if (tab === 'tags') refreshValues(); return; }
+  try {
+    const res = await dev.setValue(project.deviceHost, r.slot, r.value);
+    if (res && res.ok === false) throw new Error(res.err || 'rejected');
+    dt[r.slot] = r.value;
+    refreshRungs();
+    pollLive();
+  } catch (err) {
+    toast(`Could not write ${r.name} on the board: ${err.message}. Toggling needs firmware ${SET_FW} or newer.`);
+  }
+}
+
 function onRungsClick(e) {
   if (suppressClick) return;
   const t = e.target.closest('[data-act]');
@@ -815,35 +832,31 @@ function onRungsClick(e) {
   else if (act === 'leg' && ed()) { sel = { kind: 'leg', path: t.dataset.path, leg: +t.dataset.leg }; renderAll(); }
   else if (act === 'el') {
     if (ed()) {
-      // the rung is redrawn on the first click, so the browser's own dblclick never fires: time two clicks instead
-      const now = Date.now(), again = lastClick.path === t.dataset.path && now - lastClick.at < 450;
-      lastClick = { path: t.dataset.path, at: again ? 0 : now };
       const cel = getEl(project, t.dataset.path), top = e.clientY - t.getBoundingClientRect().top < (getEl(project, t.dataset.path)?.t === 'LIB' ? 19 : 24);
       const wasSel = sel && sel.kind === 'el' && sel.path === t.dataset.path;
-      // double-click: the instruction name (box title) turns into an input; a box body opens its parameters; a contact's top is its tag
-      // a single click on the instruction name of an already selected box also edits it
+      // a single click on the instruction name or a parameter of an already selected instruction edits it
+      // (double-click toggles a bit in Simulate and Online; editing is also in the right-click menu)
       let ef = null;
       if (cel && cel.t !== 'BR') {
         const rel = e.clientY - t.getBoundingClientRect().top, tc = ['TON', 'TOF', 'RTO', 'CTU', 'CTD'].includes(cel.t);
         const lr = cel.t === 'LIB' ? resolveLib(project, cel) : null;
         const nrows = lr && !lr.error ? 1 + lr.fn.args.length + (lr.fn.ret ? 1 : 0) : 0;
         const row = nrows ? Math.floor((rel - 19) / 15) : -1; // library box: row 0 is the device, then each argument, then the result tag
-        if (nrows && (again || wasSel) && row >= 0 && row < nrows) ef = row === 0 ? 'ldev' : row <= lr.fn.args.length ? `larg:${row - 1}` : 'lret';
+        if (nrows && wasSel && row >= 0 && row < nrows) ef = row === 0 ? 'ldev' : row <= lr.fn.args.length ? `larg:${row - 1}` : 'lret';
         else if (isBox(cel.t)) {
           const bf = boxFields(cel.t), brow = Math.floor((rel - 19) / 15);
-          ef = (again || wasSel) && rel >= 19 && brow >= 0 && brow < bf.length ? bf[brow] : top && (again || wasSel) ? 't' : again ? 'params' : null;
+          ef = wasSel && rel >= 19 && brow >= 0 && brow < bf.length ? bf[brow] : top && wasSel ? 't' : null;
         }
-        else ef = top && (again || wasSel) ? 'tag' : again ? 't' : null;   // like a box: one click on the name of a selected contact edits it
+        else ef = top && wasSel ? 'tag' : null;   // like a box: one click on the name of a selected contact edits it
       }
       sel = { kind: 'el', path: t.dataset.path, editField: ef };
       renderAll();
     }
-    else if (mode === 'sim') {
-      const el = getEl(project, t.dataset.path);
-      if (el && CONTACTS.includes(el.t)) {
-        const tg = tagByName(project, el.tag);
-        if (tg && tg.kind === 'input') { dt[tagSlot(project, tg.name)] ^= 1; refreshRungs(); }
-      }
+    else {
+      // the rung is redrawn on the first click, so the browser's own dblclick never fires: time two clicks instead
+      const now = Date.now(), again = lastClick.path === t.dataset.path && now - lastClick.at < 450;
+      lastClick = { path: t.dataset.path, at: again ? 0 : now };
+      if (again) toggleBit(getEl(project, t.dataset.path));
     }
   } else if (ed()) {
     if (act === 'rungadd') { snap(); project.rungs.splice(ri + 1, 0, { comment: '', elements: [] }); sel = { kind: 'slot', seq: `r${ri + 1}`, idx: 0 }; changed(); }

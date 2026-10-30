@@ -12,9 +12,11 @@
 // Wire format for POST /api/force (and what GET /api/force gives back), one line each:
 //   on 1            master switch, 1 or 0
 //   f <slot> <v>    one force, v is the raw int32 of the slot (a REAL force sends its float bits)
-import { parseRef } from './model.js';
+import { parseRef, tagByName, tagSlot, CONTACTS, COILS } from './model.js';
 
 export const MAX_FORCES = 64;
+// Firmware that answers /api/set (double-click toggles a bit Online).
+export const SET_FW = '0.2.24';
 // Firmware that answers /api/force. Older boards take the program but ignore forces.
 export const FORCE_FW = '0.2.15';
 
@@ -112,6 +114,20 @@ export function forceList(project) {
 
 // What the VM and the mock device apply: [{slot, value}], empty while the master switch is off.
 export const forceSlots = (project) => (forcesOn(project) ? forceList(project).forces.map((f) => ({ slot: f.slot, value: rawValue(f) })) : []);
+
+// Double-click on a contact or coil in Simulate or Online flips its bit once, like a force that lets go straight away:
+// the program (or an input pin) is free to change it again on the next scan. Returns null when the instruction has no
+// bit to flip, { error } with why this one cannot be flipped, or { name, slot, value } with the value to write.
+export function toggleTarget(project, dt, el, mode) {
+  if (!el || !(CONTACTS.includes(el.t) || COILS.includes(el.t)) || !el.tag) return null;
+  const tg = tagByName(project, el.tag);
+  if (!tg || tg.type !== 'BOOL') return null;
+  if (tg.kind === 'device') return { error: `${tg.name} is a device tag: the board writes it every scan, so a toggle would not last` };
+  if (mode === 'live' && tg.kind === 'input') return { error: `${tg.name} is read from its pin on every scan of the board, so a toggle would not last. Hold it with a force instead (right-click, Force).` };
+  if (forcesOn(project) && forceOf(project, tg.name)) return { error: `${tg.name} is forced, so a toggle would not change it. Remove the force first.` };
+  const slot = tagSlot(project, tg.name);
+  return { name: tg.name, slot, value: dt[slot] ? 0 : 1 };
+}
 
 // The text sent to the board. The master switch is always sent, so turning it off reaches the board too.
 export function forceText(project) {

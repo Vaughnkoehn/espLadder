@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.23"
+#define FW_VERSION "0.2.24"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -732,6 +732,25 @@ static void handleForcePost() {
   saveForces();
   sendJson(200, "{\"ok\":true,\"forces\":" + String(nForces) + ",\"forcesOn\":" + (forcesOn ? "true" : "false") + "}");
 }
+// POST /api/set, body "<slot> <value>": one write into the data table that is not kept. The editor sends it for a
+// double-click on a contact or coil, so the program is free to change the value on the next scan. Input slots (the
+// pin is read again every scan) and device slots are refused, because the write would be gone within a scan.
+static void handleSet() {
+  String body = server.arg("plain"); body.trim();
+  int sp = body.indexOf(' ');
+  if (sp < 1) { sendJson(400, "{\"ok\":false,\"err\":\"bad request\"}"); return; }
+  long slot = body.substring(0, sp).toInt();
+  long v = strtol(body.substring(sp + 1).c_str(), nullptr, 10);
+  if (!progValid || slot < 0 || slot >= prog.nSlots) { sendJson(400, "{\"ok\":false,\"err\":\"no such slot\"}"); return; }
+  bool refused = false;
+  xSemaphoreTake(progLock, portMAX_DELAY);
+  for (int i = 0; i < prog.nIn; i++) if (prog.in[i].slot == slot) refused = true;
+  for (int i = 0; i < prog.nDev; i++) if (prog.dev[i].slot == slot) refused = true;
+  if (!refused) dt[slot] = (int32_t)v;
+  xSemaphoreGive(progLock);
+  if (refused) { sendJson(400, "{\"ok\":false,\"err\":\"input or device slot\"}"); return; }
+  sendJson(200, "{\"ok\":true}");
+}
 static void handleMqttMap() {
   if (!mqtt_set_map(server.arg("plain"))) { sendJson(400, "{\"ok\":false,\"err\":\"bad map\"}"); return; }
   sendJson(200, "{\"ok\":true,\"tags\":" + String(mqtt_map_count()) + "}");
@@ -1067,6 +1086,7 @@ void setup() {
   server.on("/api/mqttmap", HTTP_POST, handleMqttMap);
   server.on("/api/force", HTTP_GET, handleForceGet);
   server.on("/api/force", HTTP_POST, handleForcePost);
+  server.on("/api/set", HTTP_POST, handleSet);
   server.on("/api/mqtttpl", HTTP_GET, handleMqttTplGet);
   server.on("/api/mqtttpl", HTTP_POST, handleMqttTplPost);
   server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);

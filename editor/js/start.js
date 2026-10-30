@@ -16,8 +16,8 @@ export const START = [
     steps: [
       'Open the example that is already in the editor. It is one rung: Start or Motor in parallel, then Stop, then the Motor coil. This is the classic start/stop seal-in.',
       'In the toolbar, change the mode box from Edit to Simulate.',
-      'Click the Start input to turn it on (you can click inputs on the rung, or in the Value column of Controller Tags). The rung lights up and Motor stays on after you let go. Turn Stop on and Motor drops out.',
-      'Switch back to Edit. Click a rung number and use the toolbar to add instructions, or drag them onto a rung. Double-click a box to type values in.',
+      'Double-click the Start input to turn it on (you can double-click any contact or coil on the rung, or use the Value column of Controller Tags). The rung lights up and Motor stays on after you let go. Turn Stop on and Motor drops out.',
+      'Switch back to Edit. Click a rung number and use the toolbar to add instructions, or drag them onto a rung. Right-click a box and choose Edit parameters to type values in, or click its name once it is selected.',
     ] },
   { id: 'gs-board', title: '2. Set up a real board (first time only)',
     steps: [

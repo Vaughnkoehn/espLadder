@@ -210,6 +210,14 @@ http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
       return res.end(forceTextOut());
     }
+    // one write into the data table that is not kept (firmware 0.2.24); input and device slots are refused like the board does
+    if (url.pathname === '/api/set' && req.method === 'POST' && verGE(mockFw, '0.2.24')) {
+      const m = body.trim().match(/^(\d+) (-?\d+)$/);
+      if (!m || !prog || +m[1] >= dt.length) return send(res, 400, { ok: false, err: 'no such slot' });
+      if (inputs().includes(+m[1])) return send(res, 400, { ok: false, err: 'input or device slot' });
+      dt[+m[1]] = +m[2] | 0;
+      return send(res, 200, { ok: true });
+    }
     if (url.pathname === '/api/mqttmap' && req.method === 'POST') { mqttMap = body; return send(res, 200, { ok: true, tags: body.split('\n').filter(Boolean).length }); }
     if (url.pathname === '/mock/mqttmap') return send(res, 200, { map: mqttMap, log });
     if (url.pathname === '/mock/get') return send(res, 200, { v: dt[+url.searchParams.get('slot')] });
