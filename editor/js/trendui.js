@@ -325,7 +325,7 @@ export function createTrendUI(ctx) {
     if (!cv) return;
     const info = $('#trInfo');
     const H = data ? laneLayout().reduce((a, l) => a + l.h, 0) + TOP + AXIS : 140;
-    const W = Math.max(cv.parentElement.clientWidth - 4, 400), dpr = window.devicePixelRatio || 1;
+    const W = Math.max(cv.parentElement.clientWidth - 4, 260), dpr = window.devicePixelRatio || 1;
     cv.style.width = W + 'px'; cv.style.height = H + 'px'; cv.width = W * dpr; cv.height = H * dpr;
     const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const ink = css('--ink', '#ddd'), line = css('--line', '#444'), muted = css('--muted', '#999');
