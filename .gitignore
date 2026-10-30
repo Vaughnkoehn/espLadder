@@ -15,6 +15,14 @@ dist/
 .chk_test.sh
 *.log
 
+# Development notes (kept locally for AI sessions, not published)
+CLAUDE.md
+wording-review.md
+ui-review.md
+
+# Claude Code session data
+.claude/
+
 # Project specific Arduino libraries and the glue the editor generates from them.
 # They stay on disk, they are just not part of the published project.
 # firmware/glue-example/ is the no-library default, copy both files over the ones in src to build without the editor.

@@ -7,7 +7,7 @@
     "start": "node helper/serve.js",
     "test": "node test/run.js"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
   "devDependencies": {
     "esbuild": "^0.21.5"
   }
