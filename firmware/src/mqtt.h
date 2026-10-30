@@ -9,6 +9,9 @@ void mqtt_begin(int32_t* dt);   // after LittleFS and WiFi are started
 void mqtt_loop();               // call often (every loop pass), it never blocks for long
 bool mqtt_connected();
 bool mqtt_enabled();
+bool mqtt_ready();              // enabled with a broker host set (the "MQTT enabled" device tag)
+int mqtt_last_error();          // PubSubClient state() of the last failed connect, 0 when connected, enabled-but-never-tried, or off
+bool mqtt_sp_online();          // Sparkplug B session open
 String mqtt_config_json();      // settings without the password, plus connection state
 bool mqtt_set_config(const String& text);  // "key=value" lines: enabled host port user pass base retain interval announce atopic aretain,
                                            // Sparkplug B: plain sp spgroup spnode spdevice spntp (see sparkplug_core.h)

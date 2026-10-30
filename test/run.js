@@ -725,7 +725,16 @@ function crossCheck(name, proj, vectors, hooks) {
   // and the tag reads 100% busy on a board that is doing nothing. It has to ask for the fast repeat.
   ok(/core0IdleHook\(\)\s*\{[^}]*return false;/.test(main), 'the idle hook asks to be called as fast as the idle loop goes');
   ok(/core0\.init\(/.test(main), 'the load counter is set up before the hook is registered');
-  ok(/src < 14/.test(main) && /v\[13\] = core0\.read\(/.test(main), 'the slow device tag pass covers source 13');
+  ok(/src < 18/.test(main) && /v\[13\] = core0\.read\(/.test(main), 'the slow device tag pass covers sources 5 to 17');
+  // MQTT status (sources 14 to 17)
+  const { MQTT_DEV_FW } = await import('../editor/js/model.js');
+  ok([14, 15, 16, 17].every((id) => DEVICE_SOURCES.some((s) => s.id === id)) && DEVICE_SOURCES.find((s) => s.id === 16).type === 'INT' && DEVICE_SOURCES.find((s) => s.id === 15).type === 'BOOL', 'MQTT status device sources 14 to 17 exist with the right types');
+  const pm = newProject(v3);
+  pm.tags.push({ name: 'MqConn', type: 'BOOL', kind: 'device', desc: '', pin: null, pull: 'none', invert: false, src: 15 }, { name: 'MqErr', type: 'INT', kind: 'device', desc: '', pin: null, pull: 'none', invert: false, src: 16 });
+  const rm = compileProject(pm, v3);
+  ok(rm.ok && parsePackage(rm.bytes).inputs.filter((i) => i.pin === DEV_BASE + 15 || i.pin === DEV_BASE + 16).length === 2, 'MQTT status device tags compile and are sent as pins 215 and 216');
+  ok(num(fw) >= num(MQTT_DEV_FW), `firmware ${fw} is at least MQTT_DEV_FW ${MQTT_DEV_FW}`);
+  ok(/v\[15\] = mqtt_connected\(\)/.test(main) && /v\[16\] = mqtt_last_error\(\)/.test(main) && /v\[14\] = mqtt_ready\(\)/.test(main) && /v\[17\] = mqtt_sp_online\(\)/.test(main), 'the firmware fills MQTT sources 14 to 17');
   // The accounting itself. load_host.cpp checks itself and prints ok or FAIL per case.
   if (gpp.status === 0) {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), 'load-'));
@@ -1391,7 +1400,8 @@ function crossCheck(name, proj, vectors, hooks) {
     ok(/saveRetain\(\)/.test(fw), 'firmware has saveRetain');
     ok(/Preferences.*retain/.test(fw), 'firmware uses the Preferences namespace "retain"');
     ok(/saveRetain\(\);/.test(fw), 'saveRetain is called from loop()');
-    ok(fw.includes('#define FW_VERSION "0.2.21"'), 'firmware version is 0.2.21 for retain support');
+    const fwv = (fw.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+    ok(fwv >= 2021, 'firmware version is at least 0.2.21 for retain support');
   }
 
   // Firmware header: LDR4 is parsed and retain fields are in LvmProgram

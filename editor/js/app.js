@@ -1,4 +1,4 @@
-import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, compactSlots, slotUsage, slotLayout, bumplessOver, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, RETAIN_FW } from './model.js';
+import { flattenBranches, emptyProject, newProject, newTag, validName, tagByName, tagSlot, getSeq, getEl, splitElPath, DT_SIZE, CONTACTS, COILS, KINDS, kindsFor, DEVICE_SOURCES, deviceSource, INSTR_NAMES, INSTR, isBox, isOutputLike, adopt, slotBase, compactSlots, slotUsage, slotLayout, bumplessOver, TYPES, MEMBERS, BOOL_MEMBERS, TIMERS, COUNTERS, PROG_MODE_NAMES, PARAM_LABEL, parseRef, EDITOR_FW, CORE_LOAD_FW, MQTT_DEV_FW, RETAIN_FW } from './model.js';
 import { compileProject } from './compiler.js';
 import { parsePackage, crc32 } from './package.js';
 import { scan, createRuntime, initTable, applyForces } from './vm.js';
@@ -2563,6 +2563,7 @@ async function warnDevTags(host) {
     if (verNum(i.fw) < verNum('0.2.4')) cons('warn', `This program has device tags. They need firmware 0.2.4 or newer and stay at 0 on firmware ${i.fw}. Update the firmware in Controller Properties, Firmware.`);
     // Library core busy came later than the rest, so it gets its own line instead of pushing the whole feature's minimum up.
     else if (verNum(i.fw) < verNum(CORE_LOAD_FW) && project.tags.some((t) => t.kind === 'device' && t.src === 13)) cons('warn', `Library core busy needs firmware ${CORE_LOAD_FW} or newer. On firmware ${i.fw} it reads 0, or close to 100 whatever the board is doing, so do not trust it. The other device tags work. Update the firmware in Controller Properties, Firmware.`);
+    else if (verNum(i.fw) < verNum(MQTT_DEV_FW) && project.tags.some((t) => t.kind === 'device' && t.src >= 14 && t.src <= 17)) cons('warn', `The MQTT status device tags need firmware ${MQTT_DEV_FW} or newer. On firmware ${i.fw} they stay at 0. Update the firmware in Controller Properties, Firmware.`);
   } catch { /* the download itself reports connection problems */ }
 }
 async function warnRetainFw(host) {
