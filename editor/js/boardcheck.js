@@ -85,9 +85,10 @@ ${o ? `#define OLED_SDA ${o.sda}\n#define OLED_SCL ${o.scl}\n#define OLED_RST ${
 
 // The platformio.ini section between BOARD-BEGIN and BOARD-END
 export function boardIni(b) {
+  const oledDep = b.oled ? `lib_deps =\n    \${env.lib_deps}\n    olikraus/U8g2@^2.35.0\n` : '';
   return `[env:${b.pioEnv}]
 board = ${b.pio.board}
-${b.pio.extra.map((x) => x + '\n').join('')}build_flags =
+${b.pio.extra.map((x) => x + '\n').join('')}${oledDep}build_flags =
     \${env.build_flags}
     -DBOARD_CUSTOM
 ${b.pio.flags.map((f) => `    ${f}\n`).join('')}`;
