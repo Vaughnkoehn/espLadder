@@ -393,6 +393,7 @@ html:has(.modal:not(.hidden)), body:has(.modal:not(.hidden)) { overflow: hidden;
 
 .ico { width: 34px; padding: 4px 0; display: inline-flex; align-items: center; justify-content: center; }
 .ico svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.ico.spinning svg { animation: busyspin .7s linear infinite; }
 .ico svg .fill { fill: currentColor; }
 #btnRun svg { color: #1a8f3c; }
 #btnStop svg { color: #c93030; }

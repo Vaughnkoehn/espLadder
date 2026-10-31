@@ -2342,12 +2342,12 @@ async function installViaAota(ip) {
   finally { busyHide(); }
 }
 
-// What the picker beside Download currently points at. Its last three entries are actions
-// (Arduino OTA board..., Enter address..., Refresh list), so those fall back to the remembered route.
+// What the picker beside Download currently points at. Its last two entries are actions
+// (Arduino OTA board..., Enter address...), so those fall back to the remembered route.
 function topRoute() {
   if (BOARD) return 'wifi:' + location.host;   // there is only this board
   const v = $('#portSel')?.value || '';
-  return v === '__refresh' || v === '__addr' || v === '__aota' ? portKeep : v;
+  return v === '__addr' || v === '__aota' ? portKeep : v;
 }
 function fillFwPort() {
   const f = $('#fwPort');
@@ -2381,7 +2381,7 @@ const devProgLabel = (ip) => { const d = wifiDevs.find((x) => x.ip === ip); cons
 function drawPortList() {
   const sel_ = $('#portSel');
   if (!sel_) return;
-  const keep = sel_.value === '__refresh' || sel_.value === '__addr' || sel_.value === '__aota' ? portKeep : sel_.value;
+  const keep = sel_.value === '__addr' || sel_.value === '__aota' ? portKeep : sel_.value;
   const cur = project.deviceHost;
   const devs = wifiDevs.slice();
   // an address typed with "Enter address..." is listed whatever it looks like, so the box says where Download goes
@@ -2389,7 +2389,7 @@ function drawPortList() {
   sel_.innerHTML = '<option value="">USB: auto</option>'
     + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
     + (devs.length ? '<optgroup label="WiFi devices">' + devs.map((d) => `<option value="wifi:${esc(d.ip)}" title="${esc((d.name || 'espLadder') + (d.prog || progNames()[d.ip] ? ' running ' + (d.prog || progNames()[d.ip]) : ''))}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}${d.fw && fwOutdated(d) ? '  (old firmware)' : ''}</option>`).join('') + '</optgroup>' : '')
-    + aotaOptions() + `<option value="__aota">Arduino OTA board...</option><option value="__addr">Enter address...</option><option value="__refresh">${discovering ? 'Searching the network...' : '\u21bb Refresh list'}</option>`;
+    + aotaOptions() + `<option value="__aota">Arduino OTA board...</option><option value="__addr">Enter address...</option>`;
   const want = portChosen ? portKeep : (keep || (devs.some((d) => d.ip === cur) ? 'wifi:' + cur : ''));
   if ([...sel_.options].some((o) => o.value === want)) sel_.value = want;
 }
@@ -4597,9 +4597,13 @@ async function init() {
   $('#btnDownload').addEventListener('click', download);
   $('#devClose').addEventListener('click', closeDevice);
   $('#devModal').addEventListener('mousedown', (e) => { if (e.target === $('#devModal')) closeDevice(); });
+  $('#btnRefreshPorts').addEventListener('click', async () => {
+    const btn = $('#btnRefreshPorts');
+    btn.classList.add('spinning'); btn.disabled = true;
+    try { await refreshHelper(); toast('Port and device list refreshed'); } finally { btn.classList.remove('spinning'); btn.disabled = false; }
+  });
   $('#portSel').addEventListener('change', async (e) => {
     const v = e.target.value;
-    if (v === '__refresh') { e.target.value = portKeep; await refreshHelper(); toast('Port and device list refreshed'); return; }
     if (v === '__aota') {
       e.target.value = portKeep;
       const ip = await askAota(aotaIps()[0] || '');
