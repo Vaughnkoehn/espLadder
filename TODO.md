@@ -1,10 +1,11 @@
 # TODO - espLadder
-_Last updated: 2026-10-29_
+_Last updated: 2026-10-31_
 
 ## In Progress
 <!-- Claude manages this section -->
 
 ## Up Next
+- Flash firmware 0.2.27 over USB to a real board, pick its USB port beside Download (Chrome/Edge window), press Download, then check the program runs. Tested only against a fake serial port and a clean compile for heltec_v3.
 - Flash firmware 0.2.26 to a real board and try Network > Send WiFi over USB (a CP2102 board like the Heltec V3 may reset when the port opens; the editor repeats the line while it boots). Not covered by tests beyond a fake port.
 - Flash firmware 0.2.25 to a real board and try double-click toggle Online on a memory bit and an output (not covered by tests: only the mock board and the firmware source text are).
 - Install espLadder once (dist/installer/espLadder-Setup-0.1.0.exe) so the update button has something to act
@@ -34,6 +35,7 @@ _Last updated: 2026-10-29_
 - Optional wording change in the helper's "PlatformIO not found" message (points at pip), owner's call
 
 ## Done
+- 2026-10-31: Download now honours the USB choice beside it. Before, only firmware flashing used USB and every program went over WiFi. With a USB port picked, Download sends the program through the cable (Web Serial, firmware 0.2.27, one acknowledged chunk at a time); the pick is remembered across reloads; Online mode stays on WiFi.
 - 2026-10-29: Send WiFi over USB (Controller Properties, Network card): the board reads a one-line ESPLADDER-WIFI command on its USB serial port and saves the router login, restarting to join it. Editor side uses Web Serial (Chrome/Edge on localhost). Firmware 0.2.26. Compiles for heltec_v3; the serial path itself is tested only against a fake port.
 - 2026-10-29: Double-click on a contact or coil toggles its bit in Simulate and Online (a force that lets go at once); single-click in Simulate no longer toggles; Edit mode double-click no longer edits (right-click Edit tag / Edit parameters, or click the name of a selected instruction). Online uses new POST /api/set, firmware 0.2.25; inputs and device tags are refused Online (a pin overwrites them every scan).
 - 2026-10-29: Stable tag slots branch (claude/stable-tag-slots) tested in the app (rename, delete, delete then add,

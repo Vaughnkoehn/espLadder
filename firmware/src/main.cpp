@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.26"
+#define FW_VERSION "0.2.27"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -853,11 +853,81 @@ static void serialWifiLine(String line) {
   delay(300);
   ESP.restart();
 }
+// ---------- program over USB ----------
+// The same serial port takes a compiled program, for a board that is not on any network. Lines, each answered:
+//   ESPLADDER-PROG BEGIN <length> <name as hex, or ->   -> READY (the buffer is allocated)
+//   ESPLADDER-PROG DATA <offset> <hex>                  -> ACK <bytes so far> (a repeated chunk is acknowledged, not added twice)
+//   ESPLADDER-PROG END                                  -> OK <crc> after the program is loaded and saved, or ERR <why>
+// ERR is a word (size, memory, format, order, short, none) or the number loadProgram returned (9 or 10 are library errors).
+// One chunk per line and an ACK before the next keeps the 256 byte serial buffer from overflowing while loop() is busy.
+// A transfer that goes quiet for 10 s is dropped. editor/js/usbprog.js is the sender. Unlike a WiFi download it does
+// not store the project copy, the MQTT map or forces (those are HTTP routes).
+static uint8_t* spBuf = nullptr;
+static size_t spLen = 0, spWant = 0;
+static String spName;
+static bool spHasName = false;
+static uint32_t spLast = 0;
+static void spDrop() { if (spBuf) free(spBuf); spBuf = nullptr; spLen = spWant = 0; }
+static void spReply(const String& r) { Serial.print("ESPLADDER-PROG "); Serial.println(r); }
+static int hexNibble(char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
+static void serialProgLine(String rest) {
+  rest.trim();
+  int sp = rest.indexOf(' ');
+  String verb = sp < 0 ? rest : rest.substring(0, sp);
+  String args = sp < 0 ? String("") : rest.substring(sp + 1);
+  spLast = millis();
+  if (verb == "BEGIN") {
+    spDrop();
+    int a = args.indexOf(' ');
+    long len = args.toInt();
+    String nm = a < 0 ? String("-") : args.substring(a + 1);
+    nm.trim();
+    if (len < 24 || len > (long)PB_MAX) { spReply("ERR size"); return; }
+    spHasName = nm != "-" && nm.length() > 0;
+    if (spHasName && !hexDecode(nm, spName)) { spReply("ERR format"); return; }
+    spBuf = (uint8_t*)malloc((size_t)len);
+    if (!spBuf) { spReply("ERR memory"); return; }
+    spWant = (size_t)len; spLen = 0;
+    spReply("READY");
+  } else if (verb == "DATA") {
+    if (!spBuf) { spReply("ERR none"); return; }
+    int a = args.indexOf(' ');
+    if (a < 1) { spReply("ERR format"); return; }
+    long off = args.substring(0, a).toInt();
+    String h = args.substring(a + 1);
+    h.trim();
+    if (h.length() % 2 || h.length() == 0) { spDrop(); spReply("ERR format"); return; }
+    size_t n = h.length() / 2;
+    if (off >= 0 && (size_t)off + n == spLen) { spReply("ACK " + String((unsigned)spLen)); return; }   // the editor repeated a chunk we already have
+    if (off < 0 || (size_t)off != spLen) { spDrop(); spReply("ERR order"); return; }
+    if (spLen + n > spWant) { spDrop(); spReply("ERR size"); return; }
+    for (size_t i = 0; i < n; i++) {
+      int hi = hexNibble(h[2 * i]), lo = hexNibble(h[2 * i + 1]);
+      if (hi < 0 || lo < 0) { spDrop(); spReply("ERR format"); return; }
+      spBuf[spLen + i] = (uint8_t)(hi * 16 + lo);
+    }
+    spLen += n;
+    spReply("ACK " + String((unsigned)spLen));
+  } else if (verb == "END") {
+    if (!spBuf) { spReply("ERR none"); return; }
+    if (spLen != spWant) { spDrop(); spReply("ERR short"); return; }
+    int e = loadProgram(spBuf, spWant, true, false);
+    spDrop();
+    if (e) { spReply("ERR " + String(e)); return; }
+    if (spHasName) setProgName(spName);
+    spReply("OK " + String(progCrc));
+  }
+}
+static void serialLine(String l) {
+  if (l.startsWith("ESPLADDER-PROG ")) serialProgLine(l.substring(15));
+  else serialWifiLine(l);
+}
 static void serialPoll() {
   static String line;
+  if (spBuf && millis() - spLast > 10000) spDrop();
   while (Serial.available()) {
     char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') { String l = line; line = ""; if (l.length()) serialWifiLine(l); continue; }
+    if (c == '\n' || c == '\r') { String l = line; line = ""; if (l.length()) serialLine(l); continue; }
     if (line.length() < 300) line += c; else line = "";   // far longer than a valid line: drop it
   }
 }
@@ -1239,5 +1309,5 @@ void loop() {
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 1000) { lastSlow = millis(); updateSlowDevTags(); }
   saveRetain();
-  delay(20);
+  delay(spBuf ? 1 : 20);   // a program is arriving over USB: poll the serial port quickly
 }

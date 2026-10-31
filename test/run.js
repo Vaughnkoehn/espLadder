@@ -877,6 +877,76 @@ function crossCheck(name, proj, vectors, hooks) {
     const fwv = (fwUsb.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
     ok(fwv >= uw.WIFI_USB_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that reads the USB line');
   }
+  // Program over USB (editor/js/usbprog.js, firmware serialProgLine)
+  {
+    const up = await import('../editor/js/usbprog.js');
+    const prog = Uint8Array.from({ length: 300 }, (_, i) => (i * 7 + 3) & 255);   // 5 chunks, the last one short
+    // a fake board that follows the protocol: ignores BEGIN while "booting", can drop one ACK, can refuse the end
+    const fakeBoard = ({ bootLines = 0, dropAckAt = -1, endErr = null, beginErr = null } = {}) => {
+      const q = []; let wake = null, closed = false, boot = bootLines;
+      let buf = null, len = 0, got = 0, name = '', dropped = false, loaded = null, begins = 0, dataLines = 0;
+      const say = (t) => { q.push(new TextEncoder().encode(t + '\n')); if (wake) { const w = wake; wake = null; w(); } };
+      const onLine = (l) => {
+        const [, verb, a, b] = /^ESPLADDER-PROG (\w+)(?: (\S+))?(?: (\S+))?/.exec(l) || [];
+        if (verb === 'BEGIN') {
+          begins++;
+          if (boot > 0) { boot--; return; }
+          if (beginErr) return say(`ESPLADDER-PROG ERR ${beginErr}`);
+          len = +a; buf = new Uint8Array(len); got = 0; name = b === '-' ? '' : Buffer.from(b, 'hex').toString();
+          say('ESPLADDER-PROG READY');
+        } else if (verb === 'DATA') {
+          dataLines++;
+          const off = +a, chunk = Buffer.from(b, 'hex');
+          if (off + chunk.length === got) return say(`ESPLADDER-PROG ACK ${got}`);   // a repeated chunk
+          if (off !== got) return say('ESPLADDER-PROG ERR order');
+          buf.set(chunk, got); got += chunk.length;
+          if (dropAckAt === off && !dropped) { dropped = true; return; }
+          say(`ESPLADDER-PROG ACK ${got}`);
+        } else if (verb === 'END') {
+          if (got !== len) return say('ESPLADDER-PROG ERR short');
+          if (endErr) return say(`ESPLADDER-PROG ERR ${endErr}`);
+          loaded = { bytes: buf, name }; say('ESPLADDER-PROG OK 12345');
+        }
+      };
+      return {
+        state: () => ({ loaded, begins, dataLines }),
+        open: async () => {}, close: async () => {}, setSignals: async () => {},
+        readable: { getReader: () => ({ read: () => new Promise((res) => { const go = () => (q.length ? res({ value: q.shift(), done: false }) : closed ? res({ done: true }) : (wake = go)); go(); }), cancel: async () => { closed = true; if (wake) { const w = wake; wake = null; w(); } }, releaseLock() {} }) },
+        writable: { getWriter: () => ({ write: async (b) => { for (const l of Buffer.from(b).toString().split('\n')) if (l.trim()) onLine(l.trim()); }, releaseLock() {} }) },
+      };
+    };
+    ok(up.progUsbBegin(300, 'Pump 1') === `ESPLADDER-PROG BEGIN 300 ${Buffer.from('Pump 1').toString('hex')}\n` && up.progUsbBegin(300, '') === 'ESPLADDER-PROG BEGIN 300 -\n', 'usb program: BEGIN carries the length and the name as hex, or a dash');
+    ok(up.progUsbData(64, Uint8Array.from([0, 1, 254, 255])) === 'ESPLADDER-PROG DATA 64 0001feff\n' && up.progUsbData(0, new Uint8Array(up.CHUNK_BYTES)).length < 200, 'usb program: a chunk line is hex with its offset and stays short enough for the board\'s serial buffer');
+    ok(up.parseProgLine('ESPLADDER-PROG READY').kind === 'READY' && up.parseProgLine('ESPLADDER-PROG ACK 64').n === 64 && up.parseProgLine('ESPLADDER-PROG OK 99').crc === 99 && up.parseProgLine('ESPLADDER-PROG ERR 9').code === 9 && up.parseProgLine('ESPLADDER-PROG ERR order').code === 'order' && up.parseProgLine('IP 0.0.0.0, board x') === null && up.parseProgLine('ESPLADDER-WIFI OK') === null, 'usb program: board replies are read, numbers stay numbers, other output is ignored');
+    let board = fakeBoard();
+    let r = await up.sendProgramOverUsb(board, prog, 'Pump 1', () => {}, 5000);
+    let st = board.state();
+    ok(r.ok === true && r.crc === 12345 && st.loaded && Buffer.from(st.loaded.bytes).equals(Buffer.from(prog)) && st.loaded.name === 'Pump 1' && st.dataLines === 5, 'usb program: every byte and the name arrive, in 5 chunks');
+    board = fakeBoard({ bootLines: 2 });
+    r = await up.sendProgramOverUsb(board, prog, 'x', () => {}, 8000);
+    ok(r.ok === true && board.state().begins === 3, 'usb program: BEGIN is repeated while the board is still starting up');
+    board = fakeBoard({ dropAckAt: 128 });
+    r = await up.sendProgramOverUsb(board, prog, 'x', () => {}, 8000);
+    st = board.state();
+    ok(r.ok === true && st.dataLines === 6 && Buffer.from(st.loaded.bytes).equals(Buffer.from(prog)), 'usb program: a lost ACK repeats the chunk and the board does not add it twice');
+    r = await up.sendProgramOverUsb(fakeBoard({ endErr: 9 }), prog, 'x', () => {}, 5000);
+    ok(r.err === 9, 'usb program: a library error number from the board comes back as a number');
+    r = await up.sendProgramOverUsb(fakeBoard({ beginErr: 'memory' }), prog, 'x', () => {}, 5000);
+    ok(r.err === 'memory' && /memory/.test(r.text), 'usb program: a refusal word from the board comes back with words');
+    r = await up.sendProgramOverUsb(null, prog, 'x');
+    ok(r.err === 'cancelled', 'usb program: no port picked is reported');
+    r = await up.sendProgramOverUsb(fakeBoard({ bootLines: 1000 }), prog, 'x', () => {}, 1500);
+    ok(r.err === 'silent' && /0\.2\.27/.test(r.text), 'usb program: a board that never answers is called out with the firmware it needs');
+    const fwProg = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    const progFn = fwProg.slice(fwProg.indexOf('static uint8_t* spBuf'), fwProg.indexOf('static void handleWifi()'));
+    ok(/loadProgram\(spBuf, spWant, true, false\)/.test(progFn) && /ESPLADDER-PROG /.test(progFn) && /"ERR size"/.test(progFn) && /"READY"/.test(progFn) && /millis\(\) - spLast > 10000\) spDrop\(\)/.test(progFn) && /serialProgLine\(l\.substring\(15\)\)/.test(progFn), 'firmware: the USB program lines are answered, the program is saved like a WiFi download, and a stalled transfer is dropped');
+    ok(/delay\(spBuf \? 1 : 20\)/.test(fwProg), 'firmware: the main loop polls the serial port quickly while a program is arriving');
+    const fwv2 = (fwProg.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+    ok(fwv2 >= up.PROG_USB_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that reads the USB program');
+    const appSrc = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
+    ok(/const usb = mode !== 'live' && !route\.startsWith\('wifi:'\) && !route\.startsWith\('aota:'\)/.test(appSrc) && /pushProgramUsb\(usbPort\)/.test(appSrc), 'editor: Download goes through the cable when a USB port is the route beside it');
+    ok(appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await ensureLibFirmware()', appSrc.indexOf('await pickUsbPort()')) && appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await confirmDownload(', appSrc.indexOf('await pickUsbPort()')), 'editor: the USB port picker opens before anything is awaited, because it only opens from a click');
+  }
   {
     const fwSrc = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
     ok(/dnsServer\.start\(53, "\*", apIp\)/.test(fwSrc) && /dnsServer\.processNextRequest\(\)/.test(fwSrc), 'firmware answers every name with its own address on its own network');

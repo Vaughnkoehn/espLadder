@@ -24,6 +24,7 @@ import { START } from './start.js';
 import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } from './mqtt.js';
 import { initTouch, initDrawer, touchLifted } from './touch.js';
 import { sendWifiOverUsb, WIFI_USB_FW } from './usbwifi.js';
+import { sendProgramOverUsb, pickUsbPort, usbProgSupported } from './usbprog.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, toggleTarget, MAX_FORCES, FORCE_FW, SET_FW } from './force.js';
 
@@ -2254,7 +2255,13 @@ function renderDevice() {
   refreshHelper();
 }
 
-let portKeep = '';
+// USB is remembered once chosen (localStorage esp32-ladder-usb = the port the list showed, '' for "USB: auto"). Until then
+// the list follows the saved WiFi address, so a person who never touches it keeps downloading over WiFi as before.
+const USB_PREF_KEY = 'esp32-ladder-usb';
+const usbPref = () => { try { const v = localStorage.getItem(USB_PREF_KEY); return v === null ? null : v; } catch { return null; } };
+const setUsbPref = (v) => { try { if (v === null) localStorage.removeItem(USB_PREF_KEY); else localStorage.setItem(USB_PREF_KEY, v); } catch { /* storage may be blocked */ } };
+let portKeep = usbPref() || '';
+let portChosen = usbPref() !== null;   // the person picked USB, so "USB: auto" is a real choice and not just an empty list
 // What the helper last said about updates: the kind of copy this is, its version, and whatever the once a day
 // background check found. Read once at startup so the Help menu can be built without waiting for the network.
 let updState = null;
@@ -2327,7 +2334,7 @@ async function installViaAota(ip) {
     busyShow('Waiting for the board to restart as an espLadder board');
     for (let i = 0; i < 40; i++) {
       await new Promise((r2) => setTimeout(r2, 2000));
-      try { const info = await dev.getInfo(ip); if (info && info.app) { cons('info', `${ip} now runs espLadder ${info.fw}.`); project.deviceHost = ip; portKeep = 'wifi:' + ip; fwPortSel = portKeep; persist(); await refreshHelper(); toast('espLadder installed'); return true; } } catch { /* still restarting */ }
+      try { const info = await dev.getInfo(ip); if (info && info.app) { cons('info', `${ip} now runs espLadder ${info.fw}.`); project.deviceHost = ip; portKeep = 'wifi:' + ip; portChosen = false; setUsbPref(null); fwPortSel = portKeep; persist(); await refreshHelper(); toast('espLadder installed'); return true; } } catch { /* still restarting */ }
     }
     fail(`${ip} did not answer as an espLadder board. It may have a different address now: use Refresh list, or check it by USB.`);
     return false;
@@ -2378,13 +2385,21 @@ function drawPortList() {
   const cur = project.deviceHost;
   const devs = wifiDevs.slice();
   // an address typed with "Enter address..." is listed whatever it looks like, so the box says where Download goes
-  if (cur && !devs.some((d) => d.ip === cur) && (/^\d+\.\d+\.\d+\.\d+$/.test(cur) || portKeep === 'wifi:' + cur)) devs.push({ ip: cur, name: '', fw: '', saved: true });
+  if (cur && !devs.some((d) => d.ip === cur) && (/^\d+\.\d+\.\d+\.\d+$/.test(cur) || portKeep === 'wifi:' + cur || !portChosen)) devs.push({ ip: cur, name: '', fw: '', saved: true });
   sel_.innerHTML = '<option value="">USB: auto</option>'
     + usbPorts.map((p) => `<option value="${esc(p.port)}">USB: ${esc(p.port)} ${esc(p.desc)}</option>`).join('')
     + (devs.length ? '<optgroup label="WiFi devices">' + devs.map((d) => `<option value="wifi:${esc(d.ip)}" title="${esc((d.name || 'espLadder') + (d.prog || progNames()[d.ip] ? ' running ' + (d.prog || progNames()[d.ip]) : ''))}">WiFi: ${esc(d.ip)}${esc(devProgLabel(d.ip))}${d.fw && fwOutdated(d) ? '  (old firmware)' : ''}</option>`).join('') + '</optgroup>' : '')
     + aotaOptions() + `<option value="__aota">Arduino OTA board...</option><option value="__addr">Enter address...</option><option value="__refresh">${discovering ? 'Searching the network...' : '\u21bb Refresh list'}</option>`;
-  const want = keep || (devs.some((d) => d.ip === cur) ? 'wifi:' + cur : '');
+  const want = portChosen ? portKeep : (keep || (devs.some((d) => d.ip === cur) ? 'wifi:' + cur : ''));
   if ([...sel_.options].some((o) => o.value === want)) sel_.value = want;
+}
+// Where Download sends the program: the route in the list, except that a list nobody has touched means the saved WiFi
+// address (the list shows it then). A USB port, or '' for "USB: auto", is only returned once the person picked USB.
+function downloadRoute() {
+  const r = topRoute();
+  if (r.startsWith('wifi:') || r.startsWith('aota:')) return r;
+  if (!portChosen && project.deviceHost) return 'wifi:' + project.deviceHost;
+  return r;
 }
 // older than this editor expects, or too old to report a name
 const verNum = (v) => String(v || '0').split('.').reduce((a, x) => a * 1000 + (parseInt(x, 10) || 0), 0);
@@ -2608,6 +2623,23 @@ async function pushProgram(keep) {
   warnRetainFw(project.deviceHost);
   return true;
 }
+// The same program, through the USB cable (editor/js/usbprog.js). The cable carries only the program: the MQTT tag map,
+// forces and the project copy kept on the board are WiFi routes, so they are not touched and the Console says so.
+async function pushProgramUsb(port) {
+  const bytes = compileResult.bytes;
+  const r = await sendProgramOverUsb(port, bytes, project.name, (t) => busyShow(t));
+  if (!r.ok) {
+    fail(r.err === 9 ? 'The board firmware lacks a library this program uses. Build and upload the firmware over USB first (Controller > Firmware).'
+      : r.err === 10 ? 'A library on the board is an older version. Build and upload the firmware over USB first (Controller > Firmware).'
+      : typeof r.err === 'number' ? `The board rejected the program (error ${r.err}).` : r.text);
+    return false;
+  }
+  cons('info', `Sent ${bytes.length} bytes over USB (program checksum ${r.crc}).`);
+  cons('info', 'Over USB only the program is sent. The MQTT tag map, forces and the project copy kept on the board need a Download over WiFi, and a copy of the project from an earlier download no longer matches this program.');
+  deviceSig = null; devicePushedCrc = null;   // the layout the board has is unknown until the editor reads it over WiFi
+  toast(`Downloaded ${bytes.length} bytes over USB`);
+  return true;
+}
 // Device tags are filled in by firmware 0.2.4 and newer; older firmware leaves them at 0.
 async function warnDevTags(host) {
   if (!project.tags.some((t) => t.kind === 'device')) return;
@@ -2821,14 +2853,14 @@ const dlSkipped = (m = mode) => { try { return localStorage.getItem(dlKey(m)) ==
 const dlSetSkip = (on, m = mode) => { try { if (on) localStorage.setItem(dlKey(m), '1'); else localStorage.removeItem(dlKey(m)); } catch { /* storage not available */ } };
 // Every Download asks first (the program on the device may be replaced while it runs), unless "Don't remind me again" was ticked.
 // Preferences can turn the reminder back on.
-function confirmDownload() {
+function confirmDownload(usb = false) {
   return new Promise((resolve) => {
     const m = $('#dlModal');
     const bytes = compileResult?.bytes?.length || 0;
     const how = mode === 'live' ? 'Online mode: if you only added tags at the end, the running values are kept; otherwise the device is reset. Changes can interrupt what is running.' : 'This replaces the program on the device and resets its values. If it is running a process, that process will be interrupted.';
     m.innerHTML = `<div class="dlbox"><h3>Download to the ESP32</h3>
       <p class="small">${bytes} bytes, scan every ${esc(project.scanMs || 10)} ms. ${esc(how)}</p>
-      <div class="fg"><label for="dlHost">Device address</label><input id="dlHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+      ${usb ? '<p class="small">Over the USB cable, to the port you just picked. No WiFi is used.</p>' : `<div class="fg"><label for="dlHost">Device address</label><input id="dlHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>`}
       <p class="muted small" id="dlWho"></p>
       <label class="chk"><input type="checkbox" id="dlSkip"> Don't remind me again for ${mode === 'live' ? 'Online mode' : 'Edit mode'} downloads</label>
       <div class="row"><button id="dlGo" class="primary">Download</button><button id="dlNo">Cancel</button></div></div>`;
@@ -2841,10 +2873,10 @@ function confirmDownload() {
     // Enter is the default button, EXCEPT on a focused button: there it presses THAT button. Without the
     // check, tabbing to Cancel and pressing Enter sent the program to the board.
     const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(false); } else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopImmediatePropagation(); go(); } };
-    const go = () => { const h = $('#dlHost').value.trim() || project.deviceHost; if ($('#dlSkip').checked) dlSetSkip(true, mode); done(true, h); };
+    const go = () => { const h = usb ? project.deviceHost : ($('#dlHost').value.trim() || project.deviceHost); if ($('#dlSkip').checked) dlSetSkip(true, mode); done(true, h); };
     document.addEventListener('keydown', key, true);
     const who = () => { $('#dlWho').textContent = boardLabel($('#dlHost').value); };   // which board that address is, when the editor has met it
-    who(); $('#dlHost').addEventListener('input', who);
+    if (!usb) { who(); $('#dlHost').addEventListener('input', who); }
     $('#dlGo').onclick = go; $('#dlNo').onclick = () => done(false);
     m.onclick = (e) => { if (e.target === m) done(false); };
     $('#dlGo').focus();
@@ -2934,11 +2966,22 @@ async function download() {
 }
 async function downloadNow() {
   if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); tab = 'program'; return renderAll(); }
-  { const rt = topRoute(); if (rt.startsWith('aota:')) { if (!(await installViaAota(rt.slice(5)))) return; } }
-  if (!(await ensureLibFirmware())) return;
-  if (!dlSkipped() && !(await confirmDownload())) return;
-  busyShow(mode === 'live' ? 'Loading your changes into the running board' : 'Sending the program to the board');
+  // A USB port picked beside Download sends the program through the cable (Web Serial). Online mode stays on WiFi, it
+  // polls the board over the network. The port picker only opens from a click, so it comes before anything is awaited.
+  const route = downloadRoute();
+  const usb = mode !== 'live' && !route.startsWith('wifi:') && !route.startsWith('aota:');
+  let usbPort = null;
+  if (usb) {
+    if (!usbProgSupported()) return fail('Downloading over USB needs Chrome or Edge on localhost (the page espLadder opens on this computer). Pick a WiFi board beside Download instead.');
+    usbPort = await pickUsbPort();
+    if (!usbPort) return toast('No USB port was picked');
+  }
+  { const rt = topRoute(); if (!usb && rt.startsWith('aota:')) { if (!(await installViaAota(rt.slice(5)))) return; } }
+  if (!usb && !(await ensureLibFirmware())) return;
+  if (!dlSkipped() && !(await confirmDownload(usb))) return;
+  busyShow(usb ? 'Sending the program over USB' : mode === 'live' ? 'Loading your changes into the running board' : 'Sending the program to the board');
   try {
+    if (usb) return await pushProgramUsb(usbPort);
     if (mode === 'live') return await doPush(true);
     try {
       if (await pushProgram(false)) toast(`Downloaded ${compileResult.bytes.length} bytes to the device${copyNote ? '.' + copyNote : ''}`);
@@ -4560,20 +4603,21 @@ async function init() {
     if (v === '__aota') {
       e.target.value = portKeep;
       const ip = await askAota(aotaIps()[0] || '');
-      if (ip) { aotaAdd(ip); portKeep = 'aota:' + ip; fwPortSel = portKeep; drawPortList(); $('#portSel').value = portKeep; fillFwPort(); toast(`Press Download to install espLadder on ${ip}`); }
+      if (ip) { aotaAdd(ip); portKeep = 'aota:' + ip; portChosen = false; setUsbPref(null); fwPortSel = portKeep; drawPortList(); $('#portSel').value = portKeep; fillFwPort(); toast(`Press Download to install espLadder on ${ip}`); }
       return;
     }
     if (v === '__addr') {
       e.target.value = portKeep;
       const a = ((await askDialog({ title: 'Device address', input: { label: 'IP address or name', value: project.deviceHost }, ok: 'Use this address' })) || '').trim();
       if (a) {
-        portKeep = 'wifi:' + a; project.deviceHost = a; persist();
+        portKeep = 'wifi:' + a; portChosen = false; setUsbPref(null); project.deviceHost = a; persist();
         const show = () => { drawPortList(); if ([...$('#portSel').options].some((o) => o.value === portKeep)) $('#portSel').value = portKeep; fillFwPort(); };
         show(); await pickDevice(a); show();
       }
       return;
     }
     portKeep = v; fwPortSel = '';  // the Firmware card follows the top bar again
+    portChosen = !v.startsWith('wifi:'); setUsbPref(portChosen ? v : null);   // a USB port (or "USB: auto") is remembered across reloads
     if (v.startsWith('wifi:')) { await pickDevice(v.slice(5)); fillFwPort(); return; }
     fillFwPort();
   });
