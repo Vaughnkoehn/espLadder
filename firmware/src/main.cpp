@@ -20,7 +20,7 @@
 #include "embedded_program.h"  // empty unless the editor exported a project or built a binary
 #include "lib_glue.h"  // generated: which libraries this firmware contains (LIB_JSON)
 
-#define FW_VERSION "0.2.27"
+#define FW_VERSION "0.2.28"
 #define PROGRAM_PATH "/program.ldr"
 #define FORCE_PATH "/forces.txt"
 #define PROJECT_PATH "/project.bin"  // the editor's project file, see "stored project" below
@@ -918,8 +918,45 @@ static void serialProgLine(String rest) {
     spReply("OK " + String(progCrc));
   }
 }
+// Reads the stored project copy over USB, for a board with no WiFi to ask:
+//   ESPLADDER-PROJ INFO          -> ESPLADDER-PROJ INFO <has program 0|1> <program crc> <project bytes> <firmware>
+//   ESPLADDER-PROJ GET <off> <n> -> ESPLADDER-PROJ DATA <off> <hex>    (n up to PR_CHUNK; fewer at the end of the file)
+// or ESPLADDER-PROJ ERR format|range. The editor asks for one piece at a time, so nothing is buffered here.
+static const size_t PR_CHUNK = 192;
+static uint32_t prLast = 0;
+static void prReply(const char* r) { Serial.print("ESPLADDER-PROJ "); Serial.println(r); }
+static void serialProjLine(String rest) {
+  rest.trim();
+  prLast = millis();
+  if (rest == "INFO") {
+    Serial.print("ESPLADDER-PROJ INFO "); Serial.print(progValid ? 1 : 0); Serial.print(' '); Serial.print((unsigned long)progCrc);
+    Serial.print(' '); Serial.print((unsigned)projectSize()); Serial.print(' '); Serial.println(FW_VERSION);
+    return;
+  }
+  if (!rest.startsWith("GET ")) { prReply("ERR format"); return; }
+  String a = rest.substring(4);
+  a.trim();
+  int sp = a.indexOf(' ');
+  if (sp < 1) { prReply("ERR format"); return; }
+  long off = a.substring(0, sp).toInt(), n = a.substring(sp + 1).toInt();
+  if (off < 0 || n < 1 || n > (long)PR_CHUNK) { prReply("ERR format"); return; }
+  size_t size = projectSize();
+  if ((size_t)off >= size) { prReply("ERR range"); return; }
+  File f = LittleFS.open(PROJECT_PATH, "r");
+  if (!f || !f.seek((size_t)off)) { if (f) f.close(); prReply("ERR range"); return; }
+  uint8_t b[PR_CHUNK];
+  size_t want = (size_t)n < size - (size_t)off ? (size_t)n : size - (size_t)off;
+  size_t got = f.read(b, want);
+  f.close();
+  static const char HX[] = "0123456789abcdef";
+  char hx[2 * PR_CHUNK + 1];
+  for (size_t i = 0; i < got; i++) { hx[2 * i] = HX[b[i] >> 4]; hx[2 * i + 1] = HX[b[i] & 15]; }
+  hx[2 * got] = 0;
+  Serial.print("ESPLADDER-PROJ DATA "); Serial.print((unsigned)off); Serial.print(' '); Serial.println(hx);
+}
 static void serialLine(String l) {
   if (l.startsWith("ESPLADDER-PROG ")) serialProgLine(l.substring(15));
+  else if (l.startsWith("ESPLADDER-PROJ ")) serialProjLine(l.substring(15));
   else serialWifiLine(l);
 }
 static void serialPoll() {
@@ -1309,5 +1346,5 @@ void loop() {
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 1000) { lastSlow = millis(); updateSlowDevTags(); }
   saveRetain();
-  delay(spBuf ? 1 : 20);   // a program is arriving over USB: poll the serial port quickly
+  delay(spBuf || millis() - prLast < 3000 ? 1 : 20);   // a program is arriving, or the project is being read, over USB: poll the serial port quickly
 }
