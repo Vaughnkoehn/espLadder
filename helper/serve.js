@@ -117,22 +117,31 @@ const readBody = (req, limit = 2_000_000) => new Promise((resolve, reject) => {
 // One open port at a time, only ports PlatformIO lists, closed by the editor, after 60 s of silence, or when the helper stops.
 const serialSessions = new Map();
 // Serial ports PlatformIO sees, as { port, desc }. On a Mac, debug-console and Bluetooth-Incoming-Port are always there and
-// are never a board (no USB hardware id behind them), so they are left out.
+// are never a board (no USB hardware id behind them), so they are left out. On Windows, Bluetooth serial ports have hwid
+// starting with BTHENUM\ and are also not boards.
 const serialPorts = () => {
   if (!pio) return [];
   const r = spawnSync(pio.cmd, ['device', 'list', '--serial', '--json-output'], { encoding: 'utf8' });
   try {
     return JSON.parse(r.stdout)
       .filter((d) => !(process.platform === 'darwin' && /^\/dev\/cu\.(debug-console|Bluetooth-Incoming-Port)$/i.test(d.port)))
+      .filter((d) => !(process.platform === 'win32' && /^BTHENUM\\/i.test(d.hwid || '')))
       .map((d) => ({ port: d.port, desc: d.description }));
   } catch { return []; }
 };
 const listPorts = () => serialPorts().map((p) => p.port);
 // The Python that comes with PlatformIO sits beside pio itself (it has pyserial); otherwise whatever python there is.
+// On Windows, pio.exe lives in PythonXX\Scripts\ and python.exe is one level up at PythonXX\python.exe.
 const bridgePython = () => {
   const win = process.platform === 'win32';
-  const beside = path.join(path.dirname(pio.cmd), win ? 'python.exe' : 'python');
-  return path.isAbsolute(pio.cmd) && fs.existsSync(beside) ? beside : (win ? 'python' : 'python3');
+  const pioDir = path.dirname(pio.cmd);
+  const beside = path.join(pioDir, win ? 'python.exe' : 'python');
+  if (path.isAbsolute(pio.cmd) && fs.existsSync(beside)) return beside;
+  if (win) {
+    const up = path.resolve(pioDir, '..', 'python.exe');
+    if (path.isAbsolute(pio.cmd) && fs.existsSync(up)) return up;
+  }
+  return win ? 'python' : 'python3';
 };
 function serialClose(s) {
   if (s.closed && !serialSessions.has(s.id)) return;

@@ -999,6 +999,11 @@ function crossCheck(name, proj, vectors, hooks) {
       r = await post('/api/serial/open', JSON.stringify({ port: '/dev/cu.x' }), 'http://evil.example');
       ok(r.status === 403, 'the serial bridge only takes requests from the editor page');
     } finally { srv.kill(); }
+    // Windows-specific: Bluetooth serial ports (hwid starts with BTHENUM\) are filtered out of the port list
+    const serveSrc = fs.readFileSync(path.join(here, '../helper/serve.js'), 'utf8');
+    ok(/win32.*BTHENUM|BTHENUM.*win32/s.test(serveSrc), 'helper serial: Windows Bluetooth ports (BTHENUM hwid) are filtered from the port list');
+    // Windows-specific: Python beside pio may be in the parent of Scripts\ (e.g. Python39\python.exe when pio is in Python39\Scripts\pio.exe)
+    ok(/\.\..*python\.exe|python\.exe.*\.\./s.test(serveSrc), 'helper serial: bridgePython looks one directory up from Scripts for python.exe on Windows');
   }
   {
     const fwSrc = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
