@@ -113,6 +113,59 @@ const readBody = (req, limit = 2_000_000) => new Promise((resolve, reject) => {
   req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
   req.on('error', reject);
 });
+// ---------- serial bridge (helper/serialbridge.py) ----------
+// One open port at a time, only ports PlatformIO lists, closed by the editor, after 60 s of silence, or when the helper stops.
+const serialSessions = new Map();
+// Serial ports PlatformIO sees, as { port, desc }. On a Mac, debug-console and Bluetooth-Incoming-Port are always there and
+// are never a board (no USB hardware id behind them), so they are left out.
+const serialPorts = () => {
+  if (!pio) return [];
+  const r = spawnSync(pio.cmd, ['device', 'list', '--serial', '--json-output'], { encoding: 'utf8' });
+  try {
+    return JSON.parse(r.stdout)
+      .filter((d) => !(process.platform === 'darwin' && /^\/dev\/cu\.(debug-console|Bluetooth-Incoming-Port)$/i.test(d.port)))
+      .map((d) => ({ port: d.port, desc: d.description }));
+  } catch { return []; }
+};
+const listPorts = () => serialPorts().map((p) => p.port);
+// The Python that comes with PlatformIO sits beside pio itself (it has pyserial); otherwise whatever python there is.
+const bridgePython = () => {
+  const win = process.platform === 'win32';
+  const beside = path.join(path.dirname(pio.cmd), win ? 'python.exe' : 'python');
+  return path.isAbsolute(pio.cmd) && fs.existsSync(beside) ? beside : (win ? 'python' : 'python3');
+};
+function serialClose(s) {
+  if (s.closed && !serialSessions.has(s.id)) return;
+  s.closed = true; serialSessions.delete(s.id);
+  try { s.child.stdin.end(); } catch { /* gone */ }
+  setTimeout(() => { try { s.child.kill(); } catch { /* gone */ } }, 500);
+  for (const w of s.waiters.splice(0)) w();
+}
+async function serialOpen(port, baud) {
+  if (!pio) return { error: 'PlatformIO is not installed, so the helper cannot open a USB port.' };
+  if (busy) return { error: 'A build or upload is using the USB port right now.' };
+  if (!listPorts().includes(port)) return { error: `${port || 'That port'} is not one of the computer's serial ports. Plug the board in and refresh the list.` };
+  for (const s of [...serialSessions.values()]) serialClose(s);
+  const child = spawn(bridgePython(), [path.join(path.dirname(fileURLToPath(import.meta.url)), 'serialbridge.py'), port, String(baud)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const s = { id: Math.random().toString(36).slice(2) + Date.now().toString(36), child, buf: [], waiters: [], closed: false, touched: Date.now() };
+  child.stdout.on('data', (d) => { s.buf.push(d); for (const w of s.waiters.splice(0)) w(); });
+  child.stdin.on('error', () => {});
+  child.on('close', () => { s.closed = true; for (const w of s.waiters.splice(0)) w(); });
+  const opened = await new Promise((resolve) => {
+    let err = '';
+    const done = (v) => { clearTimeout(t); resolve(v); };
+    const t = setTimeout(() => done({ error: 'The USB port did not open.' }), 10000);
+    child.on('error', (e) => done({ error: `Could not run Python (${e.message}).` }));
+    child.on('close', () => done({ error: (/ERROR (.*)/.exec(err) || [])[1] || 'The USB port did not open.' }));
+    child.stderr.on('data', (d) => { err += d; if (/OPENED/.test(err)) done({ ok: true }); });
+  });
+  if (opened.error) { try { child.kill(); } catch { /* gone */ } return { error: `Could not open ${port}: ${opened.error} Close anything else using it (a serial monitor, another build).` }; }
+  serialSessions.set(s.id, s);
+  return { id: s.id };
+}
+setInterval(() => { for (const s of serialSessions.values()) if (Date.now() - s.touched > 60000) serialClose(s); }, 10000).unref();
+process.on('exit', () => { for (const s of serialSessions.values()) try { s.child.kill(); } catch { /* gone */ } });
+
 // ---------- library source files ----------
 // A manifest can carry the library's own C++ (editor/js/libfiles.js). It is written into the firmware project's
 // lib folder, which is where PlatformIO looks with no other setting, and which is in a different place on every
@@ -247,7 +300,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
     if (url.pathname === '/api/env') {
       if (!pio) pio = findPio();
-      return json(res, 200, { helper: true, ver: 9, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
+      return json(res, 200, { helper: true, ver: 10, serial: true, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
     }
     // ---------- updates (helper/update.mjs) ----------
     if (url.pathname === '/api/update/info') {
@@ -329,9 +382,32 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, found.map((j) => ({ ip: j.ip, name: j.name || '', fw: j.fw, app: j.app || '', board: j.board, mac: j.mac, run: j.run, hasProgram: j.hasProgram, crc: j.crc, prog: j.prog || '' })));
     }
     if (url.pathname === '/api/ports') {
-      if (!pio) return json(res, 200, []);
-      const r = spawnSync(pio.cmd, ['device', 'list', '--serial', '--json-output'], { encoding: 'utf8' });
-      try { return json(res, 200, JSON.parse(r.stdout).map((d) => ({ port: d.port, desc: d.description }))); } catch { return json(res, 200, []); }
+      return json(res, 200, serialPorts());
+    }
+    // ---------- serial bridge: the editor's USB download and WiFi-over-USB talk to the board through these ----------
+    // open { port, baud } -> { id }; write ?id= (body: base64 bytes); read ?id=&wait=ms -> { data (base64), closed }; close ?id=
+    if (url.pathname.startsWith('/api/serial/') && req.method === 'POST') {
+      const op = url.pathname.slice('/api/serial/'.length);
+      if (op === 'open') {
+        let body; try { body = JSON.parse(await readBody(req, 10_000)); } catch { return json(res, 400, { error: 'bad request' }); }
+        const r = await serialOpen(String(body.port || ''), Number(body.baud) || 115200);
+        return json(res, r.error ? 409 : 200, r);
+      }
+      const s = serialSessions.get(url.searchParams.get('id') || '');
+      if (!s) return json(res, 404, { error: 'no such port session', closed: true });
+      s.touched = Date.now();
+      if (op === 'write') {
+        try { const b = Buffer.from(await readBody(req, 100_000), 'base64'); if (!s.closed) s.child.stdin.write(b); } catch { /* the port went away: the next read says so */ }
+        return json(res, 200, { ok: !s.closed });
+      }
+      if (op === 'read') {
+        const wait = Math.min(Math.max(Number(url.searchParams.get('wait')) || 0, 0), 5000);
+        if (!s.buf.length && !s.closed && wait) await new Promise((resolve) => { s.waiters.push(resolve); setTimeout(resolve, wait); });
+        const data = Buffer.concat(s.buf); s.buf = [];
+        return json(res, 200, { data: data.toString('base64'), closed: s.closed && !data.length });
+      }
+      if (op === 'close') { serialClose(s); return json(res, 200, { ok: true }); }
+      return json(res, 404, { error: 'not found' });
     }
     if ((url.pathname === '/api/build' || url.pathname === '/api/upload') && req.method === 'POST') {
       const env = url.searchParams.get('env') || '';

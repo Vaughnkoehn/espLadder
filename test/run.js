@@ -947,6 +947,59 @@ function crossCheck(name, proj, vectors, hooks) {
     ok(/const usb = mode !== 'live' && !route\.startsWith\('wifi:'\) && !route\.startsWith\('aota:'\)/.test(appSrc) && /pushProgramUsb\(usbPort\)/.test(appSrc), 'editor: Download goes through the cable when a USB port is the route beside it');
     ok(appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await ensureLibFirmware()', appSrc.indexOf('await pickUsbPort()')) && appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await confirmDownload(', appSrc.indexOf('await pickUsbPort()')), 'editor: the USB port picker opens before anything is awaited, because it only opens from a click');
   }
+  // USB through the helper's serial bridge (editor/js/helperserial.js, helper/serialbridge.py): any browser, not only Web Serial
+  {
+    const hs = await import('../editor/js/helperserial.js');
+    const up = await import('../editor/js/usbprog.js');
+    const ports = [{ port: '/dev/cu.Bluetooth-Incoming-Port', desc: 'n/a' }, { port: '/dev/cu.usbserial-0001', desc: 'CP2102 USB to UART' }];
+    ok(hs.chooseHelperPort(ports, '').port === '/dev/cu.usbserial-0001', 'helper serial: with no choice, the one real USB port is used and the Bluetooth port is ignored');
+    ok(hs.chooseHelperPort(ports, '/dev/cu.usbserial-0001').port === '/dev/cu.usbserial-0001' && hs.chooseHelperPort(ports, '/dev/cu.gone').error, 'helper serial: a port picked beside Download is used, a missing one is reported');
+    ok(hs.chooseHelperPort([], '').error && hs.chooseHelperPort([...ports, { port: '/dev/cu.usbmodem1', desc: 'ESP32-S3' }], '').error, 'helper serial: no board, or more than one, asks the person to pick');
+    ok(hs.helperSerialSupported({ serial: true, pio: '6.2.0' }) && !hs.helperSerialSupported({ serial: true, pio: null }) && !hs.helperSerialSupported({ ver: 9, pio: '6' }) && !hs.helperSerialSupported(null), 'helper serial: needs a helper that has the bridge and PlatformIO to run it');
+    // a pretend helper in front of a pretend board: the whole program goes through HelperPort and base64
+    const b64 = (u8) => Buffer.from(u8).toString('base64');
+    const q = []; let wake = null, buf = '', got = 0, len = 0, closedByEditor = false, loaded = null;
+    const bsay = (t) => { q.push(Buffer.from(t + '\n')); if (wake) { const w = wake; wake = null; w(); } };
+    const onLine = (l) => {
+      const [, verb, a, b] = /^ESPLADDER-PROG (\w+)(?: (\S+))?(?: (\S+))?/.exec(l) || [];
+      if (verb === 'BEGIN') { len = +a; loaded = new Uint8Array(len); got = 0; bsay('ESPLADDER-PROG READY'); }
+      else if (verb === 'DATA') { const c = Buffer.from(b, 'hex'); if (+a === got) { loaded.set(c, got); got += c.length; } bsay(`ESPLADDER-PROG ACK ${got}`); }
+      else if (verb === 'END') bsay('ESPLADDER-PROG OK 777');
+    };
+    const realFetch = globalThis.fetch;
+    const reply = (o, status = 200) => ({ ok: status < 400, status, json: async () => o });
+    globalThis.fetch = async (u, init = {}) => {
+      if (u === '/api/serial/open') return reply({ id: 'abc' });
+      if (u.startsWith('/api/serial/write')) { buf += Buffer.from(init.body, 'base64').toString(); let i; while ((i = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); } return reply({ ok: true }); }
+      if (u.startsWith('/api/serial/read')) {
+        if (!q.length) await new Promise((r) => { wake = r; setTimeout(r, 60); });
+        return reply({ data: q.length ? b64(Buffer.concat(q.splice(0))) : '', closed: false });
+      }
+      if (u.startsWith('/api/serial/close')) { closedByEditor = true; return reply({ ok: true }); }
+      throw new Error('unexpected ' + u);
+    };
+    try {
+      const prog = Uint8Array.from({ length: 200 }, (_, i) => (i * 5 + 1) & 255);
+      const port = new hs.HelperPort('/dev/cu.usbserial-0001');
+      const r = await up.sendProgramOverUsb(port, prog, 'Pump', () => {}, 5000);
+      ok(r.ok === true && r.crc === 777 && Buffer.from(loaded).equals(Buffer.from(prog)), 'helper serial: a program goes through the helper bridge byte for byte');
+      ok(closedByEditor, 'helper serial: the port is closed on the helper when the transfer ends');
+    } finally { globalThis.fetch = realFetch; }
+    // the helper itself: unknown ports and sessions are refused, and POSTs need the right origin
+    const srv = spawn(process.execPath, [path.join(here, '../helper/serve.js')], { env: { ...process.env, PORT: '9197', ESPLADDER_NO_OPEN: '1' }, stdio: 'ignore' });
+    try {
+      for (let i = 0; i < 60; i++) { try { if ((await fetch('http://localhost:9197/api/env')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
+      const env = await (await fetch('http://localhost:9197/api/env')).json();
+      ok(env.serial === true && env.ver >= 10, 'the helper says it has the serial bridge');
+      const post = (p, body, origin = 'http://localhost:9197') => fetch(`http://localhost:9197${p}`, { method: 'POST', headers: { ...(origin ? { Origin: origin } : {}), 'Content-Type': 'text/plain' }, body });
+      let r = await post('/api/serial/open', JSON.stringify({ port: '/etc/passwd', baud: 115200 }));
+      ok(r.status === 409 && (await r.json()).error, 'the helper refuses to open anything that is not a serial port');
+      r = await post('/api/serial/read?id=nope&wait=0', '');
+      ok(r.status === 404, 'the helper refuses a port session it does not know');
+      r = await post('/api/serial/open', JSON.stringify({ port: '/dev/cu.x' }), 'http://evil.example');
+      ok(r.status === 403, 'the serial bridge only takes requests from the editor page');
+    } finally { srv.kill(); }
+  }
   {
     const fwSrc = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
     ok(/dnsServer\.start\(53, "\*", apIp\)/.test(fwSrc) && /dnsServer\.processNextRequest\(\)/.test(fwSrc), 'firmware answers every name with its own address on its own network');

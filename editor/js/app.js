@@ -2172,7 +2172,7 @@ function renderDevice() {
       <p class="muted small">How the board gets on a network. It can join your WiFi, make a hotspot of its own for a phone to join, or both. A board that has not joined any WiFi always makes its hotspot, so that is how you reach a brand new one: join <code>espLadder-xxxx</code> (password ladder123), set the device address (Connection) to 192.168.4.1, then fill this in. One Send writes both halves and restarts the board once.</p>
       ${(() => { const nt = project.net || {}; return `
       <h4 class="sub">Join your WiFi</h4>
-      <p class="muted small">Leave the SSID empty to keep the WiFi the board already has. With the board plugged in by USB, <b>Send WiFi over USB</b> gives it just this login with no network needed (Chrome or Edge, firmware ${esc(WIFI_USB_FW)} or newer).</p>
+      <p class="muted small">Leave the SSID empty to keep the WiFi the board already has. With the board plugged in by USB, <b>Send WiFi over USB</b> gives it just this login with no network needed (needs the espLadder helper, or Chrome or Edge; firmware ${esc(WIFI_USB_FW)} or newer).</p>
       <div class="fg">
         <label for="wifiSsid">SSID</label><input id="wifiSsid" value="${esc(nt.wssid || '')}" spellcheck="false" autocomplete="off">
         <label for="wifiPass">Password</label><input id="wifiPass" type="password" value="${esc(nt.wpass || '')}" placeholder="${!nt.wpass && nt.wpassFor && nt.wpassFor === nt.wssid ? 'Kept as the board has it' : ''}" autocomplete="new-password">
@@ -2966,14 +2966,15 @@ async function download() {
 }
 async function downloadNow() {
   if (!compileResult.ok) { consoleErrors(compileResult.errors, 'Download stopped: the program has errors'); tab = 'program'; return renderAll(); }
-  // A USB port picked beside Download sends the program through the cable (Web Serial). Online mode stays on WiFi, it
-  // polls the board over the network. The port picker only opens from a click, so it comes before anything is awaited.
+  // A USB port picked beside Download sends the program through the cable (through the helper's serial bridge, or Web Serial). Online mode stays on WiFi, it
+  // polls the board over the network. The browser's own port picker (no helper) only opens from a click, so it comes before anything else is awaited.
   const route = downloadRoute();
   const usb = mode !== 'live' && !route.startsWith('wifi:') && !route.startsWith('aota:');
   let usbPort = null;
   if (usb) {
-    if (!usbProgSupported()) return fail('Downloading over USB needs Chrome or Edge on localhost (the page espLadder opens on this computer). Pick a WiFi board beside Download instead.');
-    usbPort = await pickUsbPort();
+    if (!helper) helper = await helperEnv();
+    if (!usbProgSupported(helper)) return fail('Downloading over USB needs the espLadder helper with PlatformIO installed (or Chrome or Edge on localhost). Pick a WiFi board beside Download instead.');
+    try { usbPort = await pickUsbPort(helper, route); } catch (e) { return fail(e.message); }
     if (!usbPort) return toast('No USB port was picked');
   }
   { const rt = topRoute(); if (!usb && rt.startsWith('aota:')) { if (!(await installViaAota(rt.slice(5)))) return; } }
@@ -3166,7 +3167,9 @@ async function apAct(a) {
   }
   const nt = readNetFields();
   if (a === 'netusb') {   // only the WiFi login goes over the cable, so the hotspot and address boxes are not checked
-    const r = await sendWifiOverUsb(nt.wssid, nt.wpass, say);
+    const rt = topRoute();
+    if (!helper) helper = await helperEnv();
+    const r = await sendWifiOverUsb(nt.wssid, nt.wpass, say, 20000, helper, rt.startsWith('wifi:') || rt.startsWith('aota:') ? '' : rt);
     if (r.ok) { say('Sent over USB. The board is restarting and will join that WiFi. Its address shows on its screen; once it is on the network, pick it in the list next to Download.'); toast('WiFi sent over USB'); }
     else say('Not sent: ' + r.text);
     return;

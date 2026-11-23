@@ -4,7 +4,9 @@
 //   ESPLADDER-PROG DATA <offset> <hex>                  -> ACK <bytes so far>
 //   ESPLADDER-PROG END                                  -> OK <crc>, or ERR <why>
 // One chunk is sent and acknowledged at a time, so the board's small serial buffer never overflows.
-// The page talks to the port with Web Serial, which Chrome and Edge offer on localhost and https pages only.
+// The port is reached through the local helper (helperserial.js), so any browser or app window works; with no helper the
+// page falls back to Web Serial, which Chrome and Edge offer on localhost and https pages only.
+import { serialSupported, pickSerialPort } from './helperserial.js';
 
 export const PROG_USB_FW = '0.2.27';   // firmware that reads these lines
 export const CHUNK_BYTES = 64;         // 128 hex characters a line, well inside the board's 256 byte serial buffer
@@ -36,13 +38,11 @@ export const PROG_ERR_TEXT = {
   none: 'The board was not expecting data. Try again.',
 };
 
-export const usbProgSupported = () => typeof navigator !== 'undefined' && 'serial' in navigator && (typeof window === 'undefined' || window.isSecureContext !== false);
+export const usbProgSupported = serialSupported;
 
-// Asks the person to pick the board's port. Web Serial only opens its picker from a click, so call this first thing
-// in a click handler. Resolves the port, or null when none was picked.
-export async function pickUsbPort() {
-  try { return await navigator.serial.requestPort(); } catch { return null; }
-}
+// The board's port, not yet opened (see pickSerialPort). env is the helper's /api/env answer, wanted the port picked beside
+// Download. Resolves null when none was picked; throws an Error with words when there is no board to use.
+export const pickUsbPort = pickSerialPort;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
