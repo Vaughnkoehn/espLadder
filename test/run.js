@@ -447,6 +447,43 @@ function crossCheck(name, proj, vectors, hooks) {
   }
 }
 
+// ---- a library function's "off": runs once when the rung that called it goes false ----
+{
+  const { generateGlue } = await import('../editor/js/libgen.js');
+  const { manifestHash, checkManifest, AOUT_MANIFEST } = await import('../editor/js/libs.js');
+  const led = { id: 'led', name: 'Test LED', include: [], deps: [], type: 'int', settings: [], functions: [
+    { id: 'set', name: 'LED_SET', label: 'Set the level, 0 to 100. It goes to 0 when the rung is false', args: [{ name: 'percent', type: 'float', default: '' }], ret: null, code: 'printf("set %g\\n", percent);', off: 'printf("off\\n");' },
+    { id: 'ping', name: 'LED_PING', label: 'Ping, with nothing to undo', args: [], ret: null, code: 'printf("ping\\n");' },
+  ] };
+  ok(checkManifest(led).length === 0 && checkManifest({ ...led, functions: [{ ...led.functions[0], off: '' }] }).length === 1 && checkManifest({ ...led, functions: [{ ...led.functions[0], off: 5 }] }).length === 1, 'manifest: off is C++ text, and an empty or non-text off is refused');
+  const noOff = { ...led, functions: led.functions.map(({ off, ...f }) => f) };
+  ok(manifestHash(led) !== manifestHash(noOff), 'manifest: adding an off changes the hash, so a board built without it asks for a new firmware');
+  const aout = AOUT_MANIFEST.functions.find((f) => f.id === 'set');
+  ok(aout.off === '{obj}.set(0);' && /goes to 0 when the rung is false/.test(aout.label) && checkManifest(AOUT_MANIFEST).length === 0, 'analog output: AOUT_SET turns the output to 0 when the rung is false');
+  const p = newProject(v3);
+  p.manifests = { led };
+  p.libs = [{ name: 'L', id: 'led', settings: {} }];
+  const g = generateGlue(p);
+  ok(/g_called\[lg_inst\] \|= 1u << 0;/.test(g.cpp) && !/1u << 1;/.test(g.cpp.split('lvm_lib_post')[0]) && /lg_gone & \(1u << 0\)/.test(g.cpp), 'glue: only a function with an off is tracked');
+  const plain = generateGlue({ ...p, manifests: { led: noOff } });
+  ok(!/g_called|g_was|lg_gone/.test(plain.cpp), 'glue: a library with no off gets none of the tracking code');
+  if (gpp.status === 0) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'off-'));
+    fs.writeFileSync(path.join(d, 'lib_glue.cpp'), g.cpp);
+    const exe = path.join(d, 'off_host');
+    const b = spawnSync('g++', ['-O1', '-Wall', '-Wextra', '-I', path.join(here, 'stubs'), '-I', path.join(here, '../firmware/src'), '-o', exe, path.join(here, 'off_host.cpp'), path.join(d, 'lib_glue.cpp')], { encoding: 'utf8' });
+    ok(b.status === 0, 'glue with an off compiles: ' + b.stderr.slice(0, 600));
+    if (b.status === 0) {
+      const run = (seq) => spawnSync(exe, [String(manifestHash(led)), seq], { encoding: 'utf8' }).stdout.trim().split('\n').filter((l) => !l.startsWith('scan')).join(',');
+      ok(run('1100') === 'set 50,set 50,off', 'off: runs once when the rung goes false, and not again while it stays false: ' + run('1100'));
+      ok(run('0000') === '', 'off: never runs for a function that was never on');
+      ok(run('10101') === 'set 50,off,set 50,off,set 50', 'off: runs at each falling edge');
+      ok(run('2222') === 'ping,ping,ping,ping', 'off: a function with no off is left alone');
+      ok(run('122') === 'set 50,ping,off,ping', 'off: only the function that lost power is turned off: ' + run('122'));
+    }
+  }
+}
+
 // MQTT: tag map and bumpless layout rule
 {
   const p = newProject(v3);

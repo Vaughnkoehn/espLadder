@@ -33,6 +33,8 @@ No em dashes in prose. Keep notes brief.
 Argument fields: `name` (valid C++ name, in scope in the code), `type` (int, float, bool, string), `default` (string, may be empty meaning the user must fill it), `label` (plain words shown in the popup, use this instead of cryptic names), `unit` (ms, %, Hz), `help` (one extra sentence), `choices` (`[{"v":"0","t":"Celsius"},{"v":"1","t":"Fahrenheit"}]`, at least two, `default` must be one of the v values).
 Function: `id` (letters, digits, underscore, unique), `name` (the ladder instruction), `label`, `args`, `ret` (float, int, bool or null), and exactly one of `expr` (a C++ expression returning `ret`, requires `ret`) or `code` (statements).
 
+Optional `off` (statements, same `{obj}` rules, no arguments in scope): what to do when the rung that called the function is no longer true. A function only runs while its rung is true, so anything that should not stay on after the rung goes false (an output level, a relay, a motor, a PWM duty) needs an `off`, for example `"off": "{obj}.set(0);"`. It runs once when the function stops being called, not on every scan, and not while another rung still calls the same function. Say so in the `label` ("... Output goes to 0 when the rung is false"). Leave it out for functions that only read something or do a one time action.
+
 ## C++ rules inside code and expr
 - `{obj}` expands to a REFERENCE to the object: write `{obj}.method()`, never `{obj}->method()`. It only exists when `new` is set. For libraries with static or global-only APIs (no object), omit `new` and `type`, and call the global functions directly, put any globals in `preamble`.
 - Settings are plain `int` variables in scope inside `new`. Arguments are in scope by name: float -> `float`, int -> `int32`, bool -> `bool`, string -> `const char*`.
@@ -54,6 +56,7 @@ Run through this list. If you can run node, validate by loading the app's `check
 - Valid JSON, no comments (the format block above uses comments only for explanation).
 - id and name present, functions non empty, function ids and names unique, names match `^[A-Z][A-Z0-9_]{1,23}$`.
 - Every function has a label and exactly one of expr or code; expr needs ret; ret is float, int, bool or null.
+- `off`, when present, is non empty C++ code that does not use the function's arguments, and is only on one of the first 32 functions.
 - Argument types are int, float, bool or string, names are valid C++ identifiers, choices defaults are real choices.
 - `{obj}` only used with `new` and `type`, always with `.`, never `->`.
 - Every identifier used in code exists in the library (check the header), and the header file name in `include` is correct.

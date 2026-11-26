@@ -97,7 +97,7 @@ export const AOUT_MANIFEST = {
   new: 'new AnalogOut(pin, freq, mode)',
   init: '{obj}.begin();',
   functions: [
-    { id: 'set', name: 'AOUT_SET', label: 'Set the output to a percentage, 0 to 100 (while the rung is true)', args: [{ name: 'percent', type: 'float', default: '' }], ret: null, code: '{obj}.set(percent);' },
+    { id: 'set', name: 'AOUT_SET', label: 'Set the output to a percentage, 0 to 100. Output goes to 0 when the rung is false', args: [{ name: 'percent', type: 'float', default: '' }], ret: null, code: '{obj}.set(percent);', off: '{obj}.set(0);' },
   ],
 };
 export const BUILTIN = { oled: OLED_MANIFEST, pulse: PULSE_MANIFEST, ain: AIN_MANIFEST, aout: AOUT_MANIFEST };
@@ -135,6 +135,8 @@ export function checkManifest(m) {
     if (!f.label) bad.push(`${w}: label (one plain sentence) is missing`);
     if (!f.code && !f.expr) bad.push(`${w}: needs code or expr`);
     if (f.expr && !f.ret) bad.push(`${w}: expr needs ret`);
+    if (f.off !== undefined && (typeof f.off !== 'string' || !f.off.trim())) bad.push(`${w}: off must be C++ code (what to do when the rung is no longer true), or left out`);
+    if (f.off && m.functions.indexOf(f) >= 32) bad.push(`${w}: only the first 32 functions can have off`);
     if (f.ret && !['int', 'float', 'bool'].includes(f.ret)) bad.push(`${w}: ret must be int, float, bool or null`);
     const an = new Set();
     for (const a of f.args || []) {
@@ -153,7 +155,7 @@ export function checkManifest(m) {
 export const manName = (man) => String((man && man.name) || '').replace(/ \(built in\)$/, '').replace(/, built in\)$/, ')');
 
 export function manifestHash(man) {
-  const sig = JSON.stringify([man.id, (man.settings || []).map((s) => s.type), man.functions.map((f) => [f.id, (f.args || []).map((a) => a.type), f.ret || null])]);
+  const sig = JSON.stringify([man.id, (man.settings || []).map((s) => s.type), man.functions.map((f) => (f.off ? [f.id, (f.args || []).map((a) => a.type), f.ret || null, 'off'] : [f.id, (f.args || []).map((a) => a.type), f.ret || null]))]);
   return crc32(new TextEncoder().encode(sig));
 }
 
