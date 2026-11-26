@@ -2,7 +2,9 @@
 // The firmware (main.cpp, serialWifiLine) reads one line from its serial port:
 //   ESPLADDER-WIFI <ssid as hex> <password as hex, or - for an open network>
 // and answers ESPLADDER-WIFI OK or ESPLADDER-WIFI ERR <why>. Hex keeps names with spaces or odd characters intact.
-// The page talks to the port with Web Serial, which Chrome and Edge offer on localhost and https pages only.
+// The port is reached through the local helper (helperserial.js), so any browser or app window works; with no helper the
+// page falls back to Web Serial, which Chrome and Edge offer on localhost and https pages only.
+import { serialSupported, pickSerialPort } from './helperserial.js';
 
 export const WIFI_USB_FW = '0.2.26';   // firmware that reads the line
 
@@ -38,19 +40,20 @@ export const ERR_TEXT = {
   password: 'The board refused the password (8 to 63 characters, or empty).',
 };
 
-export const usbWifiSupported = () => typeof navigator !== 'undefined' && 'serial' in navigator && (typeof window === 'undefined' || window.isSecureContext !== false);
+export const usbWifiSupported = serialSupported;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Asks the person to pick the board's port, then sends the line until the board answers. Opening a port can restart
 // a board (the cable's DTR and RTS lines), so the line is repeated while it boots. Resolves { ok: true } or { err }.
 // say(text) reports progress; the password is never put in any text.
-export async function sendWifiOverUsb(ssid, pass, say = () => {}, timeoutMs = 20000) {
+export async function sendWifiOverUsb(ssid, pass, say = () => {}, timeoutMs = 20000, env = null, wanted = '') {
   const bad = checkWifiUsb(ssid, pass);
   if (bad) return { err: 'input', text: bad };
-  if (!usbWifiSupported()) return { err: 'unsupported', text: 'This browser or page cannot use the USB port. Use Chrome or Edge on localhost (the page opened by espLadder on this computer).' };
+  if (!usbWifiSupported(env)) return { err: 'unsupported', text: 'This page cannot use the USB port. Start espLadder\'s helper with PlatformIO installed, or use Chrome or Edge on localhost.' };
   let port;
-  try { port = await navigator.serial.requestPort(); } catch { return { err: 'cancelled', text: 'No port was picked.' }; }
+  try { port = await pickSerialPort(env, wanted); } catch (e) { return { err: 'noport', text: e.message }; }
+  if (!port) return { err: 'cancelled', text: 'No port was picked.' };
   let reader = null, writer = null;
   try {
     await port.open({ baudRate: 115200 });
