@@ -25,6 +25,7 @@ import { buildMqttMap, MQTT_MODES, mqttTopicOf, strayBraces, mqttConnStatus } fr
 import { initTouch, initDrawer, touchLifted } from './touch.js';
 import { sendWifiOverUsb, WIFI_USB_FW } from './usbwifi.js';
 import { sendProgramOverUsb, pickUsbPort, usbProgSupported } from './usbprog.js';
+import { readProjectOverUsb, PROJ_USB_FW } from './usbproj.js';
 import { spCheck, spText, spSummary, spStatus, SP_DEF_NTP } from './sparkplug.js';
 import { parseForceInput, forcesOnTag, clearTagForces, forceList, forceSlots, forceText, forceOf, setForce, clearForce, clearAllForces, forcedRefs, forces as forceArr, forcesOn, checkForce, canForce, normForce, forceText1, forceSummary, toggleTarget, MAX_FORCES, FORCE_FW, SET_FW } from './force.js';
 
@@ -2699,7 +2700,8 @@ function readFromController() {
   let rec = null;
   m.innerHTML = `<div class="dlbox"><h3>Read program from controller</h3>
     <p class="small">Reads the copy of the project the board stored at its last Download. Nothing in the editor changes until you choose Open.</p>
-    <div class="fg"><label for="rdHost">Device address</label><input id="rdHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
+    <div class="fg"><label for="rdVia">Connection</label><select id="rdVia"><option value="wifi">WiFi</option><option value="usb">USB cable (firmware ${esc(PROJ_USB_FW)} or newer)</option></select></div>
+    <div class="fg" id="rdHostRow"><label for="rdHost">Device address</label><input id="rdHost" value="${esc(project.deviceHost)}" spellcheck="false"></div>
     <p id="rdMsg" class="small" aria-live="polite"></p>
     <div class="row"><button id="rdGo" class="primary">Read</button><button id="rdOpen" hidden>Open in the editor</button><button id="rdSave" hidden>Save as a file...</button><button id="rdNo">Close</button></div></div>`;
   m.classList.remove('hidden');
@@ -2711,28 +2713,49 @@ function readFromController() {
   $('#rdNo').onclick = close;
   $('#rdGo').onclick = async () => {
     if ($('#rdGo').disabled) return;
-    const host = $('#rdHost').value.trim() || project.deviceHost;
+    const usb = $('#rdVia').value === 'usb';
+    const host = usb ? (project.deviceHost || '') : ($('#rdHost').value.trim() || project.deviceHost);
     rec = null; $('#rdOpen').hidden = true; $('#rdSave').hidden = true; $('#rdGo').disabled = true;
-    say('Reading from ' + esc(host) + '...');
+    say(usb ? 'Reading over USB...' : 'Reading from ' + esc(host) + '...');
     try {
-      const info = await dev.getInfo(host);
-      const st = storedState(info);
-      if (st.state !== 'ok') return say(esc(st.text));
-      const bytes = await dev.getProject(host);
-      if (!bytes) return say(esc(storedState({ ...info, proj: 0 }).text));
+      let info, bytes;
+      if (usb) {
+        if (!helper) helper = await helperEnv();
+        if (!usbProgSupported(helper)) return say('Reading over USB needs the espLadder helper with PlatformIO installed (or Chrome or Edge on localhost).');
+        const rt = topRoute();
+        let port;
+        try { port = await pickUsbPort(helper, rt.startsWith('wifi:') || rt.startsWith('aota:') ? '' : rt); } catch (e) { return say(esc(e.message)); }
+        if (!port) return say('No USB port was picked.');
+        const r = await readProjectOverUsb(port, (t) => say(esc(t)));
+        if (!r.ok) return say(esc(r.text));
+        info = r.info; bytes = r.bytes;
+        const st = storedState(info);
+        if (st.state !== 'ok') return say(esc(st.text));
+      } else {
+        info = await dev.getInfo(host);
+        const st = storedState(info);
+        if (st.state !== 'ok') return say(esc(st.text));
+        bytes = await dev.getProject(host);
+        if (!bytes) return say(esc(storedState({ ...info, proj: 0 }).text));
+      }
       const u = await unpackProject(bytes);
       rec = { host, info, crc: u.crc, savedAt: u.savedAt, project: u.project };
       const same = u.crc === (info.crc >>> 0);
       say(recSummary(rec) + (same ? ' It is the copy that belongs to the program running on the board.' : ' <b>It does not match the program running on the board now</b> (the board was loaded again after this copy was stored), so treat it as an older version.')
         + '<br>Open replaces the project in the editor (Undo brings yours back) and marks it as recovered until you dismiss that. Or save it as a file and leave the editor alone.');
       $('#rdOpen').hidden = false; $('#rdSave').hidden = false;
-    } catch (e) { say('Could not read from ' + esc(host) + (e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /abort/i.test(e.message || '')) ? ': it did not answer in time' : e && e.message ? ': ' + esc(e.message) : ': no answer') + '. Check power and that this computer is on the same network.'); }
+    } catch (e) { if (usb) say('Could not read over USB' + (e && e.message ? ': ' + esc(e.message) : '') + '.'); else say('Could not read from ' + esc(host) + (e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /abort/i.test(e.message || '')) ? ': it did not answer in time' : e && e.message ? ': ' + esc(e.message) : ': no answer') + '. Check power and that this computer is on the same network.'); }
     finally { if ($('#rdGo')) $('#rdGo').disabled = false; }
   };
   $('#rdOpen').onclick = () => { const r = rec; close(); if (r) openRecovered(r); };
   $('#rdSave').onclick = () => { const r = rec; if (r) saveRecoveredFile(r); };
   $('#rdHost').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#rdGo').click(); });
-  $('#rdHost').focus(); $('#rdHost').select();
+  // the USB choice needs no address; start on it when a USB port is what is picked beside Download
+  const via0 = topRoute();
+  $('#rdVia').value = via0 && !via0.startsWith('wifi:') && !via0.startsWith('aota:') ? 'usb' : 'wifi';
+  const viaShow = () => { $('#rdHostRow').hidden = $('#rdVia').value === 'usb'; };
+  $('#rdVia').onchange = viaShow; viaShow();
+  if ($('#rdVia').value === 'usb') $('#rdGo').focus(); else { $('#rdHost').focus(); $('#rdHost').select(); }
 }
 function recoveredMark(r) {
   return { host: r.host, at: new Date().toISOString(), savedAt: r.savedAt, matches: r.crc === (r.info.crc >>> 0), verified: null };
@@ -2774,9 +2797,8 @@ function renderRecBanner() {
   if (!r) { el.innerHTML = ''; syncTopH(); return; }
   const when = r.at ? new Date(r.at).toLocaleString() : '';
   const proof = r.matches === false ? ' <b>It does not match the program the board was running when it was read</b>, so it may be an older version.'
-    : r.verified === true ? ' It compiles to exactly the program the board is running.'
     : r.verified === false ? ' It does not compile to exactly the program the board is running (different editor version, or edited since), so check it before you trust it.' : '';
-  el.innerHTML = `<span><b>Recovered project.</b> Read back from the controller at ${esc(r.host || '')}${when ? ' on ' + esc(when) : ''}. It is the copy the board kept, not your original file. Use File > Save As to keep it under a new name.${proof}</span><button id="recOk" class="mini" title="Remove this mark">Dismiss</button>`;
+  el.innerHTML = `<span><b>Recovered project.</b> Read back from the controller${r.host ? ' at ' + esc(r.host) : ''}${when ? ' on ' + esc(when) : ''}. It is the copy the board kept, not your original file.${proof}</span><button id="recOk" class="mini" title="Remove this mark">Dismiss</button>`;
   syncTopH();
 }
 

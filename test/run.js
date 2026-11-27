@@ -940,12 +940,67 @@ function crossCheck(name, proj, vectors, hooks) {
     const fwProg = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
     const progFn = fwProg.slice(fwProg.indexOf('static uint8_t* spBuf'), fwProg.indexOf('static void handleWifi()'));
     ok(/loadProgram\(spBuf, spWant, true, false\)/.test(progFn) && /ESPLADDER-PROG /.test(progFn) && /"ERR size"/.test(progFn) && /"READY"/.test(progFn) && /millis\(\) - spLast > 10000\) spDrop\(\)/.test(progFn) && /serialProgLine\(l\.substring\(15\)\)/.test(progFn), 'firmware: the USB program lines are answered, the program is saved like a WiFi download, and a stalled transfer is dropped');
-    ok(/delay\(spBuf \? 1 : 20\)/.test(fwProg), 'firmware: the main loop polls the serial port quickly while a program is arriving');
+    ok(/delay\(spBuf \|\| millis\(\) - prLast < 3000 \? 1 : 20\)/.test(fwProg), 'firmware: the main loop polls the serial port quickly while a program is arriving');
     const fwv2 = (fwProg.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
     ok(fwv2 >= up.PROG_USB_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that reads the USB program');
     const appSrc = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
     ok(/const usb = mode !== 'live' && !route\.startsWith\('wifi:'\) && !route\.startsWith\('aota:'\)/.test(appSrc) && /pushProgramUsb\(usbPort\)/.test(appSrc), 'editor: Download goes through the cable when a USB port is the route beside it');
     ok(appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await ensureLibFirmware()', appSrc.indexOf('await pickUsbPort()')) && appSrc.indexOf('await pickUsbPort()') < appSrc.indexOf('await confirmDownload(', appSrc.indexOf('await pickUsbPort()')), 'editor: the USB port picker opens before anything is awaited, because it only opens from a click');
+  }
+  // Read the project copy over USB (editor/js/usbproj.js, firmware serialProjLine)
+  {
+    const upj = await import('../editor/js/usbproj.js');
+    const stored = Uint8Array.from({ length: 450 }, (_, i) => (i * 11 + 5) & 255);   // 3 pieces: 192, 192, 66
+    // a fake board that follows the protocol: ignores INFO while "booting", can drop one answer
+    const fakeBoard = ({ bootLines = 0, dropGetAt = -1, proj = stored, rangeErr = false } = {}) => {
+      const q = []; let wake = null, closed = false, boot = bootLines, dropped = false, gets = 0;
+      const say = (t) => { q.push(new TextEncoder().encode(t + '\n')); if (wake) { const w = wake; wake = null; w(); } };
+      const onLine = (l) => {
+        if (l === 'ESPLADDER-PROJ INFO') { if (boot > 0) { boot--; return; } return say(`ESPLADDER-PROJ INFO 1 3122065334 ${proj ? proj.length : 0} 0.2.28`); }
+        const m = /^ESPLADDER-PROJ GET (\d+) (\d+)$/.exec(l);
+        if (!m) return say('ESPLADDER-PROJ ERR format');
+        gets++;
+        const off = +m[1], n = Math.min(+m[2], proj.length - off);
+        if (rangeErr) return say('ESPLADDER-PROJ ERR range');
+        if (dropGetAt === off && !dropped) { dropped = true; return; }
+        say(`ESPLADDER-PROJ DATA ${off} ${Buffer.from(proj.subarray(off, off + n)).toString('hex')}`);
+      };
+      return {
+        gets: () => gets,
+        open: async () => {}, close: async () => {}, setSignals: async () => {},
+        readable: { getReader: () => ({ read: () => new Promise((res) => { const go = () => (q.length ? res({ value: q.shift(), done: false }) : closed ? res({ done: true }) : (wake = go)); go(); }), cancel: async () => { closed = true; if (wake) { const w = wake; wake = null; w(); } }, releaseLock() {} }) },
+        writable: { getWriter: () => ({ write: async (b) => { for (const l of Buffer.from(b).toString().split('\n')) if (l.trim()) onLine(l.trim()); }, releaseLock() {} }) },
+      };
+    };
+    ok(upj.projUsbInfo() === 'ESPLADDER-PROJ INFO\n' && upj.projUsbGet(192, 192) === 'ESPLADDER-PROJ GET 192 192\n', 'usb read: the request lines');
+    const pi = upj.parseProjLine('ESPLADDER-PROJ INFO 1 3122065334 450 0.2.28');
+    ok(pi.kind === 'INFO' && pi.hasProgram === true && pi.crc === 3122065334 && pi.proj === 450 && pi.fw === '0.2.28', 'usb read: the INFO answer is read');
+    const pd = upj.parseProjLine('ESPLADDER-PROJ DATA 192 00ff10');
+    ok(pd.kind === 'DATA' && pd.off === 192 && Buffer.from(pd.bytes).equals(Buffer.from([0, 255, 16])) && upj.parseProjLine('ESPLADDER-PROJ ERR range').code === 'range' && upj.parseProjLine('ESPLADDER-PROG READY') === null && upj.parseProjLine('IP 0.0.0.0') === null, 'usb read: data, errors and other board output');
+    let r = await upj.readProjectOverUsb(fakeBoard(), () => {}, 5000);
+    ok(r.ok === true && Buffer.from(r.bytes).equals(Buffer.from(stored)) && r.info.crc === 3122065334 && r.info.proj === 450 && r.info.fw === '0.2.28', 'usb read: every byte of the stored copy arrives in 3 pieces, with the info a WiFi read gives');
+    let b = fakeBoard({ bootLines: 2 });
+    r = await upj.readProjectOverUsb(b, () => {}, 8000);
+    ok(r.ok === true, 'usb read: INFO is repeated while the board is still starting up');
+    b = fakeBoard({ dropGetAt: 192 });
+    r = await upj.readProjectOverUsb(b, () => {}, 8000);
+    ok(r.ok === true && Buffer.from(r.bytes).equals(Buffer.from(stored)) && b.gets() === 4, 'usb read: a lost answer asks for that piece again');
+    r = await upj.readProjectOverUsb(fakeBoard({ proj: null }), () => {}, 5000);
+    ok(r.ok === true && r.bytes === null && r.info.proj === 0, 'usb read: a board with no stored copy says so');
+    r = await upj.readProjectOverUsb(fakeBoard({ rangeErr: true }), () => {}, 5000);
+    ok(r.err === 'range' && /changed/.test(r.text), 'usb read: a refusal from the board comes back with words');
+    r = await upj.readProjectOverUsb(fakeBoard({ bootLines: 1000 }), () => {}, 1500);
+    ok(r.err === 'silent' && /0\.2\.28/.test(r.text), 'usb read: a board that never answers is called out with the firmware it needs');
+    r = await upj.readProjectOverUsb(null);
+    ok(r.err === 'cancelled', 'usb read: no port picked is reported');
+    const fwR = fs.readFileSync(path.join(here, '../firmware/src/main.cpp'), 'utf8');
+    const projFn = fwR.slice(fwR.indexOf('static void serialProjLine'), fwR.indexOf('static void serialLine'));
+    ok(/rest == "INFO"/.test(projFn) && /projectSize\(\)/.test(projFn) && /LittleFS\.open\(PROJECT_PATH, "r"\)/.test(projFn) && /"ESPLADDER-PROJ DATA "/.test(projFn) && /n > \(long\)PR_CHUNK/.test(projFn) && /prReply\("ERR range"\)/.test(projFn), 'firmware: the USB project read answers INFO and bounded GET pieces from the stored copy');
+    ok(/startsWith\("ESPLADDER-PROJ "\)\) serialProjLine/.test(fwR) && /millis\(\) - prLast < 3000 \? 1 : 20/.test(fwR) && /PR_CHUNK = (\d+)/.exec(fwR)[1] == upj.PROJ_CHUNK, 'firmware: PROJ lines are routed, the serial port is polled quickly while one is read, and the piece size matches the editor');
+    const fwv3 = (fwR.match(/#define FW_VERSION "([\d.]+)"/)?.[1] || '0').split('.').reduce((a, x) => a * 1000 + (+x || 0), 0);
+    ok(fwv3 >= upj.PROJ_USB_FW.split('.').reduce((a, x) => a * 1000 + (+x || 0), 0), 'firmware version is at least the one that answers the USB project read');
+    const appS = fs.readFileSync(path.join(here, '../editor/js/app.js'), 'utf8');
+    ok(/id="rdVia"/.test(appS) && /readProjectOverUsb\(port/.test(appS), 'editor: Read program from controller can read over USB');
   }
   // USB through the helper's serial bridge (editor/js/helperserial.js, helper/serialbridge.py): any browser, not only Web Serial
   {
