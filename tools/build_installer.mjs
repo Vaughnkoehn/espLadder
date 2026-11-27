@@ -15,6 +15,7 @@ import { makeZip } from './installer/lib/zip.mjs';
 import { extractFromTgz } from './installer/lib/tar.mjs';
 import { fetchCached, fetchText, sha256 } from './installer/lib/fetch.mjs';
 import { makeIco, makeIcns } from './installer/lib/icon.mjs';
+import { compileMacApp } from './installer/lib/macapp.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const I = path.join(repo, 'tools', 'installer');
@@ -119,7 +120,9 @@ if (doMac) {
   step('macOS');
   const sums = await fetchText(`https://nodejs.org/dist/${process.version}/SHASUMS256.txt`);
   const icns = makeIcns();
-  const plist = fs.readFileSync(path.join(I, 'mac', 'Info.plist'), 'utf8').replaceAll('@VERSION@', version);
+  // The native window needs swiftc (a Mac with Xcode or the Command Line Tools). Without it the old shell launcher
+  // is used, which opens a browser window instead.
+  const plistFor = (native) => fs.readFileSync(path.join(I, 'mac', native ? 'Info-app.plist' : 'Info.plist'), 'utf8').replaceAll('@VERSION@', version);
   for (const arch of ['arm64', 'x64']) {
     const name = `node-${process.version}-darwin-${arch}.tar.gz`;
     const line = sums.split('\n').find((l) => l.endsWith(`  ${name}`));
@@ -131,9 +134,12 @@ if (doMac) {
     const R = 'espLadder/espLadder.app/Contents/';
     const exec = (rel) => rel.endsWith('.sh') ? 0o755 : 0o644;
     const mac = (f) => fs.readFileSync(path.join(I, 'mac', f));
+    const native = compileMacApp(arch);
+    console.log(`  ${arch}: ${native ? 'native window (WebKit)' : 'NO swiftc on this machine: using the browser-window launcher'}`);
+    const plist = plistFor(!!native);
     const entries = [
       { name: R + 'Info.plist', data: Buffer.from(plist) },
-      { name: R + 'MacOS/espLadder', data: mac('espLadder.sh'), mode: 0o755 },
+      { name: R + 'MacOS/espLadder', data: native || mac('espLadder.sh'), mode: 0o755 },
       { name: R + 'Resources/espLadder.icns', data: icns },
       { name: R + 'Resources/runtime/node', data: node, mode: 0o755 },
       ...entriesOf(path.join(STAGE, 'app'), R + 'Resources/app/', exec),
