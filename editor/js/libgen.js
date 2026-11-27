@@ -35,6 +35,11 @@ export function generateGlue(project) {
   P('static void* g_obj[LVM_MAX_LIB];');
   P('static int g_drv[LVM_MAX_LIB] = {-1, -1, -1, -1, -1, -1, -1, -1};');
   P('static bool g_dirty[LVM_MAX_LIB];');
+  const hasOff = mans.some((m) => m.functions.some((f) => f.off));
+  if (hasOff) {
+    P('static uint32_t g_called[LVM_MAX_LIB];  // functions with an "off" that ran this scan, one bit each');
+    P('static uint32_t g_was[LVM_MAX_LIB];     // the same for the scan before');
+  }
   P('');
   const objExpr = (m, d) => (m.new ? `(*(${m.type}*)g_obj[lg_inst])` : '/*no object*/');
   const sub = (code, m, d) => String(code).replace(/\{obj\}/g, objExpr(m, d));
@@ -42,6 +47,7 @@ export function generateGlue(project) {
   P('int lvm_lib_attach(int lg_inst, const LvmLib* lg_l) {');
   P('  if (lg_inst < 0 || lg_inst >= LVM_MAX_LIB) return LVM_E_LIBMISSING;');
   P('  g_dirty[lg_inst] = false;');
+  if (hasOff) P('  g_called[lg_inst] = 0; g_was[lg_inst] = 0;');
   mans.forEach((m, d) => {
     P(`  if (strcmp(lg_l->name, ${q(m.id)}) == 0) {`);
     P(`    if (lg_l->hash != ${hex(manifestHash(m))}) return LVM_E_LIBHASH;`);
@@ -90,6 +96,7 @@ export function generateGlue(project) {
         else if (f.ret === 'bool') P(`          *lg_ret = (${e}) ? 1 : 0;`);
         else P(`          *lg_ret = (int32_t)(${e});`);
       } else if (f.code) P(`          ${sub(f.code, m, d)}`);
+      if (f.off) P(`          g_called[lg_inst] |= 1u << ${fi_};`);
       P('          break;');
       P('        }');
     });
@@ -104,6 +111,24 @@ export function generateGlue(project) {
   P('');
   P('void lvm_lib_post(void) {');
   P('  for (int lg_inst = 0; lg_inst < LVM_MAX_LIB; lg_inst++) {');
+  if (hasOff) {
+    // A function with an "off" that was called last scan and not this one has lost its power (every rung that called it
+    // went false), so its off code runs once. Several rungs calling the same function keep it on while any is true.
+    P('    uint32_t lg_gone = g_was[lg_inst] & ~g_called[lg_inst];');
+    P('    g_was[lg_inst] = g_called[lg_inst]; g_called[lg_inst] = 0;');
+    P('    if (lg_gone) {');
+    P('      switch (g_drv[lg_inst]) {');
+    mans.forEach((m, d) => {
+      const offs = m.functions.map((f, fi_) => [f, fi_]).filter(([f]) => f.off);
+      if (!offs.length) return;
+      P(`        case ${d}:`);
+      for (const [f, fi_] of offs) P(`          if (lg_gone & (1u << ${fi_})) { ${sub(f.off, m, d)} g_dirty[lg_inst] = true; }  // ${f.name}`);
+      P('          break;');
+    });
+    P('        default: break;');
+    P('      }');
+    P('    }');
+  }
   P('    if (!g_dirty[lg_inst]) continue;');
   P('    g_dirty[lg_inst] = false;');
   P('    switch (g_drv[lg_inst]) {');
