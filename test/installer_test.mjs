@@ -305,7 +305,7 @@ function makeTemplate(dir, files) {
   const serve = get(path.join(repo, 'helper/serve.js'));
   ok(serve.includes("'/api/update/source'"), 'the helper can be told where to look');
   ok(serve.includes("'/api/update/check'") && serve.includes("'/api/update/apply'") && serve.includes("'/api/update/info'"), 'the helper has the three update endpoints');
-  ok(/ver: 9/.test(serve), 'the helper reports ver 9, so an older one is called out by the editor');
+  ok(/ver: 10/.test(serve), 'the helper reports ver 10 (serial bridge), so an older one is called out by the editor');
   ok(/canApply\(KIND\)/.test(serve), 'apply refuses a copy that cannot install over itself');
   const tray = get(path.join(repo, 'tools/installer/EspLadder.cs'));
   ok(tray.includes('UPDATE-RUN ') && tray.includes('StartUpdate'), 'the tray program acts on the helper line that hands it the setup');
