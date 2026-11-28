@@ -10,6 +10,11 @@ espLadder for Mac
    that also stops its helper. (If it was built without the native window it opens in your browser instead and
    keeps running in the background: use "Quit espLadder.command" to stop it.)
 
+Updates: Help > Check for updates in the editor. When a newer version is out, one button downloads it, checks
+it and replaces espLadder.app by itself, then opens it again. The old copy is kept in
+~/Library/Application Support/espLadder/app-backup. (This works when espLadder.app sits in a folder you can write
+to, such as Applications; otherwise it shows the new zip in Finder.)
+
 Your firmware folder, libraries and board definitions live in:
   ~/Library/Application Support/espLadder
 An upgrade keeps them. To upgrade, quit espLadder and replace espLadder.app with the new one.

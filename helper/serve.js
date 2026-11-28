@@ -338,6 +338,7 @@ const server = http.createServer(async (req, res) => {
     }
     // Fetches the new setup, checks it against the manifest's SHA-256, then prints one line for the tray program,
     // which is the only process here that can start the installer and let it outlive the helper it replaces.
+    // On a Mac the same line goes to the native shell, which unpacks the zip and swaps the .app (EspLadderApp.swift).
     if (url.pathname === '/api/update/apply' && req.method === 'POST') {
       if (!canApply(KIND)) return json(res, 400, { error: `a ${KIND} copy cannot install an update over itself, see the update window for what to do instead` });
       if (updating) return json(res, 409, { error: 'an update is already running' });
@@ -358,7 +359,7 @@ const server = http.createServer(async (req, res) => {
         res.write(`Checksum verified (${mb(got.bytes)}).\n`);
         cleanOldDownloads(path.join(DATA, 'updates'), got.path);
         console.log(`${RUN_LINE} ${got.path}`);
-        res.write('Starting the installer. espLadder closes now and opens again on the new version.\n');
+        res.write(KIND === 'mac' ? 'Installing. espLadder closes now and opens again on the new version.\n' : 'Starting the installer. espLadder closes now and opens again on the new version.\n');
         res.write(`If it does not, run this yourself: ${got.path}\n`);
         res.end('\n[exit code 0]');
       } catch (e) {

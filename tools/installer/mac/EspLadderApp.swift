@@ -56,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let p = Process()
     p.executableURL = URL(fileURLWithPath: node)
     p.arguments = [script, "--no-open"]
+    var penv = env
+    penv["ESPLADDER_SHELL"] = "1"   // tells the helper that this shell can install an update (helper/update.mjs canApply)
+    p.environment = penv
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = pipe
@@ -87,6 +90,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     if line == "READY" { ownsHelper = true; becameReady() }
     else if line == "ALREADY-RUNNING" { ownsHelper = false; becameReady() }
     else if line.hasPrefix("ERROR:") { lastError = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
+    else if line.hasPrefix("UPDATE-RUN ") { applyUpdate(zip: String(line.dropFirst(11)).trimmingCharacters(in: .whitespaces)) }
+  }
+
+  // ---------- updates ----------
+  // The helper has downloaded a new espLadder zip and checked its SHA-256 against the release's. This unpacks it, checks
+  // it really is this app, then hands over to a small script that waits for this process to end, swaps the .app (the old
+  // one is kept in Application Support/espLadder/app-backup) and opens the new one. If this copy cannot be replaced
+  // (a folder it may not write to) nothing is touched and the zip is shown in Finder.
+  var updating = false
+  func applyUpdate(zip: String) {
+    if updating { return }
+    updating = true
+    let fm = FileManager.default
+    let target = Bundle.main.bundleURL
+    let parent = target.deletingLastPathComponent()
+    guard target.pathExtension == "app", fm.isWritableFile(atPath: parent.path) else {
+      manualUpdate(zip, "espLadder cannot replace itself in \(parent.path) (the folder is read only for you).")
+      return
+    }
+    let work = supportDir.appendingPathComponent("updates/unpack")
+    try? fm.removeItem(at: work)
+    try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+    DispatchQueue.global().async {
+      let d = Process()
+      d.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+      d.arguments = ["-x", "-k", zip, work.path]
+      var unzipped = false
+      do { try d.run(); d.waitUntilExit(); unzipped = d.terminationStatus == 0 } catch { unzipped = false }
+      let newApp = work.appendingPathComponent("espLadder/espLadder.app")
+      let b = Bundle(url: newApp)
+      let good = unzipped && b?.bundleIdentifier == Bundle.main.bundleIdentifier
+        && fm.isExecutableFile(atPath: newApp.appendingPathComponent("Contents/MacOS/espLadder").path)
+      DispatchQueue.main.async {
+        if good { self.swapAndRelaunch(newApp: newApp, work: work, zip: zip) }
+        else { self.manualUpdate(zip, "The downloaded file did not unpack to an espLadder app.") }
+      }
+    }
+  }
+
+  func swapAndRelaunch(newApp: URL, work: URL, zip: String) {
+    let script = supportDir.appendingPathComponent("updates/swap.sh")
+    let log = supportDir.appendingPathComponent("logs/update.log").path
+    let body = """
+    #!/bin/sh
+    PID="$1"; NEW="$2"; OLD="$3"; BAK="$4"; WORK="$5"; ZIP="$6"
+    exec >>"$7" 2>&1
+    echo "--- update $(date)"
+    i=0; while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+    rm -rf "$BAK"; mkdir -p "$(dirname "$BAK")"
+    if ! mv "$OLD" "$BAK"; then echo "could not move the old app away"; open "$OLD"; exit 1; fi
+    if ! mv "$NEW" "$OLD"; then echo "could not put the new app in place, putting the old one back"; mv "$BAK" "$OLD"; open "$OLD"; exit 1; fi
+    xattr -dr com.apple.quarantine "$OLD" 2>/dev/null
+    rm -rf "$WORK"; rm -f "$ZIP"
+    open "$OLD"
+    echo "updated"
+    """
+    do {
+      try body.write(to: script, atomically: true, encoding: .utf8)
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/bin/sh")
+      p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier), newApp.path, Bundle.main.bundleURL.path,
+                     supportDir.appendingPathComponent("app-backup/espLadder.app").path, work.path, zip, log]
+      p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+      try p.run()
+    } catch { manualUpdate(zip, "The update could not be started: \(error.localizedDescription)"); return }
+    quitting = true
+    NSApp.terminate(nil)   // applicationWillTerminate stops the helper; the script waits for this process to be gone
+  }
+
+  func manualUpdate(_ zip: String, _ why: String) {
+    updating = false
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: zip)])
+    let a = NSAlert()
+    a.messageText = "espLadder could not update itself"
+    a.informativeText = why + " The new version is in the Finder window that just opened: quit espLadder and drag the espLadder.app inside it over this one."
+    a.addButton(withTitle: "OK")
+    a.runModal()
   }
 
   func becameReady() {
