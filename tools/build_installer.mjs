@@ -15,7 +15,7 @@ import { makeZip } from './installer/lib/zip.mjs';
 import { extractFromTgz } from './installer/lib/tar.mjs';
 import { fetchCached, fetchText, sha256 } from './installer/lib/fetch.mjs';
 import { makeIco, makeIcns } from './installer/lib/icon.mjs';
-import { compileMacApp } from './installer/lib/macapp.mjs';
+import { compileMacApp, sealMacApp } from './installer/lib/macapp.mjs';
 import { latestManifest } from './installer/lib/latest.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -148,7 +148,15 @@ if (doMac) {
       { name: 'espLadder/Install firmware tools (PlatformIO).command', data: mac('InstallFirmwareTools.command'), mode: 0o755 },
       { name: 'espLadder/README.txt', data: mac('README.txt') },
     ];
-    write(path.join(OUT, `espLadder-${version}-mac-${arch}.zip`), makeZip(entries));
+    // A native app has to be sealed or macOS calls it damaged (see lib/macapp.mjs). The browser-launcher fallback is a
+    // plain script and needs nothing.
+    let finalEntries = entries;
+    if (native) {
+      finalEntries = sealMacApp(entries, R.replace(/Contents\/$/, ''));
+      if (!finalEntries) throw new Error('This Mac build needs codesign to seal the app (Xcode or the Command Line Tools). Without it macOS reports the app as damaged.');
+      console.log(`  ${arch}: app sealed and verified`);
+    }
+    write(path.join(OUT, `espLadder-${version}-mac-${arch}.zip`), makeZip(finalEntries));
     console.log(`  ${arch}: ${mb(outputs.at(-1).size)}`);
   }
 }
