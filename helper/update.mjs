@@ -12,9 +12,10 @@
 // ever run unless its SHA-256 matches the one in the manifest. Both the manifest and the file must be https.
 //
 // WHAT CAN BE INSTALLED IN PLACE: the Windows install, because it has a setup program that already knows how to
-// upgrade over a running copy. The portable zip and the Mac app are told that a newer version is out and where
-// to get it, because replacing a folder or an .app while it is running is a different job and neither has been
-// run here. installKind() is what says which of those a copy is.
+// upgrade over a running copy, and the Mac app when it was started by its own native shell (the shell sets
+// ESPLADDER_SHELL=1 for the helper): the helper prints UPDATE-RUN <zip> and the shell unpacks the zip, swaps the
+// .app and opens it again. The portable zip, and a Mac copy started any other way, are told that a newer version
+// is out and where to get it. installKind() is what says which of those a copy is.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,8 +73,8 @@ export function assetKey(kind, arch = process.arch) {
   if (kind === 'mac') return arch === 'x64' ? 'mac-x64' : 'mac-arm64';
   return null;
 }
-// Only the Windows install can replace itself, see the note at the top.
-export const canApply = (kind) => kind === 'windows';
+// Which copies can replace themselves, see the note at the top. The Mac needs the native shell to do the swap.
+export const canApply = (kind, env = process.env) => kind === 'windows' || (kind === 'mac' && env.ESPLADDER_SHELL === '1');
 
 // ---------- the manifest ----------
 

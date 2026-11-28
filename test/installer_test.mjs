@@ -254,7 +254,8 @@ function makeTemplate(dir, files) {
   fs.unlinkSync(path.join(path.dirname(kdir), 'portable.txt'));
   ok(assetKey('windows') === 'windows-setup' && assetKey('portable') === 'windows-portable', 'each Windows copy asks for its own download');
   ok(assetKey('mac', 'arm64') === 'mac-arm64' && assetKey('mac', 'x64') === 'mac-x64' && assetKey('linux') === null, 'the Mac asks by processor, Linux has nothing published');
-  ok(canApply('windows') && !canApply('portable') && !canApply('mac') && !canApply('dev'), 'only the Windows install replaces itself');
+  ok(canApply('windows') && !canApply('portable') && !canApply('mac', {}) && !canApply('dev'), 'only the Windows install replaces itself by default');
+  ok(canApply('mac', { ESPLADDER_SHELL: '1' }) && !canApply('portable', { ESPLADDER_SHELL: '1' }) && !canApply('dev', { ESPLADDER_SHELL: '1' }), 'a Mac copy started by the native shell can swap its own app');
 
   // settings and the once a day rule
   const sdir = tmp('upset'); cleanup.push(sdir);
