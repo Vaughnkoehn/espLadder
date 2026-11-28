@@ -1,13 +1,17 @@
 name: Build Installers
 
-# Trigger on version tags (v0.1.0, v1.2.3, etc.) or manually.
-# A tag push creates a draft GitHub Release with the installer files and latest.json attached.
-# A manual run uploads the files as a workflow artifact only (no release created).
+# Push a version tag (v0.1.2, v1.0.0 ...) or start it by hand from the Actions tab.
+#   tag push    builds everything and creates a DRAFT GitHub Release with the installers and latest.json attached.
+#               Publish the draft when you are happy: espLadder's in-app "Check for updates" reads the latest
+#               PUBLISHED release (releases/latest/download/latest.json), so nothing reaches users until then.
+#   manual run  builds everything and keeps the files as a workflow artifact only (no release is created).
 #
-# NOTE: This repo is currently private. GitHub Release download URLs for private repos
-# require authentication, so the in-app "Check for updates" feature won't reach them until
-# the repo is made public or the files are hosted elsewhere. The release is created as a
-# DRAFT so you can review before publishing.
+# Three build jobs, because each file has to be built on its own kind of machine:
+#   windows  Windows installer (Inno Setup) and the portable zip. Also runs the tests.
+#   mac      the two Mac zips. Built on a Mac so the app gets its native window (Swift + WebKit, needs swiftc);
+#            built anywhere else the Mac zips fall back to a launcher that opens a browser window.
+#   release  puts the files from both in one folder, writes latest.json and SHA256SUMS.txt for all of them, and
+#            on a tag creates the draft release.
 on:
   push:
     tags:
@@ -18,26 +22,48 @@ on:
         description: 'Version to build (e.g. 0.1.0). Leave empty to read from package.json.'
         required: false
 
-jobs:
-  build:
-    runs-on: windows-latest
+# Read only unless a job asks for more. The release job needs contents: write to create the release (the first
+# runs failed at that step with "Resource not accessible by integration" because this was missing).
+permissions:
+  contents: read
 
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      # Resolve the version: explicit input > tag name (strip leading v) > package.json.
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "$INPUT_VER" ]; then v="$INPUT_VER"
+          elif [ "$REF_TYPE" = "tag" ]; then v="${REF_NAME#v}"
+          else v="$(node -p "require('./package.json').version")"; fi
+          echo "Building version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
 
       # Pin to Node 24 to match the locally tested build. The bundled node.exe in the
       # Windows installer is a copy of this exact binary (renamed to espLadder-helper.exe).
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Install npm dev dependencies
-        run: npm install
+      - run: npm install
 
-      # Run the full test suite before building. The C++ cross-check is skipped
-      # automatically when g++ is absent (which it is on windows-latest).
+      # The full suite before building. The C++ cross-checks are skipped automatically when g++ is absent
+      # (which it is on windows-latest).
       - name: Run tests
         run: |
           node test/run.js
@@ -45,47 +71,86 @@ jobs:
         env:
           ESPLADDER_NO_UPDATE_CHECK: '1'
 
-      # Resolve the version: explicit input > tag name (strip leading v) > package.json.
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          $input_ver = '${{ github.event.inputs.version }}'
-          $tag       = '${{ github.ref_name }}'
-          if ($input_ver -ne '') {
-            $v = $input_ver
-          } elseif ($tag -match '^v') {
-            $v = $tag -replace '^v', ''
-          } else {
-            $v = (Get-Content package.json | ConvertFrom-Json).version
-          }
-          echo "Building version $v"
-          "version=$v" >> $env:GITHUB_OUTPUT
-
-      # Build the Windows installer + portable zip + both Mac zips.
-      # --skip-tests: the tests already ran above.
-      # --mac: downloads the arm64 and x64 Node tarballs from nodejs.org and verifies their
-      #        SHA-256 hashes against nodejs.org's own checksum list before bundling them.
-      - name: Build installers
-        run: >
-          node tools/build_installer.mjs
-          --mac
-          --version ${{ steps.ver.outputs.version }}
-          --skip-tests
+      # No --mac here: the Mac zips come from the mac job. --skip-tests: they ran above.
+      - name: Build the Windows installer and portable zip
+        run: node tools/build_installer.mjs --version ${{ needs.version.outputs.version }} --skip-tests
         env:
           ESPLADDER_NO_UPDATE_CHECK: '1'
 
-      # Always upload as a workflow artifact so you can download the files even without a release.
-      - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: espLadder-${{ steps.ver.outputs.version }}-installers
+          name: windows-files
+          path: |
+            dist/installer/espLadder-Setup-*.exe
+            dist/installer/espLadder-*-windows-portable.zip
+          if-no-files-found: error
+
+  mac:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - run: npm install
+
+      # --mac downloads the arm64 and x64 Node tarballs from nodejs.org and checks their SHA-256 against
+      # nodejs.org's own list before bundling them. The native window is compiled here with the runner's swiftc
+      # for both processors. --no-windows: this is not a Windows machine anyway.
+      - name: Build the Mac zips
+        run: node tools/build_installer.mjs --mac --no-windows --version ${{ needs.version.outputs.version }} --skip-tests
+        env:
+          ESPLADDER_NO_UPDATE_CHECK: '1'
+
+      # The native window is the point of building here. If the build fell back to the browser launcher the zips
+      # still work, but that is not what was meant to be released, so say so loudly.
+      - name: Check the native window was built
+        run: |
+          unzip -p dist/installer/espLadder-*-mac-arm64.zip 'espLadder/espLadder.app/Contents/MacOS/espLadder' | head -c 4 | xxd | grep -q -i 'cffa edfe' \
+            || { echo "::error::The Mac app is a shell script, not the native window (swiftc missing?)"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-files
+          path: |
+            dist/installer/espLadder-*-mac-arm64.zip
+            dist/installer/espLadder-*-mac-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [version, windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-files'
+          path: dist/installer
+          merge-multiple: true
+
+      # latest.json lists all four files (it exits with an error if one kind is missing).
+      - name: Write latest.json and SHA256SUMS.txt
+        run: node tools/make_latest.mjs --dir dist/installer --version ${{ needs.version.outputs.version }}
+
+      # Always kept as a workflow artifact, so the files can be downloaded even without a release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: espLadder-${{ needs.version.outputs.version }}-installers
           path: dist/installer/
           retention-days: 30
 
-      # On a tag push, create a draft release and attach all installer files.
-      # Draft means it won't be visible on the releases page until you publish it.
-      # The release notes are auto-generated from commits since the last tag.
+      # On a tag push, create a draft release and attach everything. Draft: not visible on the releases page
+      # until you publish it. The notes are generated from the commits since the last tag.
       - name: Create draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
