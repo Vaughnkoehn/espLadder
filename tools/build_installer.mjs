@@ -16,6 +16,7 @@ import { extractFromTgz } from './installer/lib/tar.mjs';
 import { fetchCached, fetchText, sha256 } from './installer/lib/fetch.mjs';
 import { makeIco, makeIcns } from './installer/lib/icon.mjs';
 import { compileMacApp } from './installer/lib/macapp.mjs';
+import { latestManifest } from './installer/lib/latest.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const I = path.join(repo, 'tools', 'installer');
@@ -155,28 +156,13 @@ if (doMac) {
 fs.rmSync(STAGE, { recursive: true, force: true });
 write(path.join(OUT, 'SHA256SUMS.txt'), Buffer.from(outputs.filter((o) => !o.file.endsWith('SHA256SUMS.txt')).map((o) => `${o.sha}  ${path.basename(o.file)}`).join('\n') + '\n'));
 // latest.json: the one file an installed espLadder reads to find out a newer version is out (helper/update.mjs).
-// Releasing is uploading everything in dist/installer to the release, this file included. The addresses below
-// are where they will be once they are uploaded, so --base-url is what to change if they go anywhere else.
+// Releasing is uploading everything in dist/installer to the release, this file included. The addresses in it are
+// where the files will be once uploaded, so --base-url is what to change if they go anywhere else. The release
+// workflow builds the Windows and Mac files in separate jobs and writes the combined one with tools/make_latest.mjs.
 {
-  const base = (opt('--base-url') || `https://github.com/Vaughnkoehn/espLadder/releases/download/v${version}`).replace(/\/+$/, '');
-  const KEYS = [
-    [/^espLadder-Setup-.*\.exe$/, 'windows-setup'],
-    [/-windows-portable\.zip$/, 'windows-portable'],
-    [/-mac-arm64\.zip$/, 'mac-arm64'],
-    [/-mac-x64\.zip$/, 'mac-x64'],
-  ];
-  const files = {};
-  for (const o of outputs) {
-    const name = path.basename(o.file);
-    const hit = KEYS.find(([re]) => re.test(name));
-    if (hit) files[hit[1]] = { url: `${base}/${name}`, sha256: o.sha, size: o.size };
-  }
-  const manifest = {
-    product: 'espLadder', version, released: new Date().toISOString().slice(0, 10),
-    notes: '', notesUrl: `https://github.com/Vaughnkoehn/espLadder/releases/tag/v${version}`, files,
-  };
+  const entries = outputs.map((o) => ({ name: path.basename(o.file), sha: o.sha, size: o.size })).filter((e) => !/^(SHA256SUMS\.txt|latest\.json)$/.test(e.name));
+  const { manifest, missing } = latestManifest({ version, base: opt('--base-url'), entries });
   write(path.join(OUT, 'latest.json'), Buffer.from(JSON.stringify(manifest, null, 1) + '\n'));
-  const missing = ['windows-setup', 'windows-portable', 'mac-arm64', 'mac-x64'].filter((k) => !files[k]);
   if (missing.length) console.log(`  NOTE: latest.json has no ${missing.join(', ')}. A copy of that kind will be told there is no download for it. Build with --mac to include the Mac zips.`);
 }
 
