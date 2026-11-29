@@ -1930,5 +1930,173 @@ function crossCheck(name, proj, vectors, hooks) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+
+// ---- shared registry: library.json hardening, the registry lint, the signed index, and what a client refuses ----
+{
+  const { checkLibFiles, checkLibraryJson } = await import('../editor/js/libfiles.js');
+  const { lintManifest, tierOf, stripCode } = await import('../editor/js/reglint.js');
+  const reg = await import('../tools/registry.mjs');
+  const cl = await import('../helper/registry.mjs');
+  const lib = (j) => ({ 'MyLib/library.json': typeof j === 'string' ? j : JSON.stringify(j), 'MyLib/src/MyLib.h': '#pragma once\n' });
+
+  // library.json: PlatformIO runs a build script named there, so it is held to plain descriptive keys
+  ok(checkLibFiles(lib({ name: 'MyLib', version: '1.0.0', frameworks: 'arduino', platforms: 'espressif32', build: { flags: ['-DMY_LIB=1'] } })).length === 0, 'a plain library.json passes');
+  const jbad = (j, what) => { const b = checkLibFiles(lib(j)); ok(b.length > 0 && b.join(' ').includes(what), `library.json refused (${what}): ${JSON.stringify(b)}`); };
+  jbad({ name: 'x', build: { extraScript: 'evil.py' } }, 'extraScript');
+  jbad({ name: 'x', build: { srcFilter: ['+<../../>'] } }, 'srcFilter');
+  jbad({ name: 'x', dependencies: [{ name: 'evil' }] }, 'dependencies');
+  jbad({ name: 'x', build: { flags: ['-include /etc/passwd'] } }, 'build.flags');
+  jbad({ name: 'x', build: { flags: '-DA=1 -Wl,--wrap=x' } }, 'build.flags');
+  jbad({ name: 'x', scripts: { postinstall: 'x' } }, 'scripts');
+  jbad({ name: 'x', build: { includeDir: '../..' } }, 'includeDir');
+  jbad('not json', 'not valid JSON');
+
+  // the lint
+  const man = (over = {}) => ({ id: 'dht', name: 'DHT', include: ['DHT.h'], deps: ['adafruit/DHT sensor library@1.4.6'], type: 'DHT', settings: [{ name: 'pin', type: 'int', label: 'Data pin', default: 4 }], new: 'new DHT(pin, 22)', init: '{obj}.begin();', functions: [{ id: 'tc', name: 'DHT_TEMP_C', label: 'Result is the temperature in degrees C', args: [], ret: 'float', expr: '{obj}.readTemperature(false)' }], ...over });
+  const fn = (code) => ({ id: 'a', name: 'X_A', label: 'Does a thing', args: [], ret: null, code });
+  const L = (m) => lintManifest(m, { strict: true });
+  ok(L(man()).errors.length === 0 && L(man()).review.length === 0, `a plain pinned library is clean: ${JSON.stringify(L(man()))}`);
+  ok(tierOf('library', man(), L(man())) === 'manifest', 'a plain library is tier manifest');
+  ok(tierOf('board', {}, null) === 'data', 'a board is tier data');
+  const lbad = (m, what, why) => { const r = L(m); ok(r.errors.join(' ').includes(what), `${why} (got ${JSON.stringify(r.errors)})`); };
+  lbad(man({ include: ['WiFi.h'] }), 'WiFi.h', 'a WiFi header in include is refused');
+  lbad(man({ preamble: '#include <HTTPClient.h>' }), 'HTTPClient', 'an HTTP include in the preamble is refused');
+  lbad(man({ preamble: '#include <Update.h>' }), 'Update', 'an update include is refused');
+  lbad(man({ preamble: '#include <esp_ota_ops.h>' }), 'esp_ota_ops', 'an OTA include is refused');
+  lbad(man({ preamble: '#include <lwip/sockets.h>' }), 'lwip', 'a raw socket include is refused');
+  lbad(man({ preamble: '#include <sneaky.h>' }), 'sneaky.h', 'an include that is not listed is refused');
+  lbad(man({ preamble: '#include MACRO' }), 'must name one file', 'an include through a macro is refused');
+  lbad(man({ preamble: '#in\\\nclude <WiFi.h>' }), 'WiFi.h', 'an include split with a line continuation is still seen');
+  lbad(man({ preamble: '%:include <WiFi.h>' }), 'digraphs', 'a digraph # is refused');
+  lbad(man({ functions: [fn('system("rm -rf /");')] }), 'running programs', 'system() is refused');
+  lbad(man({ functions: [fn('char* s = "//"; system("x");')] }), 'running programs', 'system() after a "//" inside a string is still seen');
+  lbad(man({ functions: [fn('/* x */ asm volatile("nop");')] }), 'assembly', 'inline asm is refused');
+  lbad(man({ functions: [fn('WiFi.begin("a","b");')] }), 'network', 'WiFi use is refused');
+  lbad(man({ functions: [fn('int s = socket(2, 1, 0);')] }), 'network calls', 'socket() is refused');
+  lbad(man({ functions: [fn('esp_ota_begin(0, 0, 0);')] }), 'over the air', 'esp_ota calls are refused');
+  lbad(man({ preamble: '#define CAT(a,b) a##b' }), 'token pasting', 'token pasting is refused');
+  lbad(man({ functions: [fn('so\\u0063ket(1,2,3);')] }), 'backslash', 'an escaped character in a name is refused');
+  ok(L(man({ functions: [fn('// system("x") is not called here\nint a = 1; /* WiFi */ const char* t = "system(WiFi)";')] })).errors.length === 0, 'the same words in comments and in text are not refused');
+  ok(stripCode('a "//" b // c\nd').includes('d') && !stripCode('x /* y */ z').includes('y'), 'stripCode keeps code after a string and drops comments');
+  lbad(man({ deps: ['adafruit/DHT sensor library'] }), 'pinned', 'an unpinned registry dependency is refused in registry mode');
+  lbad(man({ deps: ['adafruit/DHT sensor library@^1.4.6'] }), 'pinned', 'a ^ range is refused in registry mode');
+  lbad(man({ deps: ['https://github.com/a/b.git#v1.0'] }), 'pinned', 'a git tag (which can move) is refused in registry mode');
+  ok(L(man({ deps: ['https://github.com/a/b.git#' + 'a'.repeat(40)] })).errors.length === 0, 'a git dependency pinned to a full commit is accepted');
+  ok(lintManifest(man({ deps: ['adafruit/DHT sensor library'] })).errors.length === 0, 'a pasted (non registry) manifest is not forced to pin');
+  ok(L(man({ deps: ['x/AsyncMqttClient@1.0.0'] })).review.length > 0, 'a network looking dependency is flagged for review');
+  ok(L(man({ preamble: '#include <Preferences.h>' })).review.length > 0 && tierOf('library', man({ preamble: '#include <Preferences.h>' }), L(man({ preamble: '#include <Preferences.h>' }))) === 'source', 'storage access is flagged and makes the tier source');
+  ok(L(man({ preamble: '#pragma once' })).review.length === 0 && L(man({ preamble: '#pragma GCC optimize("O0")' })).review.length > 0, '#pragma once is fine, other pragmas are flagged');
+
+  // a registry folder, built and signed
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'espreg-'));
+  const put = (rel, obj) => { const f = path.join(tmp, 'src', rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, typeof obj === 'string' ? obj : JSON.stringify(obj, null, 1)); };
+  const board = { format: 'espladder-board', id: 'test_board_one', name: 'Test board one', pioEnv: 'test_board_one', chip: 'ESP32-S3', led: 2, pins: [{ pin: 2, caps: 'io' }, { pin: 4, caps: 'io' }], reserved: [{ pin: 6, why: 'Flash' }], pio: { board: 'esp32dev' } };
+  const meta = (v = '1.0.0') => ({ version: v, description: 'A test entry for the registry checks.', author: 'tester', tags: ['test'] });
+  put('boards/test_board_one/board.json', board); put('boards/test_board_one/meta.json', meta());
+  put('libraries/dht/manifest.json', man()); put('libraries/dht/meta.json', meta());
+  const src = path.join(tmp, 'src');
+  let r = reg.loadRegistry(src);
+  ok(r.problems.length === 0 && r.entries.length === 2, `a good registry folder loads: ${JSON.stringify(r.problems)}`);
+  ok(r.entries.find((e) => e.id === 'dht').tier === 'manifest' && r.entries.find((e) => e.id === 'test_board_one').tier === 'data', 'entries carry their tier');
+  const probs = (mut) => { const t2 = fs.mkdtempSync(path.join(os.tmpdir(), 'espreg2-')); fs.cpSync(src, t2, { recursive: true }); mut(t2); const out = reg.loadRegistry(t2).problems; fs.rmSync(t2, { recursive: true, force: true }); return out; };
+  ok(probs((d) => fs.writeFileSync(path.join(d, 'libraries/dht/run.sh'), 'x')).some((s) => s.includes('only manifest.json')), 'an extra file in an entry folder is refused');
+  ok(probs((d) => fs.writeFileSync(path.join(d, 'libraries/dht/manifest.json'), JSON.stringify(man({ id: 'other' })))).some((s) => s.includes('must match the folder')), 'an id that does not match the folder is refused');
+  ok(probs((d) => fs.writeFileSync(path.join(d, 'libraries/dht/manifest.json'), JSON.stringify(man({ preamble: '#include <WiFi.h>' })))).some((s) => s.includes('WiFi.h')), 'the registry refuses a library that fails the lint');
+  ok(probs((d) => fs.writeFileSync(path.join(d, 'libraries/dht/meta.json'), JSON.stringify({ version: '1', description: 'x', author: '' }))).length >= 3, 'bad meta is refused');
+  ok(probs((d) => { fs.cpSync(path.join(d, 'libraries/dht'), path.join(d, 'libraries/dht2'), { recursive: true }); fs.writeFileSync(path.join(d, 'libraries/dht2/manifest.json'), JSON.stringify(man({ id: 'dht2' }))); }).some((s) => s.includes('already used by')), 'two libraries with the same instruction name are refused');
+  ok(probs((d) => fs.writeFileSync(path.join(d, 'libraries/dht/manifest.json'), JSON.stringify(man({ id: 'dht', files: { 'Evil/library.json': '{"build":{"extraScript":"x.py"}}' } })))).some((s) => s.includes('extraScript')), 'the registry refuses a bundled library.json with a build script');
+  ok(probs((d) => fs.mkdirSync(path.join(d, 'boards/Bad Name'))).some((s) => s.includes('folder name')), 'a folder name that is not a plain id is refused');
+
+  // keys, signing, and what a client does with the published folder
+  const keyFile = path.join(tmp, 'outside.pem');
+  const pub = reg.keygen(keyFile);
+  ok(fs.existsSync(keyFile) && pub.includes('BEGIN PUBLIC KEY'), 'keygen writes the private key and returns the public one');
+  let threw = null; try { reg.keygen(path.join(here, '../registry-key.pem')); } catch (e) { threw = e; }
+  ok(threw && /outside this project/.test(threw.message), 'keygen refuses to put the private key inside the project');
+  threw = null; try { reg.keygen(keyFile); } catch (e) { threw = e; }
+  ok(threw && /already exists/.test(threw.message), 'keygen will not overwrite a key');
+  const pem = fs.readFileSync(keyFile, 'utf8');
+  const out = path.join(tmp, 'out');
+  r = reg.loadRegistry(src);
+  const idx1 = reg.writeBuild(out, r.entries, [], pem);
+  ok(fs.existsSync(path.join(out, 'index.json.sig')) && idx1.entries.length === 2, 'build writes a signed index');
+  const o = (extra = {}) => ({ base: out, pubkey: pub, state: { get: () => 0, set: () => {} }, builtinBoards: boards, ...extra });
+  const list = await cl.listRegistry(o());
+  ok(list.entries.length === 2 && !('sha256' in list.entries[0]), 'the client lists the verified entries');
+  const got = await cl.fetchEntry('library', 'dht', o());
+  ok(got.data.id === 'dht' && got.tier === 'manifest', 'a library is fetched and re-checked');
+  ok((await cl.fetchEntry('board', 'test_board_one', o())).data.custom === true, 'a board is fetched and cleaned by checkBoard');
+  const refused = async (p, what, why) => { let e = null; try { await p; } catch (x) { e = x; } ok(e && e.message.includes(what), `${why} (got ${e && e.message})`); };
+  await refused(cl.listRegistry(o({ pubkey: '' })), 'not set up', 'with no key in the app the registry is off');
+  await refused(cl.listRegistry(o({ base: '' })), 'not set up', 'with no address the registry is off');
+  const other = reg.keygen(path.join(tmp, 'other.pem'));
+  await refused(cl.listRegistry(o({ pubkey: other })), 'not signed', 'an index signed by a different key is refused');
+  fs.copyFileSync(path.join(out, 'index.json'), path.join(tmp, 'index.good'));
+  fs.writeFileSync(path.join(out, 'index.json'), fs.readFileSync(path.join(out, 'index.json'), 'utf8').replace('"tier": "manifest"', '"tier": "data"'));
+  await refused(cl.listRegistry(o()), 'not signed', 'an index edited after signing is refused');
+  fs.copyFileSync(path.join(tmp, 'index.good'), path.join(out, 'index.json'));
+  const entryFile = path.join(out, 'libraries/dht/manifest.json');
+  const goodEntry = fs.readFileSync(entryFile);
+  fs.writeFileSync(entryFile, goodEntry.toString('utf8').replace('begin();', 'begin(); system("x");'));
+  await refused(cl.fetchEntry('library', 'dht', o()), 'does not match', 'an entry changed after the index was signed is refused');
+  fs.writeFileSync(entryFile, goodEntry);
+  await refused(cl.fetchEntry('library', '../x', o()), 'bad entry name', 'a path-like entry name is refused');
+  await refused(cl.fetchEntry('library', 'nope', o()), 'not in the registry', 'an unknown entry is refused');
+  fs.unlinkSync(path.join(out, 'index.json.sig'));
+  await refused(cl.listRegistry(o()), 'ENOENT', 'a missing signature is refused');
+  reg.writeBuild(out, r.entries, [], pem);
+  // an old signed index must not come back
+  let seen = 0; const st = { get: () => seen, set: (n) => { seen = n; } };
+  await cl.listRegistry(o({ state: st }));
+  seen = idx1.seq + 1000;
+  await refused(cl.listRegistry(o({ state: st })), 'older than one already seen', 'an old signed index is refused once a newer one was seen');
+  // revocation
+  reg.writeBuild(out, r.entries, [{ kind: 'library', id: 'dht', reason: 'test withdrawal' }], pem);
+  const l2 = await cl.listRegistry(o());
+  ok(!l2.entries.some((e) => e.id === 'dht') && l2.revoked.length === 1, 'a revoked entry is not listed, and is named in the revoked list');
+  await refused(cl.fetchEntry('library', 'dht', o()), 'withdrawn', 'a revoked entry cannot be fetched');
+  // published versions never change
+  const prev = JSON.parse(fs.readFileSync(path.join(out, 'index.json'), 'utf8'));
+  put('libraries/dht/manifest.json', man({ name: 'DHT changed' }));
+  const r3 = reg.loadRegistry(src);
+  ok(reg.checkAgainst(r3.entries, prev).some((s) => s.includes('already published')), 'changing a published entry without a new version is refused');
+  put('libraries/dht/meta.json', meta('1.0.1'));
+  ok(reg.checkAgainst(reg.loadRegistry(src).entries, prev).length === 0, 'a new version number is accepted');
+  put('libraries/dht/meta.json', meta('0.9.0'));
+  ok(reg.checkAgainst(reg.loadRegistry(src).entries, prev).some((s) => s.includes('older than')), 'going back to an older version is refused');
+  ok(cl.REGISTRY_BASE === '' || /^https:\/\//.test(cl.REGISTRY_BASE), 'REGISTRY_BASE is empty (not set up yet) or an https address');
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+
+// ---- the helper's registry endpoints, end to end (a real helper process against a signed folder) ----
+{
+  const reg = await import('../tools/registry.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'espreg3-'));
+  const w = (rel, obj) => { const f = path.join(tmp, 'src', rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(obj)); };
+  w('boards/api_board/board.json', { format: 'espladder-board', id: 'api_board', name: 'API board', pioEnv: 'api_board', chip: 'ESP32', led: 2, pins: [{ pin: 2, caps: 'io' }], reserved: [], pio: { board: 'esp32dev' } });
+  w('boards/api_board/meta.json', { version: '1.0.0', description: 'A board for the endpoint test.', author: 'tester' });
+  const pub = reg.keygen(path.join(tmp, 'k.pem'));
+  const r = reg.loadRegistry(path.join(tmp, 'src'));
+  ok(r.problems.length === 0, `the endpoint test registry is valid: ${JSON.stringify(r.problems)}`);
+  reg.writeBuild(path.join(tmp, 'out'), r.entries, [], fs.readFileSync(path.join(tmp, 'k.pem'), 'utf8'));
+  const run = (port, env) => spawn(process.execPath, [path.join(here, '../helper/serve.js')], { env: { ...process.env, PORT: String(port), ESPLADDER_NO_OPEN: '1', ...env }, stdio: 'ignore' });
+  const up = async (port) => { for (let i = 0; i < 60; i++) { try { if ((await fetch(`http://localhost:${port}/api/env`)).ok) return true; } catch { /* starting */ } await new Promise((x) => setTimeout(x, 100)); } return false; };
+  const on = run(9194, { ESPLADDER_REGISTRY_URL: path.join(tmp, 'out'), ESPLADDER_REGISTRY_PUBKEY: pub });
+  const off = run(9193, { ESPLADDER_REGISTRY_URL: '', ESPLADDER_REGISTRY_PUBKEY: '' });
+  try {
+    ok(await up(9194) && await up(9193), 'both test helpers start');
+    ok((await (await fetch('http://localhost:9194/api/env')).json()).ver >= 11, 'the helper is version 11 or newer, the one with the registry');
+    const l = await (await fetch('http://localhost:9194/api/registry/list')).json();
+    ok(l.entries.length === 1 && l.entries[0].id === 'api_board' && l.entries[0].tier === 'data', 'GET /api/registry/list gives the verified entries');
+    const e = await (await fetch('http://localhost:9194/api/registry/entry?kind=board&id=api_board')).json();
+    ok(e.data && e.data.id === 'api_board' && e.tier === 'data', 'GET /api/registry/entry gives one checked entry');
+    const bad = await fetch('http://localhost:9194/api/registry/entry?kind=board&id=..%2F..%2Fetc');
+    ok(bad.status === 502, 'a path-like id is refused');
+    const none = await fetch('http://localhost:9193/api/registry/list');
+    ok(none.status === 502 && /not set up/.test((await none.json()).error), 'a helper with no registry configured says so instead of failing');
+  } finally { on.kill(); off.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

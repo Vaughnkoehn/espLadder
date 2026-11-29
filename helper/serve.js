@@ -1,5 +1,5 @@
 // Local helper: serves the editor and wraps the PlatformIO CLI. No dependencies.
-// Usage: node helper/serve.js   then open http://localhost:9091
+// Usage: node helper/serve.js   then open http://localhost:9092 (a source copy; the installed app uses 9091)
 // Binds to 127.0.0.1 only. POST requests must come from the same origin.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { espotaSend } from './espota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
 import { checkLibFiles, planLibFiles, folderList, topFolder, MARKER } from '../editor/js/libfiles.js';
+import { listRegistry, fetchEntry, RegistryError } from './registry.mjs';
 import { checkForUpdate, downloadFile, cleanOldDownloads, installKind, appVersion, readSettings, writeSettings, canApply, checkSource, RUN_LINE, DEFAULT_URL } from './update.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,9 +22,21 @@ const LIBDIR = path.join(FIRMWARE, 'lib');
 const DATA = process.env.ESPLADDER_DATA ? path.resolve(process.env.ESPLADDER_DATA) : null;
 const KIND = installKind({ app: ROOT });
 const VERSION = appVersion(ROOT);
-const PORT = +process.env.PORT || 9091;
+// A dev copy (run from the source folder) uses its own port, so it runs beside the installed one (9091). A different port is a
+// different browser origin too, so the two keep separate saved boards and settings.
+const PORT = +process.env.PORT || (KIND === 'dev' ? 9092 : 9091);
 const HOST = '127.0.0.1';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+
+// The highest registry index number seen, kept in the data folder so an old signed index cannot be served again after a restart.
+const registryState = () => {
+  const f = DATA ? path.join(DATA, 'registry-state.json') : null;
+  return {
+    get: () => { let n = 0; try { n = JSON.parse(fs.readFileSync(f, 'utf8')).seq || 0; } catch { /* no file yet */ } return Math.max(n, registryMem); },
+    set: (n) => { registryMem = Math.max(registryMem, n); if (f) try { fs.writeFileSync(f, JSON.stringify({ seq: registryMem })); } catch { /* read only data folder: memory still holds it */ } },
+  };
+};
+let registryMem = 0;
 
 const boards = () => JSON.parse(fs.readFileSync(path.join(EDITOR, 'boards.json'), 'utf8')).boards;
 // built in envs plus the one written from a pasted board definition (the section between BOARD-BEGIN and BOARD-END)
@@ -309,7 +322,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !originOk(req)) return json(res, 403, { error: 'bad origin' });
     if (url.pathname === '/api/env') {
       if (!pio) pio = findPio();
-      return json(res, 200, { helper: true, ver: 10, serial: true, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
+      return json(res, 200, { helper: true, ver: 11, serial: true, pio: pio ? pio.version : null, firmware: FIRMWARE, libdir: LIBDIR, kind: KIND, version: VERSION });
+    }
+    // ---------- shared registry (helper/registry.mjs): read only, everything returned has been signature and hash checked ----------
+    if (url.pathname === '/api/registry/list' || url.pathname === '/api/registry/entry') {
+      try {
+        const o = { state: registryState(), builtinBoards: boards() };
+        if (url.pathname === '/api/registry/list') return json(res, 200, await listRegistry(o));
+        const r = await fetchEntry(url.searchParams.get('kind'), url.searchParams.get('id'), o);
+        return json(res, 200, { entry: r.entry, tier: r.tier, review: r.lint.review, data: r.data });
+      } catch (e) { return json(res, e instanceof RegistryError ? 502 : 500, { error: String(e.message || e) }); }
     }
     // ---------- updates (helper/update.mjs) ----------
     if (url.pathname === '/api/update/info') {

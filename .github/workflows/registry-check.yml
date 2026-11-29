@@ -1,0 +1,17 @@
+name: registry
+on:
+  pull_request:
+    paths: ['registry/**', 'editor/js/reglint.js', 'editor/js/libfiles.js', 'editor/js/libs.js', 'editor/js/boardcheck.js', 'helper/registry.mjs', 'tools/registry.mjs']
+  push:
+    branches: [main]
+    paths: ['registry/**']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node tools/registry.mjs check

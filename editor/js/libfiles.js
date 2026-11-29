@@ -52,6 +52,38 @@ export function checkLibFiles(files) {
   if (folders.length > LIMITS.folders) bad.push(`${folders.length} library folders, the most allowed is ${LIMITS.folders}`);
   for (const f of folders) if (!keys.includes(`${f}/library.json`)) bad.push(`folder ${f} has no ${f}/library.json (PlatformIO needs it to know the library's name and version)`);
   for (const f of folders) if (f === 'src' || f === 'include' || f === 'lib') bad.push(`folder ${f} is a reserved name, give the library its own name`);
+  for (const f of folders) if (typeof files[`${f}/library.json`] === 'string') bad.push(...checkLibraryJson(f, files[`${f}/library.json`]));
+  return bad;
+}
+
+// PlatformIO reads library.json at build time and it can do more than name the library: "build.extraScript" runs a
+// Python script on the computer doing the build, "build.srcFilter" can pull in files from outside the library, and
+// "dependencies" downloads other code nobody looked at. None of those are needed here, so library.json is held to a
+// short list of plain descriptive keys, and the only build settings allowed are -D defines and a few harmless ones.
+const LIBJSON_KEYS = ['name', 'version', 'description', 'keywords', 'authors', 'author', 'repository', 'license', 'homepage', 'frameworks', 'platforms', 'headers', 'build'];
+const BUILD_KEYS = ['flags', 'libLDFMode', 'libCompatMode', 'includeDir', 'srcDir'];
+const SAFE_DEFINE = /^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.\-]+)?$/;
+export function checkLibraryJson(folder, text) {
+  const bad = [];
+  const w = `${folder}/library.json`;
+  let j;
+  try { j = JSON.parse(text); } catch { return [`${w} is not valid JSON`]; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return [`${w} must be a JSON object`];
+  for (const k of Object.keys(j)) if (!LIBJSON_KEYS.includes(k)) bad.push(`${w}: "${k}" is not allowed (a library.json here only describes the library; "dependencies" go in the manifest's deps, and build scripts are never run)`);
+  if (j.build !== undefined) {
+    if (!j.build || typeof j.build !== 'object' || Array.isArray(j.build)) bad.push(`${w}: "build" must be an object`);
+    else {
+      for (const k of Object.keys(j.build)) if (!BUILD_KEYS.includes(k)) bad.push(`${w}: "build.${k}" is not allowed (only ${BUILD_KEYS.join(', ')})`);
+      const fl = j.build.flags;
+      if (fl !== undefined) {
+        const list = Array.isArray(fl) ? fl : typeof fl === 'string' ? fl.split(/\s+/).filter(Boolean) : null;
+        if (!list || list.some((x) => typeof x !== 'string' || !SAFE_DEFINE.test(x))) bad.push(`${w}: "build.flags" may only hold -DNAME or -DNAME=value`);
+      }
+      for (const k of ['includeDir', 'srcDir']) if (j.build[k] !== undefined && (typeof j.build[k] !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_\-]*(\/[A-Za-z0-9_][A-Za-z0-9_\-]*)*$/.test(j.build[k]))) bad.push(`${w}: "build.${k}" must be a plain folder inside the library`);
+      if (j.build.libLDFMode !== undefined && !['off', 'chain', 'deep', 'chain+', 'deep+'].includes(j.build.libLDFMode)) bad.push(`${w}: "build.libLDFMode" is not a PlatformIO mode`);
+      if (j.build.libCompatMode !== undefined && !['off', 'soft', 'strict'].includes(j.build.libCompatMode)) bad.push(`${w}: "build.libCompatMode" is not a PlatformIO mode`);
+    }
+  }
   return bad;
 }
 
