@@ -15,7 +15,7 @@ export const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('h
 
 // entries: [{ name, sha, size }]. Returns { manifest, missing } where missing lists the kinds with no file.
 export function latestManifest({ version, base, entries, date = new Date() }) {
-  const b = String(base || `https://github.com/Vaughnkoehn/espLadder/releases/download/v${version}`).replace(/\/+$/, '');
+  const b = String(base || `https://github.com/espLadder/espLadder/releases/download/v${version}`).replace(/\/+$/, '');
   const files = {};
   for (const e of entries) {
     const hit = KEYS.find(([re]) => re.test(e.name));
@@ -23,7 +23,7 @@ export function latestManifest({ version, base, entries, date = new Date() }) {
   }
   const manifest = {
     product: 'espLadder', version, released: date.toISOString().slice(0, 10),
-    notes: '', notesUrl: `https://github.com/Vaughnkoehn/espLadder/releases/tag/v${version}`, files,
+    notes: '', notesUrl: `https://github.com/espLadder/espLadder/releases/tag/v${version}`, files,
   };
   return { manifest, missing: ALL_KEYS.filter((k) => !files[k]) };
 }

@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export const DEFAULT_URL = 'https://github.com/Vaughnkoehn/espLadder/releases/latest/download/latest.json';
+export const DEFAULT_URL = 'https://github.com/espLadder/espLadder/releases/latest/download/latest.json';
 export const MAX_BYTES = 250_000_000;        // a sane ceiling; the Windows setup is about 24 MB
 export const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
 // The line the helper prints on stdout for the tray program to act on. The tray owns the job object that holds

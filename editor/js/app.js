@@ -9,6 +9,7 @@ import { BOARD, BOARD_EDITOR_FW } from './model.js';
 import { boardCopy, packProject, unpackProject, storedState, PROJECT_FW } from './projstore.js';
 import { createLibView } from './libview.js';
 import { checkBoard } from './boardcheck.js';
+import { openBrowse } from './browse.js';
 import { helperEditorBundle, helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, libReveal, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
 import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
@@ -3189,6 +3190,9 @@ async function apAct(a) {
   }
   const nt = readNetFields();
   if (a === 'netusb') {   // only the WiFi login goes over the cable, so the hotspot and address boxes are not checked
+    // The USB line always replaces the stored password, so an empty box would turn the board's WiFi into an open network.
+    // (The network Send treats the same state as "keep what the board has"; here there is nothing to keep it with.)
+    if (!nt.wpass && nt.wpassFor && nt.wpassFor === nt.wssid) return say('Type the WiFi password again. Over USB it replaces the one on the board, and the project copy from the board does not hold it.');
     const rt = topRoute();
     if (!helper) helper = await helperEnv();
     const r = await sendWifiOverUsb(nt.wssid, nt.wpass, say, 20000, helper, rt.startsWith('wifi:') || rt.startsWith('aota:') ? '' : rt);
@@ -3340,6 +3344,50 @@ async function libEnvOk() {
 }
 const pioEnv = () => board().pioEnv;
 
+// Adds a library from a manifest object (a paste, or one from the shared registry): checked, then added to the project.
+function addManifest(m) {
+  const bad = checkManifest(m);
+  if (bad.length) throw new Error(bad.slice(0, 6).join('; ') + (bad.length > 6 ? `; and ${bad.length - 6} more` : ''));
+  m.settings = m.settings || []; m.include = m.include || []; m.deps = m.deps || [];
+  if (BUILTIN[m.id]) throw new Error('That id is built in');
+  addInstance(m);
+  return m;
+}
+
+// ---------- shared registry (browse.js) ----------
+// A board from the registry goes where a pasted one goes: checked again here, kept on this computer and in the project.
+function installSharedBoard(board) {
+  const { custom: _c, ...def } = board;
+  const r = checkBoard(def, boards);
+  if (r.errors.length) { toast('That board did not pass the check: ' + r.errors[0]); return false; }
+  const drop = (b) => b.id !== r.board.id;
+  const mine = savedBoards().filter(drop); mine.push(def);
+  try { localStorage.setItem(BOARDS_KEY, JSON.stringify(mine)); } catch { /* storage may be blocked, the project keeps its own copy */ }
+  snap();
+  project.customBoards = (project.customBoards || []).filter(drop); project.customBoards.push(def);
+  project.board = r.board.id;
+  changed(); toast(`Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
+  return true;
+}
+async function installSharedLibrary(man) {
+  let added;
+  try { added = addManifest(man); } catch (err) { toast('Library: ' + err.message); return false; }
+  await installLibFiles(added);
+  return true;
+}
+function browseShared(kind, back) {
+  openBrowse(kind, {
+    m: $('#fwModal'), esc, toast, back,
+    ask: (title, text, ok) => askDialog({ title, text, ok, wide: true }),
+    hasHelper: () => !!helper,
+    have: () => ({
+      board: new Set([...savedBoards(), ...(project.customBoards || [])].map((b) => b && b.id)),
+      library: new Set(Object.keys(project.manifests || {})),
+    }),
+    install: (k, data) => (k === 'board' ? installSharedBoard(data) : installSharedLibrary(data)),
+  });
+}
+
 function addInstance(man, settings) {
   snap();
   project.manifests = project.manifests || {};
@@ -3476,31 +3524,40 @@ function openUpdatePopup() {
     else { say('<p class="warn">The update did not finish. The reason is in the log below.</p>'); $('#upGo').disabled = false; $('#upCheck').disabled = false; $('#upAuto').disabled = false; }
   };
 }
-function openAddBoard() {
+// editId: the id of a custom board to edit (its definition fills the box); without it the box is empty and a pasted board is added.
+function openAddBoard(editId) {
   const m = $('#fwModal');
-  m.innerHTML = `<div class="dlbox" style="max-width:640px;width:92vw"><h3>Add a board</h3>
-    <p class="muted small">Ask your AI to write a board definition with the espladder-board-definition skill (give it the board's name or a link to its pinout), then paste the result here. <a href="#" id="abSkill">Need the skill?</a></p>
-    <textarea id="abText" spellcheck="false" placeholder='{ "format": "espladder-board", ... }' style="width:100%;height:230px;font:12px ui-monospace,Menlo,Consolas,monospace"></textarea>
+  const old = editId ? allBoards().find((b) => b.id === editId && b.custom) : null;
+  if (editId && !old) return toast('Only boards you added can be edited. The built in boards are fixed.');
+  const { custom: _c, ...oldDef } = old || {};
+  m.innerHTML = `<div class="dlbox" style="max-width:640px;width:92vw"><h3>${old ? 'Edit board: ' + esc(old.name) : 'Add a board'}</h3>
+    <p class="muted small">${old ? 'This is the definition of the board. Change what you need (pins, LED pin, name, PlatformIO settings) and press Save. The definition is kept on this computer and inside the project file.' : 'Ask your AI to write a board definition with the espladder-board-definition skill (give it the board\'s name or a link to its pinout), then paste the result here.'} <a href="#" id="abSkill">Need the skill?</a></p>
+    <textarea id="abText" spellcheck="false" placeholder='{ "format": "espladder-board", ... }' style="width:100%;height:${old ? 340 : 230}px;font:12px ui-monospace,Menlo,Consolas,monospace"></textarea>
     <div id="abErr" class="small" style="color:var(--bad);white-space:pre-wrap;margin-top:6px"></div>
-    <div class="row"><button class="primary" id="abAdd">Add board</button><button id="abClose">Close</button></div></div>`;
+    <div class="row"><button class="primary" id="abAdd">${old ? 'Save board' : 'Add board'}</button>${old ? '' : '<button id="abBrowse" title="Boards other people have shared, ready to add">Browse shared boards...</button>'}<button id="abClose">Close</button></div></div>`;
+  if (old) $('#abText').value = JSON.stringify(oldDef, null, 2);
   m.classList.remove('hidden');
   const close = () => { m.classList.add('hidden'); m.innerHTML = ''; m.onmousedown = null; document.removeEventListener('keydown', key, true); };
   const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } };
   document.addEventListener('keydown', key, true);
   m.onmousedown = (e) => { if (e.target === m && !$('#abText').value.trim()) close(); };  // pasted AI output is not thrown away by a stray click
   $('#abClose').onclick = close;
+  if ($('#abBrowse')) $('#abBrowse').onclick = async () => { helper = helper || await helperEnv(); close(); browseShared('board', () => openAddBoard()); };
   $('#abSkill').onclick = (e) => { e.preventDefault(); close(); openSkillPopup('espladder-board-definition'); };
   $('#abAdd').onclick = () => {
     let def;
     try { def = JSON.parse($('#abText').value.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); } catch (er) { $('#abErr').textContent = `That is not valid JSON: ${er.message}`; return; }
     const r = checkBoard(def, boards);
     if (r.errors.length) { $('#abErr').textContent = r.errors.map((x) => '- ' + x).join('\n'); return; }
-    const mine = savedBoards().filter((b) => b.id !== r.board.id); mine.push(def);
+    // changing the id of a board must not land on another board of yours
+    if (old && r.board.id !== old.id && allBoards().some((b) => b.id === r.board.id)) { $('#abErr').textContent = `- "id" ${r.board.id} is already one of your boards, pick another`; return; }
+    const drop = (b) => b.id !== r.board.id && !(old && b.id === old.id);
+    const mine = savedBoards().filter(drop); mine.push(def);
     try { localStorage.setItem(BOARDS_KEY, JSON.stringify(mine)); } catch { /* storage may be blocked, the project keeps its own copy */ }
     snap();
-    project.customBoards = (project.customBoards || []).filter((b) => b.id !== r.board.id); project.customBoards.push(def);
+    project.customBoards = (project.customBoards || []).filter(drop); project.customBoards.push(def);
     project.board = r.board.id;
-    close(); changed(); toast(`Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
+    close(); changed(); toast(old ? `Saved ${r.board.name}. Check the pin assignments in Controller Tags.` : `Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
   };
   $('#abText').focus();
 }
@@ -3527,7 +3584,7 @@ function openAddLibrary() {
     }).join('') + `<tr><td><b>Your own library</b><div class="muted small">Arduino or PlatformIO</div></td><td class="small">Ask your AI to write a manifest with the espladder-library-manifest skill, then paste it here.</td><td class="r"><button data-al="__paste">Paste a manifest...</button><button data-al="__skill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button></td></tr>`;
   };
   m.innerHTML = `<div class="dlbox" style="max-width:720px;width:92vw"><h3>Add a library</h3>
-    <div class="row"><input id="alSearch" placeholder="Search libraries" spellcheck="false" autocomplete="off" style="width:100%"></div>
+    <div class="row"><input id="alSearch" placeholder="Search libraries" spellcheck="false" autocomplete="off" style="flex:1"><button id="alBrowse" title="Libraries other people have shared, ready to add">Browse shared libraries...</button></div>
     <div style="max-height:52vh;overflow:auto"><table class="libtab" style="width:100%"><tr><th>Library</th><th>What it does</th><th></th></tr><tbody id="alRows"></tbody></table></div>
     <div class="row"><button id="alClose">Close</button></div></div>`;
   m.classList.remove('hidden');
@@ -3537,6 +3594,7 @@ function openAddLibrary() {
   document.addEventListener('keydown', key, true);
   m.onmousedown = (e) => { if (e.target === m) close(); };
   $('#alClose').onclick = close;
+  $('#alBrowse').onclick = async () => { helper = helper || await helperEnv(); close(); browseShared('library', () => openAddLibrary()); };
   $('#alSearch').addEventListener('input', (e) => draw(e.target.value));
   $('#alSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#alRows button.primary[data-al]')?.click(); } });  // Enter adds the first match
   m.onclick = (e) => {
@@ -3590,15 +3648,7 @@ async function onLibsClick(e) {
   else if (a === 'libopen') { try { await libReveal(); } catch (err) { fail('Could not open the folder: ' + err.message); } }
   else if (a === 'manok') {
     let added = null;
-    try {
-      const m = JSON.parse($('#manText').value);
-      const bad = checkManifest(m);
-      if (bad.length) throw new Error(bad.slice(0, 6).join('; ') + (bad.length > 6 ? `; and ${bad.length - 6} more` : ''));
-      m.settings = m.settings || []; m.include = m.include || []; m.deps = m.deps || [];
-      if (BUILTIN[m.id]) throw new Error('That id is built in');
-      addInstance(m);
-      added = m;
-    } catch (err) { toast('Manifest: ' + err.message); }
+    try { added = addManifest(JSON.parse($('#manText').value)); } catch (err) { toast('Manifest: ' + err.message); }
     if (added) await installLibFiles(added);
   }
 }
@@ -3695,6 +3745,7 @@ function syncTop() {
   $('#projName').textContent = (project.name || 'New project') + (project.recovered ? ' (recovered)' : '');
   renderRecBanner();
   $('#boardSel').innerHTML = allBoards().map((b) => `<option value="${b.id}" ${b.id === project.board ? 'selected' : ''}>${esc(b.name)}</option>`).join('');
+  $('#btnEditBoard').disabled = !board().custom;
   $('#modeSeg').value = mode;
   document.body.dataset.tab = tab;
   renderProgBar();
@@ -4607,7 +4658,8 @@ async function init() {
   initMenuBar();
   $('#recBanner').addEventListener('click', (e) => { if (e.target.closest('#recOk')) { snap(); delete project.recovered; persist(); renderAll(); } });
   $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check the pin assignments in Controller Tags.'); });
-  $('#btnAddBoard').addEventListener('click', openAddBoard);
+  $('#btnAddBoard').addEventListener('click', () => openAddBoard());
+  $('#btnEditBoard').addEventListener('click', () => openAddBoard(project.board));
   $('#btnBoardSkill').addEventListener('click', () => openSkillPopup('espladder-board-definition'));
   $('#modeSeg').addEventListener('change', (e) => setMode(e.target.value));
   $('#side').addEventListener('click', (e) => {
@@ -4895,6 +4947,16 @@ async function init() {
     } else if (k === 'delete' || k === 'backspace') { e.preventDefault(); deleteSelected(); }
     else if (k === 'arrowleft') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, -1); else moveSlot(-1); }
     else if (k === 'arrowright') { e.preventDefault(); if (e.altKey && sel?.kind === 'el') nudge(sel.path, 1); else moveSlot(1); }
+  });
+
+  // A copy run from the source folder says so. The badge is made here, only when the helper reports kind "dev", so no
+  // installed copy (which has VERSION.json beside it) can show it and there is nothing to strip out of a release.
+  helperEnv().then((e) => {
+    if (!e || e.kind !== 'dev') return;
+    document.title = 'DEV ' + document.title;
+    const b = document.createElement('span');
+    b.className = 'devbadge'; b.textContent = 'DEV'; b.title = 'Running from the source folder (port ' + location.port + '), not the installed espLadder';
+    $('#projName').before(b);
   });
 
   let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(refreshRungs, 120); });
