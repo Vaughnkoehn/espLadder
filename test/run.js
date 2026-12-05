@@ -2156,5 +2156,19 @@ function crossCheck(name, proj, vectors, hooks) {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// ---- About box for a library ----
+{
+  const { aboutLib, BUILTIN: B } = await import('../editor/js/libs.js');
+  const pa = aboutLib(B.pulse);
+  ok(pa.id === 'pulse' && pa.builtin && /Built in/.test(pa.version) && !/built in/i.test(pa.name), 'about: a built in library says so and shows its id');
+  const reg1 = aboutLib({ id: 'ioexp', name: 'IO expander', version: '1.2.0' });
+  ok(reg1.id === 'ioexp' && reg1.version === '1.2.0' && !reg1.builtin, 'about: a registry library shows its version');
+  ok(aboutLib({ id: 'mine', name: 'Mine' }).version === 'Not stated', 'about: a pasted manifest without a version says not stated');
+  const { requiresSnippet } = await import('../editor/js/libs.js');
+  ok(requiresSnippet({ id: 'ioexp', name: 'x', version: '1.2.0' }) === '{ "id": "ioexp", "version": "1.2.0" }', 'copy: an id and its version make a requires entry');
+  ok(requiresSnippet({ id: 'mine', name: 'x' }) === '"mine"' && requiresSnippet(B.pulse) === '"pulse"', 'copy: no stated version, or a built in library, copies just the id');
+  ok(checkBoard({ format: 'espladder-board', id: 'snip_board', name: 'Snip', pioEnv: 'snip_board', chip: 'ESP32', led: 2, pins: [{ pin: 2, caps: 'io' }], reserved: [], pio: { board: 'esp32dev' }, requires: [JSON.parse(requiresSnippet({ id: 'ioexp', name: 'x', version: '1.2.0' }))] }, []).errors.length === 0, 'copy: what the button copies is accepted by the board check');
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

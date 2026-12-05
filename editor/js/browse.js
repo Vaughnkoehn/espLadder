@@ -81,7 +81,7 @@ export function openBrowse(kind, h) {
           const ok = await h.ask(`${e.name} includes custom code`, `This ${noun} carries C++ that will be built into your firmware and run on your board.\n\nIt is signed by the registry owner and matches what was published, but read what it does before you rely on it.${why ? `\n\nFlagged for a closer look:\n${why}` : ''}`, 'Add anyway');
           if (!ok) { b.disabled = false; b.textContent = was; return; }
         }
-        const added = await h.install(kind, r.data);
+        const added = await h.install(kind, r.data, r.entry);
         if (added && kind === 'board') return close(false);
         draw();
       } catch (err) { b.disabled = false; b.textContent = was; const f = friendlyError(err); h.toast(`${f.title}. ${f.body}`); }
