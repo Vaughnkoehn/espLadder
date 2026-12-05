@@ -17,7 +17,7 @@ import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
 import { PulseSim, ioxScale } from './ioext.js';
 import { SKILLS } from './skilltext.js';
-import { OLED_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest, aboutLib } from './libs.js';
+import { OLED_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest, aboutLib, requiresSnippet } from './libs.js';
 import { generateGlue } from './libgen.js';
 import { libFilesSummary } from './libfiles.js';
 import { updateInfo, updateCheck, updateApply, setAutoCheck, setUpdateSource, updateMenuLabel, MANUAL as UPD_MANUAL } from './update.js';
@@ -3677,8 +3677,8 @@ function openAddLibrary() {
 function libAbout(man) {
   if (!man) return;
   const a = aboutLib(man);
-  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nThe ID is what a board's definition uses to ask for this library.`, ok: 'OK', cancel: '',
-    extra: { label: 'Copy ID', done: 'Copied', run: async () => { try { await navigator.clipboard.writeText(a.id); return true; } catch { return false; } } } });
+  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nA board's definition uses the ID to ask for this library, and the version as the oldest one it accepts. Copy ID and version gives you both, ready to paste.`, ok: 'OK', cancel: '',
+    extra: { label: 'Copy ID and version', done: 'Copied', run: async () => { try { await navigator.clipboard.writeText(requiresSnippet(man)); return true; } catch { return false; } } } });
 }
 function libOpenPage(i) { tab = 'libview'; libViewIx = i; renderAll(); }
 function libShowManifest(i) {

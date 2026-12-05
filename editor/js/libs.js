@@ -159,6 +159,13 @@ export function aboutLib(man) {
   const version = builtin ? 'Built in, comes with espLadder' : (typeof man.version === 'string' && man.version) ? man.version : 'Not stated';
   return { name: manName(man), id: man.id, version, builtin };
 }
+// The text the About box copies: a ready-to-paste entry for a board's "requires" list. The version is the minimum the board asks for,
+// so it is left out for a built in library and for one with no stated version (a board then accepts any).
+export function requiresSnippet(man) {
+  const a = aboutLib(man);
+  const v = !a.builtin && /^\d+(\.\d+){0,2}$/.test(String(man.version || '')) ? man.version : null;
+  return v ? `{ "id": "${a.id}", "version": "${v}" }` : `"${a.id}"`;
+}
 export const manName = (man) => String((man && man.name) || '').replace(/ \(built in\)$/, '').replace(/, built in\)$/, ')');
 
 export function manifestHash(man) {
