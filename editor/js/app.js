@@ -3425,7 +3425,7 @@ function installSharedBoard(board) {
   project.customBoards = (project.customBoards || []).filter(drop); project.customBoards.push(def);
   project.board = r.board.id;
   changed(); toast(`Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
-  offerRequires(board());
+  offerRequires(r.board);   // not board(): this function's own parameter is called board
   return true;
 }
 async function installSharedLibrary(man) {
