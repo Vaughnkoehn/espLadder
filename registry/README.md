@@ -33,11 +33,16 @@ The real controls are that **a person reads every library before it is merged**,
 
 ## Publishing
 Only the holder of the signing key can publish; the app trusts nothing else.
+Make the key once, and paste the printed public half into `REGISTRY_PUBKEY` in `helper/registry.mjs`:
 ```
-node tools/registry.mjs keygen --out ~/espladder-registry-key.pem     # once; paste the printed public key into helper/registry.mjs
-node tools/registry.mjs build --out dist/registry --key ~/espladder-registry-key.pem --against <the index.json published now>
+node tools/registry.mjs keygen --out ~/espladder-registry-key.pem
 ```
-Upload the contents of `dist/registry` to the address in `REGISTRY_BASE` (`helper/registry.mjs`). Keep the private key off GitHub and out of CI, and back it up: if it is lost, every installed app has to be updated with a new key.
+To publish, merge the entries to `main` first, then on `main` with the latest pulled:
+```
+node tools/publish-registry.mjs --dry-run     # signs and checks everything, shows what would change, pushes nothing
+node tools/publish-registry.mjs               # the same, then asks before pushing to the gh-pages branch
+```
+The script refuses to run unless this folder matches `origin/main` exactly, so what is signed is what was reviewed. It checks the new index against the one that is live (a published version never changes, versions never go backwards), checks the signature against the public key the app carries, and only ever adds a commit to `gh-pages`. GitHub Pages serves that branch at `REGISTRY_BASE`. Keep the private key off GitHub and out of CI, and back it up: if it is lost, every installed app has to be updated with a new key.
 
 ## Pulling a bad entry
 Add it to `revoked.json` (`[{ "kind": "library", "id": "x", "version": "1.0.0", "reason": "..." }]`, version optional) and publish again. Apps stop listing it, refuse to install it, and can warn that an installed one was withdrawn. Each build has a higher index number than the last, and apps refuse to go backwards, so an old copy of the index can't bring it back.
