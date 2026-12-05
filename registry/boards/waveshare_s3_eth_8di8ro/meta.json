@@ -1,0 +1,1 @@
+{ "version": "1.0.0", "description": "Waveshare ESP32-S3 board with Ethernet, 8 opto inputs and 8 relays. Relays need a TCA9554 library.", "author": "espLadder", "tags": ["s3", "ethernet", "relay"] }

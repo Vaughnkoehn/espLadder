@@ -4645,7 +4645,7 @@ async function init() {
   boards = window.__BOARDS__ || (await (await fetch('boards.json')).json()).boards;
   try { project = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch { project = null; }
   const hadSaved = !!project && project.format === 'esp32-ladder';
-  if (!project || project.format !== 'esp32-ladder') project = newProject(boards[0]);
+  if (!project || project.format !== 'esp32-ladder') project = emptyProject(boards[0]);
   else adopt(project);
   if (!allBoards().some((b) => b.id === project.board)) project.board = boards[0].id;
   setBeforeBuild(async () => { const b = board(); if (b.custom) await boardApply(b); });

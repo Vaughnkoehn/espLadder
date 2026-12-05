@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
+import { newProject, emptyProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
 import { espotaSend } from '../helper/espota.js';
 import { startMockOta } from './mock_arduinoota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
@@ -824,6 +824,16 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(checkBoard(good.board, bl).errors.length === 0, 'a cleaned board passes the check again (the build hook sends it to the helper)');
   const cb = good.board, pj = newProject(cb);
   ok(compileProject(pj, cb).ok, 'example project compiles on a pasted board');
+  // no plain LED: "led" can be left out, and the header then has no LED_PIN
+  const noLed = JSON.parse(JSON.stringify(def)); delete noLed.led; delete noLed.stopPin;
+  const nl = checkBoard(noLed, bl);
+  ok(nl.errors.length === 0 && !('led' in nl.board), 'a board with no LED is accepted and keeps no led');
+  ok(!/LED_PIN/.test(boardHeader(nl.board)), 'a board with no LED has no LED_PIN in its header');
+  ok(checkBoard(nl.board, bl).errors.length === 0, 'a cleaned board with no LED passes the check again');
+  ok(checkBoard({ ...noLed, led: 99 }, bl).errors.length > 0, 'a bad led value is still refused');
+  const ep = emptyProject(nl.board);
+  ok(ep.tags.length === 0 && ep.programs[0].rungs.length === 1 && ep.programs[0].rungs[0].elements.length === 0 && ep.board === nl.board.id, 'a new project is blank, even on a board with no LED');
+  ok(compileProject(ep, nl.board).ok, 'a blank project compiles on a board with no LED');
 }
 {
   const hb = new Uint8Array(32);

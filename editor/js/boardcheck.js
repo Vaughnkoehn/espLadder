@@ -1,7 +1,8 @@
 // Board definitions pasted from an AI (skill espladder-board-definition). Shared by the editor and the helper.
 // Format (JSON):
 // { "format": "espladder-board", "id": "my_board", "name": "My board (ESP32-S3)", "pioEnv": "my_board", "chip": "ESP32-S3",
-//   "led": 2, "startPin": 0, "stopPin": 4,              // led is needed; start and stop pins are optional (example project)
+//   "led": 2,                                           // optional: the pin of a plain on-board LED, if there is one
+//   "startPin": 0, "stopPin": 4,                         // no longer used (they were for the old example project); older definitions still load
 //   "oled": null  or  { "sda": 17, "scl": 18, "rst": 21, "vext": 36 },   // vext optional (LOW powers the screen)
 //   "pins": [ { "pin": 0, "caps": "io", "warn": "BOOT button" }, { "pin": 34, "caps": "i" } ],   // caps io = input or output, i = input only
 //   "reserved": [ { "pin": 6, "why": "Flash" } ],
@@ -25,7 +26,7 @@ export function checkBoard(def, builtin = []) {
     if (b.id === def.id) e(`"id" ${def.id} is already a built in board, pick another`);
     if (b.pioEnv === def.pioEnv) e(`"pioEnv" ${def.pioEnv} is already a built in board, pick another`);
   }
-  if (!isPin(def.led)) e('"led" must be a GPIO number (the pin the example Motor output uses)');
+  if (def.led !== undefined && !isPin(def.led)) e('"led" must be a GPIO number, or left out when the board has no plain LED');
   for (const k of ['startPin', 'stopPin']) if (def[k] !== undefined && !isPin(def[k])) e(`"${k}" must be a GPIO number`);
   if (def.oled !== null && def.oled !== undefined) {
     const o = def.oled;
@@ -49,7 +50,7 @@ export function checkBoard(def, builtin = []) {
     if (!p || !isPin(p.pin) || typeof p.why !== 'string' || p.why.length > 80) return e(`reserved[${i}] needs "pin" and a short "why"`);
     if (seen.has(p.pin)) e(`pin ${p.pin} is both usable and reserved`);
   });
-  if (Array.isArray(def.pins) && isPin(def.led) && !def.pins.some((p) => p.pin === def.led)) e(`"led" pin ${def.led} is not in "pins"`);
+  if (Array.isArray(def.pins) && def.led !== undefined && isPin(def.led) && !def.pins.some((p) => p.pin === def.led)) e(`"led" pin ${def.led} is not in "pins"`);
   const pio = def.pio;
   if (!pio || typeof pio !== 'object') e('"pio" is missing');
   else {
@@ -60,7 +61,8 @@ export function checkBoard(def, builtin = []) {
   if (errors.length) return { errors };
   const board = {
     format: 'espladder-board', // keeps the cleaned board valid when it is checked again (the build hook sends it to the helper)
-    id: def.id, name: def.name.trim(), pioEnv: def.pioEnv, chip: def.chip, led: def.led,
+    id: def.id, name: def.name.trim(), pioEnv: def.pioEnv, chip: def.chip,
+    ...(def.led !== undefined ? { led: def.led } : {}),
     ...(def.startPin !== undefined ? { startPin: def.startPin } : {}), ...(def.stopPin !== undefined ? { stopPin: def.stopPin } : {}),
     oled: def.oled || null,
     pins: def.pins.map((p) => ({ pin: p.pin, caps: p.caps, ...(p.warn ? { warn: p.warn } : {}) })),
@@ -79,8 +81,7 @@ export function boardHeader(b) {
 #define BOARD_ID "${b.id}"
 #define BOARD_CHIP "${b.chip}"
 #define BOARD_HAS_OLED ${o ? 1 : 0}
-${o ? `#define OLED_SDA ${o.sda}\n#define OLED_SCL ${o.scl}\n#define OLED_RST ${o.rst}\n${o.vext !== undefined ? `#define VEXT_PIN ${o.vext}\n` : ''}` : ''}#define LED_PIN ${b.led}
-`;
+${o ? `#define OLED_SDA ${o.sda}\n#define OLED_SCL ${o.scl}\n#define OLED_RST ${o.rst}\n${o.vext !== undefined ? `#define VEXT_PIN ${o.vext}\n` : ''}` : ''}${b.led !== undefined ? `#define LED_PIN ${b.led}\n` : ''}`;
 }
 
 // The platformio.ini section between BOARD-BEGIN and BOARD-END
