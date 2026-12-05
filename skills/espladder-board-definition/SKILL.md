@@ -11,7 +11,8 @@ Use this when the user wants to program a new ESP32 board with espLadder (a ladd
 
 1. Identify the exact board and module (for example ESP32-S3-WROOM-1 N16R8, LOLIN S3 Mini, XIAO ESP32C3). If it is unclear, ask one short question. Use the manufacturer pinout page or the PlatformIO board page when you can look them up. Do not guess pins from memory when a source is available, and say so when you had to.
 2. Find the PlatformIO board id (the `board =` value, for example `esp32dev`, `esp32-s3-devkitc-1`, `lolin_s3_mini`, `seeed_xiao_esp32c3`). Check it exists in the PlatformIO registry.
-3. Fill in the format below.
+3. Check whether the board needs a library. Some boards have hardware that is not on plain GPIOs, for example relays or inputs behind an I2C expander (TCA9554, PCF8574, MCP23017). The board format only lists GPIOs, so that hardware does not show up in it. If the board's documentation shows something like this, ask the user BEFORE writing the JSON, in one short message: say what the board has and ask whether an espLadder library for it is available. Offer two ways forward: they give you the library id (they can find it in Add library > Browse), or you leave `requires` out and tell them in your reply which library they will need to add themselves. Never guess a library id.
+4. Fill in the format below.
 
 ## Format
 
@@ -40,6 +41,12 @@ Use this when the user wants to program a new ESP32 board with espLadder (a ladd
 }
 ```
 
+Optional, only when the user has given you a library id (see step 3):
+
+```json
+"requires": ["tca9554"]
+```
+
 ## Rules the app enforces (it rejects anything else)
 
 - `format` is exactly `espladder-board`.
@@ -49,6 +56,7 @@ Use this when the user wants to program a new ESP32 board with espLadder (a ladd
 - Do not write `startPin` or `stopPin`. They were for an old example project and nothing uses them now.
 - `oled` is `null` when there is no built in screen. Otherwise `{ "sda": n, "scl": n, "rst": n }` for an SSD1306 128x64 on I2C, plus `"vext": n` if a pin must be driven LOW to power it. Only add an oled when the board really has one.
 - `pins` lists every GPIO the user may use as an input or output. `caps` is `io` (input or output) or `i` (input only, like ESP32 GPIO 34 to 39). Put short `warn` text (80 characters at most) on boot strapping pins, buttons, LEDs and anything needing care. Leave out pins used for flash, PSRAM, USB and UART0 and list those in `reserved` instead, each with a short `why`. A pin must not be in both lists.
+- `requires` is optional: a list of library ids (at most 8) the board needs, each either a plain id string or `{ "id": "tca9554", "version": "1.0.0", "settings": { "address": 32 } }`. `version` is a minimum ("1.0.0 or newer"). `settings` are default values for the library instance and must be numbers. Use an object only when the board's documentation gives you the setting values (for example the expander's I2C address). Only use an id the user gave you. When the app loads the board it offers to add these libraries, and the board still works if they are not available. Also reserve any pins the library uses (for example the I2C pins) in `reserved` or leave them out of `pins`.
 - `pio.board` is the PlatformIO board id. `pio.flags` takes only `-DNAME` or `-DNAME=value` (letters, digits, underscore, dot, dash). Use it for things like `-DARDUINO_USB_CDC_ON_BOOT=1` when the board uses its native USB for serial. `pio.extra` takes only lines starting with `board_`, `upload_` or `monitor_`, written `key = value` (for example `board_build.partitions = default_8MB.csv`, `board_upload.flash_size = 8MB`, `upload_speed = 460800`). Never add lib_deps, build scripts, URLs or shell text.
 
 ## Chip notes

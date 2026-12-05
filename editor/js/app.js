@@ -10,6 +10,8 @@ import { boardCopy, packProject, unpackProject, storedState, PROJECT_FW } from '
 import { createLibView } from './libview.js';
 import { checkBoard } from './boardcheck.js';
 import { openBrowse } from './browse.js';
+import { registryList, registryEntry } from './regclient.js';
+import { unmetRequires, planRequires, requiredSettings } from './requires.js';
 import { helperEditorBundle, helperStream, helperEnv, helperDiscover, helperPorts, helperRun, libApply, libReveal, boardApply, setBeforeBuild, exportBin, exportBinFile } from './helper.js';
 import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
@@ -3345,13 +3347,69 @@ async function libEnvOk() {
 const pioEnv = () => board().pioEnv;
 
 // Adds a library from a manifest object (a paste, or one from the shared registry): checked, then added to the project.
-function addManifest(m) {
+function addManifest(m, settings) {
   const bad = checkManifest(m);
   if (bad.length) throw new Error(bad.slice(0, 6).join('; ') + (bad.length > 6 ? `; and ${bad.length - 6} more` : ''));
   m.settings = m.settings || []; m.include = m.include || []; m.deps = m.deps || [];
   if (BUILTIN[m.id]) throw new Error('That id is built in');
-  addInstance(m);
+  addInstance(m, settings);
   return m;
+}
+
+// ---------- libraries a board requires (boardcheck.js "requires") ----------
+// After a board is loaded the editor offers the libraries it asks for. The board is never held back by this: if a library
+// can't be added the user is told once and can dismiss it. Declining is remembered in the project (dismissedRequires), so
+// opening the same project again does not ask again. Picking the board again from the dropdown does ask again.
+// deliberate: the user just picked the board. false: a project was opened, or the board came from a device.
+let requiresBusy = false;
+async function offerRequires(b, { deliberate = true } = {}) {
+  if (requiresBusy || !b) return;
+  const unmet = unmetRequires(project, b);
+  if (!unmet.length) return;
+  if (!deliberate && (project.dismissedRequires || []).includes(b.id)) return;
+  requiresBusy = true;
+  try {
+    let reg = null;
+    if (unmet.some((r) => !BUILTIN[r.id])) {
+      helper = helper || await helperEnv();
+      if (helper) { try { const r = await registryList(); reg = { list: r.entries.filter((e) => e.kind === 'library'), revoked: (r.revoked || []).filter((x) => x.kind === 'library') }; } catch { reg = null; } }
+    }
+    const plan = planRequires(unmet, reg);
+    // fetch what will be added, so the user sees any custom code warning before saying yes (a board can't skip the library review)
+    const ready = [];
+    for (const p of plan.add) {
+      if (p.source === 'builtin') { ready.push({ ...p, man: BUILTIN[p.req.id], name: manName(BUILTIN[p.req.id]) }); continue; }
+      try { const r = await registryEntry('library', p.req.id); ready.push({ ...p, man: r.data, name: r.data.name, code: r.tier === 'source' || (r.review && r.review.length), review: r.review || [] }); }
+      catch { plan.missing.push({ req: p.req, why: 'it could not be fetched from the shared library' }); }
+    }
+    const lines = [];
+    if (ready.length) {
+      lines.push(`${b.name} needs ${ready.length === 1 ? 'this library' : 'these libraries'}:`);
+      for (const r of ready) lines.push(`  - ${r.name}${r.code ? ' (includes custom code)' : ''}`);
+      const flagged = ready.filter((r) => r.code);
+      if (flagged.length) {
+        lines.push('', 'Custom code is built into your firmware and runs on your board. It is signed by the registry owner and matches what was published, but read what it does before you rely on it.');
+        for (const r of flagged) for (const x of r.review.slice(0, 5)) lines.push(`  - ${r.name}: ${x}`);
+      }
+    }
+    if (plan.missing.length) {
+      if (lines.length) lines.push('');
+      lines.push(ready.length ? 'Could not add:' : `${b.name} needs ${plan.missing.length === 1 ? 'a library' : 'libraries'} that could not be added:`);
+      for (const m of plan.missing) lines.push(`  - ${m.req.id}: ${m.why}`);
+      lines.push('', 'The board still works. Add the missing library from Libraries when it is available.');
+    }
+    const remember = () => { project.dismissedRequires = [...new Set([...(project.dismissedRequires || []), b.id])]; persist(); };
+    if (!ready.length) { await askDialog({ title: `${b.name} needs more`, text: lines.join('\n'), ok: 'OK', cancel: '', wide: true }); remember(); return; }
+    const yes = await askDialog({ title: `${b.name} needs libraries`, text: lines.join('\n'), ok: ready.length === 1 ? 'Add it' : 'Add them', cancel: 'Not now', wide: true });
+    if (!yes) { remember(); return; }
+    for (const r of ready) {
+      try {
+        const settings = requiredSettings(r.man, r.req);
+        if (r.source === 'builtin') addInstance(r.man, settings);
+        else { const added = addManifest(r.man, settings); await installLibFiles(added); }
+      } catch (err) { toast(`Library ${r.req.id}: ${err.message}`); }
+    }
+  } finally { requiresBusy = false; }
 }
 
 // ---------- shared registry (browse.js) ----------
@@ -3367,6 +3425,7 @@ function installSharedBoard(board) {
   project.customBoards = (project.customBoards || []).filter(drop); project.customBoards.push(def);
   project.board = r.board.id;
   changed(); toast(`Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
+  offerRequires(board());
   return true;
 }
 async function installSharedLibrary(man) {
@@ -3558,6 +3617,7 @@ function openAddBoard(editId) {
     project.customBoards = (project.customBoards || []).filter(drop); project.customBoards.push(def);
     project.board = r.board.id;
     close(); changed(); toast(old ? `Saved ${r.board.name}. Check the pin assignments in Controller Tags.` : `Added ${r.board.name}. Check the pin assignments in Controller Tags.`);
+    offerRequires(board());
   };
   $('#abText').focus();
 }
@@ -4162,6 +4222,7 @@ function loadText(text) {
     if (p.format !== 'esp32-ladder' || !(Array.isArray(p.rungs) || Array.isArray(p.programs)) || !Array.isArray(p.tags)) throw new Error('not a ladder project');
     snap(); project = adopt(p); project.libs = project.libs || []; sel = null; fileHandle = null; changed();
     toast('Project loaded');
+    offerRequires(board(), { deliberate: false });
     return true;
   } catch (e) { toast('Could not open that project: ' + e.message); return false; }
 }
@@ -4657,7 +4718,7 @@ async function init() {
   $('#projName').addEventListener('click', renameProject);
   initMenuBar();
   $('#recBanner').addEventListener('click', (e) => { if (e.target.closest('#recOk')) { snap(); delete project.recovered; persist(); renderAll(); } });
-  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check the pin assignments in Controller Tags.'); });
+  $('#boardSel').addEventListener('change', (e) => { snap(); project.board = e.target.value; changed(); toast('Board changed. Check the pin assignments in Controller Tags.'); offerRequires(board()); });
   $('#btnAddBoard').addEventListener('click', () => openAddBoard());
   $('#btnEditBoard').addEventListener('click', () => openAddBoard(project.board));
   $('#btnBoardSkill').addEventListener('click', () => openSkillPopup('espladder-board-definition'));
@@ -4970,6 +5031,7 @@ async function init() {
   if (BOARD) { $('#portSel').style.display = 'none'; project.deviceHost = location.host; }
   changed(true);
   if (BOARD) boardStart(hadSaved).then(restoreMode); else restoreMode();
+  if (hadSaved) offerRequires(board(), { deliberate: false });
 }
 
 // First thing on a page the board serves: the controller is the one it was loaded from, and a browser that has no
@@ -4994,7 +5056,7 @@ async function boardStart(hadSaved) {
   } else if (info.hasProgram) {
     cons('info', 'The controller runs a program, but it has no stored project (it was loaded before it kept one), so only a blank project could be opened. Download once from the computer to give it one.');
   }
-  if (info.board && allBoards().some((b) => b.id === info.board)) { project.board = info.board; changed(); }
+  if (info.board && allBoards().some((b) => b.id === info.board)) { project.board = info.board; changed(); offerRequires(board(), { deliberate: false }); }
 }
 
 // Online is remembered across a reload (owner: a refresh dropped him back to Edit and he lost the live view).

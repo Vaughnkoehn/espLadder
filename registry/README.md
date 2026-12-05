@@ -19,6 +19,9 @@ This folder is the source. `tools/registry.mjs` checks it, builds the published 
 - A changed entry that kept its version number (published versions never change) or went back to an older version.
 - Two libraries that define the same instruction name.
 
+## Boards that need libraries
+A board may list `requires` (library ids, with an optional minimum `version` and default `settings`). After the user loads the board, the app offers to add those libraries. CI only **warns** (`WARN` lines) when a required library is not in this registry, is revoked, is older than the minimum, or when a `settings` key is not one the library declares. It never fails the check, because a board that works on its own should still publish.
+
 ## What CI does not prove
 The lint is a tripwire, not a proof. C++ can't be proven safe by a script, and a careful author can write something that passes.
 The real controls are that **a person reads every library before it is merged**, that versions are pinned so the code can't change afterwards, and that a bad entry can be pulled (below). Entries marked `REVIEW` in the CI output tripped a flag (storage access, a network looking dependency, bundled source, a git dependency): read those twice. A pinned dependency is still someone else's code, so open it at that version.
