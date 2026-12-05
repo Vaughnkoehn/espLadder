@@ -138,13 +138,14 @@ function initModals() {
 // A question with its own styled dialog, instead of the browser's confirm() and prompt() boxes. Resolves true or
 // false for a confirmation, the typed text (or null) when `input` is given. A destructive question starts on
 // Cancel, so Enter alone never does the damage. Escape and a click outside both cancel.
-function askDialog({ title, text = '', input = null, ok = 'OK', cancel = 'Cancel', danger = false, wide = false }) {
+// extra: { label, run } adds a button that runs something and leaves the dialog open (the About box uses it for Copy ID).
+function askDialog({ title, text = '', input = null, ok = 'OK', cancel = 'Cancel', danger = false, wide = false, extra = null }) {
   return new Promise((resolve) => {
     const m = $('#askModal');
     const field = input ? `<div class="fg"><label for="askIn">${esc(input.label || '')}</label><input id="askIn" ${input.number ? 'type="number" min="1"' : ''} value="${esc(input.value ?? '')}" spellcheck="false" autocomplete="off"></div>` : '';
     m.setAttribute('aria-label', title);
     m.innerHTML = `<div class="dlbox" ${wide ? 'style="max-width:640px;width:92vw"' : ''}><h3>${esc(title)}</h3>${text ? `<p class="small askText">${esc(text)}</p>` : ''}${field}
-      <div class="row"><button id="askOk" class="${danger ? 'danger' : 'primary'}">${esc(ok)}</button>${cancel ? `<button id="askNo">${esc(cancel)}</button>` : ''}</div></div>`;
+      <div class="row"><button id="askOk" class="${danger ? 'danger' : 'primary'}">${esc(ok)}</button>${cancel ? `<button id="askNo">${esc(cancel)}</button>` : ''}${extra ? `<button id="askExtra">${esc(extra.label)}</button>` : ''}</div></div>`;
     m.classList.remove('hidden');
     let done = false;
     const finish = (v) => {
@@ -163,6 +164,7 @@ function askDialog({ title, text = '', input = null, ok = 'OK', cancel = 'Cancel
     m.onmousedown = (e) => { if (e.target === m) no(); };
     $('#askOk').onclick = yes;
     if ($('#askNo')) $('#askNo').onclick = no;
+    if (extra && $('#askExtra')) $('#askExtra').onclick = async (e) => { const b = e.currentTarget; const was = b.textContent; b.textContent = (await extra.run()) ? extra.done || 'Done' : 'Could not copy'; setTimeout(() => { if (b.isConnected) b.textContent = was; }, 1500); };
     if (input) { $('#askIn').focus(); $('#askIn').select(); }
     else if (danger && $('#askNo')) $('#askNo').focus();
     else $('#askOk').focus();
@@ -3675,7 +3677,8 @@ function openAddLibrary() {
 function libAbout(man) {
   if (!man) return;
   const a = aboutLib(man);
-  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nThe ID is what a board's definition uses to ask for this library.`, ok: 'OK', cancel: '' });
+  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nThe ID is what a board's definition uses to ask for this library.`, ok: 'OK', cancel: '',
+    extra: { label: 'Copy ID', done: 'Copied', run: async () => { try { await navigator.clipboard.writeText(a.id); return true; } catch { return false; } } } });
 }
 function libOpenPage(i) { tab = 'libview'; libViewIx = i; renderAll(); }
 function libShowManifest(i) {
