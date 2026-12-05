@@ -3661,7 +3661,7 @@ function openAddLibrary() {
     { man: PULSE_MANIFEST, desc: 'Count pulses and measure frequency, pulse width and period on a GPIO pin (one per signal)' },
     { man: AIN_MANIFEST, desc: 'Analog input: raw reading, millivolts and scaling to engineering units (one per signal)' },
     { man: AOUT_MANIFEST, desc: 'PWM or DAC analog output set as a percentage (one per output)' },
-    ...mine.map((man) => ({ man, desc: `From a manifest in this project (${(man.functions || []).length} instructions)` })),
+    ...mine.map((man) => ({ man, desc: `From a manifest in this project (${(man.functions || []).length} instruction${(man.functions || []).length === 1 ? '' : 's'})` })),
   ];
   const has = (id) => (project.libs || []).some((l) => l.id === id);
   // libraries kept on this computer that this project does not have yet, filled in when the helper answers
@@ -3670,7 +3670,7 @@ function openAddLibrary() {
       helper = helper || await helperEnv();
       if (!helper || !(helper.ver >= 12)) return;
       const mineIds = new Set([...Object.keys(project.manifests || {}), ...Object.keys(BUILTIN)]);
-      for (const e of await libStoreList()) if (!mineIds.has(e.id)) rows.push({ man: { id: e.id, name: e.name, version: e.version }, saved: true, desc: `Saved on this computer (${e.functions} instructions)` });
+      for (const e of await libStoreList()) if (!mineIds.has(e.id)) rows.push({ man: { id: e.id, name: e.name, version: e.version }, saved: true, desc: `Saved on this computer (${e.functions} instruction${e.functions === 1 ? '' : 's'})` });
       if ($('#alRows') && $('#alSearch')) draw($('#alSearch').value);
     } catch { /* no helper or no saved libraries: the list stays as it is */ }
   })();
@@ -3707,7 +3707,7 @@ function openAddLibrary() {
     if (r.saved) {
       b.disabled = true;
       const added = await addSavedLibrary(id);
-      if (added) { rows.splice(rows.indexOf(r), 1, { man: added, desc: `From a manifest in this project (${(added.functions || []).length} instructions)` }); }
+      if (added) { rows.splice(rows.indexOf(r), 1, { man: added, desc: `From a manifest in this project (${(added.functions || []).length} instruction${(added.functions || []).length === 1 ? '' : 's'})` }); }
       if ($('#alSearch')) draw($('#alSearch').value);
       return;
     }
