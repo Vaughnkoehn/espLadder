@@ -332,13 +332,21 @@ export function newProject(board) {
     libs: [], // reserved for LIB blocks (milestone 3)
   });
 }
-// File > New: nothing in it, no tags and one empty rung (the first start gets the Start/Stop example from newProject)
+// A new project, and what the editor opens on the very first start: nothing in it, no tags and one empty rung.
 export function emptyProject(board) {
-  const p = newProject(board);
-  p.tags = [];
-  p.programs = [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [{ comment: '', elements: [] }] }];
-  p.active = 0;
-  return adopt(p);
+  const b = board || { id: 'heltec_wifi_kit_32_v3' };
+  return adopt({
+    format: 'esp32-ladder',
+    version: 3,
+    name: 'New project',
+    board: b.id,
+    scanMs: 10,
+    deviceHost: 'espladder.local',
+    tags: [],
+    programs: [{ name: 'Main', mode: 'scan', intervalMs: 100, rungs: [{ comment: '', elements: [] }] }],
+    active: 0,
+    libs: [],
+  });
 }
 export const BOARD_EDITOR_FW = '0.2.24';  // firmware that can store and serve the editor page (POST /api/editor, GET /)
 export const EDITOR_FW = '0.2.0';  // firmware version this editor expects (firmware/src/main.cpp FW_VERSION)

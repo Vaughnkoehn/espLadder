@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { checkBoard } from '../editor/js/boardcheck.js';
 import { checkManifest, BUILTIN } from '../editor/js/libs.js';
 import { lintManifest, tierOf } from '../editor/js/reglint.js';
+import { versionAtLeast } from '../editor/js/requires.js';
 import { INDEX_FORMAT, KINDS, RESERVED_LIBS, MAX_ENTRY, sha256, signIndex, verifySignature } from '../helper/registry.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -55,6 +56,8 @@ export function loadRegistry(dir) {
   const problems = [], entries = [];
   const boardIds = new Set(builtinBoards().map((b) => b.id)), pioEnvs = new Set(builtinBoards().map((b) => b.pioEnv));
   const fnNames = new Map();
+  const boardRequires = [];   // checked against the libraries once they are all read
+  const libVersions = new Map();
   for (const m of Object.values(BUILTIN)) for (const f of m.functions) fnNames.set(f.name, `built in ${m.id}`);
 
   for (const [kind, spec] of Object.entries(KINDS)) {
@@ -83,6 +86,7 @@ export function loadRegistry(dir) {
           pioEnvs.add(def.pioEnv);
         }
         boardIds.add(ent.name);
+        boardRequires.push({ w, board: ent.name, list: (checkBoard(def, builtinBoards()).board || {}).requires || [] });
       } else {
         if (def && def.id !== ent.name) problems.push(`${w}: the library's id "${def && def.id}" must match the folder name`);
         if (RESERVED_LIBS.includes(ent.name)) problems.push(`${w}: ${ent.name} is a built in library`);
@@ -95,6 +99,7 @@ export function loadRegistry(dir) {
           else fnNames.set(f.name, ent.name);
         }
       }
+      if (kind === 'library' && meta.json && typeof meta.json.version === 'string') libVersions.set(ent.name, meta.json.version);
       if (problems.length !== before) continue;
       const lint = kind === 'library' ? lintManifest(def, { strict: true }) : null;
       entries.push({
@@ -116,7 +121,24 @@ export function loadRegistry(dir) {
       });
     }
   }
-  return { problems, entries, revoked };
+  // A board's "requires" only produces warnings. A board that works on its own must still be publishable when a library it
+  // names is missing, withdrawn or older than asked; the app tells the user once and carries on.
+  const warnings = [];
+  for (const b of boardRequires) {
+    for (const r of b.list) {
+      const lib = entries.find((e) => e.kind === 'library' && e.id === r.id);
+      if (RESERVED_LIBS.includes(r.id)) continue;
+      if (!lib && !libVersions.has(r.id)) { warnings.push(`${b.w}: requires "${r.id}", which is not in this registry`); continue; }
+      if (r.version && libVersions.has(r.id) && !versionAtLeast(libVersions.get(r.id), r.version)) warnings.push(`${b.w}: requires "${r.id}" ${r.version} or newer, the registry has ${libVersions.get(r.id)}`);
+      if (revoked.some((x) => x.kind === 'library' && x.id === r.id && (!x.version || x.version === libVersions.get(r.id)))) warnings.push(`${b.w}: requires "${r.id}", which is revoked`);
+      if (lib && r.settings) {
+        const man = JSON.parse(lib.bytes.toString('utf8'));
+        const declared = new Set((man.settings || []).map((x) => x.name));
+        for (const k of Object.keys(r.settings)) if (!declared.has(k)) warnings.push(`${b.w}: requires "${r.id}" with setting "${k}", which that library does not declare`);
+      }
+    }
+  }
+  return { problems, entries, revoked, warnings };
 }
 
 // A published version never changes: the same id and version with different bytes is refused.
@@ -176,6 +198,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const against = opt('against');
       if (against) r.problems.push(...checkAgainst(r.entries, JSON.parse(fs.readFileSync(against, 'utf8'))));
       if (r.problems.length) die([`${r.problems.length} problem${r.problems.length === 1 ? '' : 's'}:`, ...r.problems.map((p) => `  - ${p}`)]);
+      for (const w of r.warnings) console.log(`WARN ${w}`);
       const flagged = r.entries.filter((e) => e.review.length);
       for (const e of flagged) console.log(`REVIEW ${e.kind} ${e.id}:\n${e.review.map((x) => `    ${x}`).join('\n')}`);
       console.log(`${r.entries.length} entr${r.entries.length === 1 ? 'y' : 'ies'} checked${flagged.length ? `, ${flagged.length} for a closer look` : ''}, ${r.revoked.length} revoked.`);

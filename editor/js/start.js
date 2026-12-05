@@ -14,7 +14,7 @@ export const START = [
     ] },
   { id: 'gs-try', title: '1. Try it with no board',
     steps: [
-      'Open the example that is already in the editor. It is one rung: Start or Motor in parallel, then Stop, then the Motor coil. This is the classic start/stop seal-in.',
+      'The editor opens with an empty program: no tags and one empty rung. Under Controller Tags add three yes/no (BOOL) tags called Start, Stop and Motor. On the rung, put Start in parallel with Motor, then Stop, then a Motor coil. This is the classic start/stop seal-in.',
       'In the toolbar, change the mode box from Edit to Simulate.',
       'Double-click the Start input to turn it on (double-tap on a tablet or phone). Any contact or coil on the rung works, or use the Value column of Controller Tags. The rung lights up and Motor stays on after you let go. Turn Stop on and Motor drops out.',
       'Switch back to Edit. Click a rung number and use the toolbar to add instructions, or drag them onto a rung. Right-click a box (touch and hold on a tablet or phone) and choose Edit parameters to type values in, or click its name once it is selected.',

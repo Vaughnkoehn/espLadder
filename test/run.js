@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { newProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
+import { newProject, emptyProject, tagSlot, DT_SIZE, adopt, flattenBranches, slotMap, slotUsage, slotLayout, bumplessOver, compactSlots, newTag } from '../editor/js/model.js';
 import { espotaSend } from '../helper/espota.js';
 import { startMockOta } from './mock_arduinoota.js';
 import { checkBoard, boardHeader, boardIni } from '../editor/js/boardcheck.js';
@@ -824,6 +824,16 @@ function crossCheck(name, proj, vectors, hooks) {
   ok(checkBoard(good.board, bl).errors.length === 0, 'a cleaned board passes the check again (the build hook sends it to the helper)');
   const cb = good.board, pj = newProject(cb);
   ok(compileProject(pj, cb).ok, 'example project compiles on a pasted board');
+  // no plain LED: "led" can be left out, and the header then has no LED_PIN
+  const noLed = JSON.parse(JSON.stringify(def)); delete noLed.led; delete noLed.stopPin;
+  const nl = checkBoard(noLed, bl);
+  ok(nl.errors.length === 0 && !('led' in nl.board), 'a board with no LED is accepted and keeps no led');
+  ok(!/LED_PIN/.test(boardHeader(nl.board)), 'a board with no LED has no LED_PIN in its header');
+  ok(checkBoard(nl.board, bl).errors.length === 0, 'a cleaned board with no LED passes the check again');
+  ok(checkBoard({ ...noLed, led: 99 }, bl).errors.length > 0, 'a bad led value is still refused');
+  const ep = emptyProject(nl.board);
+  ok(ep.tags.length === 0 && ep.programs[0].rungs.length === 1 && ep.programs[0].rungs[0].elements.length === 0 && ep.board === nl.board.id, 'a new project is blank, even on a board with no LED');
+  ok(compileProject(ep, nl.board).ok, 'a blank project compiles on a board with no LED');
 }
 {
   const hb = new Uint8Array(32);
@@ -2096,6 +2106,54 @@ function crossCheck(name, proj, vectors, hooks) {
     const none = await fetch('http://localhost:9193/api/registry/list');
     ok(none.status === 502 && /not set up/.test((await none.json()).error), 'a helper with no registry configured says so instead of failing');
   } finally { on.kill(); off.kill(); fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+// ---- board "requires": the check, what is still missing, the registry warnings ----
+{
+  const { versionAtLeast, unmetRequires, planRequires, requiredSettings } = await import('../editor/js/requires.js');
+  const reg = await import('../tools/registry.mjs');
+  const bl = JSON.parse(fs.readFileSync(new URL('../editor/boards.json', import.meta.url))).boards;
+  const base = { format: 'espladder-board', id: 'relay_board', name: 'Relay board', pioEnv: 'relay_board', chip: 'ESP32-S3', led: 2, pins: [{ pin: 2, caps: 'io' }], reserved: [], pio: { board: 'esp32dev' } };
+  const withReq = (requires) => checkBoard({ ...base, requires }, bl);
+  ok(checkBoard(base, bl).board.requires === undefined, 'a board with no requires keeps none');
+  const g = withReq(['tca9554', { id: 'io_x', version: '1.2', settings: { address: 32, on: true } }]);
+  ok(g.errors.length === 0 && g.board.requires.length === 2 && g.board.requires[0].id === 'tca9554' && g.board.requires[1].settings.on === 1, 'requires: a bare id and a full entry are both accepted and cleaned');
+  ok(checkBoard(g.board, bl).errors.length === 0, 'a cleaned board with requires passes the check again');
+  ok(withReq('tca9554').errors.length > 0, 'requires must be a list');
+  ok(withReq([{ id: 'bad id' }]).errors.length > 0 && withReq([5]).errors.length > 0, 'requires: a bad id is refused');
+  ok(withReq(['a1', 'a1']).errors.length > 0, 'requires: the same library twice is refused');
+  ok(withReq([{ id: 'abc', version: '^1.0.0' }]).errors.length > 0, 'requires: a version must be a plain minimum');
+  ok(withReq([{ id: 'abc', settings: { address: 'x' } }]).errors.length > 0, 'requires: settings must be numbers');
+  ok(withReq(Array.from({ length: 9 }, (_, i) => 'lib' + i)).errors.length > 0, 'requires: more than 8 is refused');
+
+  ok(versionAtLeast('1.2.0', '1.2') && versionAtLeast('1.10.0', '1.9.9') && !versionAtLeast('1.0.9', '1.1') && versionAtLeast('2', '1.9.9'), 'versionAtLeast compares as dotted numbers');
+  const board = g.board;
+  const proj = { libs: [] };
+  ok(unmetRequires(proj, board).length === 2, 'nothing added: both are unmet');
+  proj.libs.push({ name: 'relays2', id: 'tca9554', settings: { address: 33 } });
+  ok(unmetRequires(proj, board).length === 1 && unmetRequires(proj, board)[0].id === 'io_x', 'any instance of the library counts, whatever its name or settings');
+  ok(unmetRequires({ libs: [] }, { requires: [] }).length === 0 && unmetRequires({}, {}).length === 0, 'no requires, nothing unmet');
+
+  const reqs = [{ id: 'tca9554', version: '1.0.0' }, { id: 'old', version: '2.0.0' }, { id: 'gone' }, { id: 'pulled' }, { id: 'pulse' }];
+  const list = [{ id: 'tca9554', version: '1.1.0', tier: 'manifest' }, { id: 'old', version: '1.0.0', tier: 'manifest' }, { id: 'pulled', version: '1.0.0', tier: 'manifest' }];
+  const pl = planRequires(reqs, { list, revoked: [{ id: 'pulled' }] });
+  ok(pl.add.map((x) => x.req.id).join() === 'tca9554,pulse', 'plan: the registry library and the built in one are added');
+  ok(pl.add.find((x) => x.req.id === 'pulse').source === 'builtin', 'plan: a built in library needs no registry');
+  const why = (id) => (pl.missing.find((x) => x.req.id === id) || {}).why || '';
+  ok(/older|newer/.test(why('old')) && /not in/.test(why('gone')) && /withdrawn/.test(why('pulled')), 'plan: too old, unknown and withdrawn are reported, never added');
+  ok(planRequires([{ id: 'tca9554' }], null).missing[0].why.includes('could not be reached'), 'plan: no registry reachable is reported');
+  ok(JSON.stringify(requiredSettings({ settings: [{ name: 'address' }] }, { id: 'x', settings: { address: 32, other: 1 } })) === '{"address":32}', 'only settings the library declares are applied');
+
+  // registry: a board that names a library that is not there still publishes, with a warning
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'espreq-'));
+  const put = (rel, obj) => { const f = path.join(tmp, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(obj, null, 1)); };
+  const meta = { version: '1.0.0', description: 'A test entry for the registry checks.', author: 'tester', tags: ['test'] };
+  put('boards/relay_board/board.json', { ...base, requires: ['nothere', { id: 'ioexp', version: '2.0.0', settings: { nope: 1 } }] }); put('boards/relay_board/meta.json', meta);
+  put('libraries/ioexp/manifest.json', { id: 'ioexp', name: 'IO expander', settings: [{ name: 'address', type: 'int', label: 'I2C address', default: 32 }], functions: [{ id: 'on', name: 'IOX_ON', label: 'Turn a relay on', args: [], ret: null, code: '{obj}.x();' }] }); put('libraries/ioexp/meta.json', meta);
+  const rr = reg.loadRegistry(tmp);
+  ok(rr.problems.length === 0 && rr.entries.length === 2, `a board whose requires cannot be met still passes: ${JSON.stringify(rr.problems)}`);
+  ok(rr.warnings.some((w) => /nothere/.test(w)) && rr.warnings.some((w) => /2\.0\.0/.test(w)) && rr.warnings.some((w) => /"nope"/.test(w)), 'unknown library, too new a minimum and an undeclared setting each give a warning');
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 console.log(`${passes} passed, ${fails} failed`);
