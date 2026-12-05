@@ -17,7 +17,7 @@ import { embedHeader } from './exportcpp.js';
 import { NET_MODES, checkNet, netText, addrText, wifiText } from './netcfg.js';
 import { PulseSim, ioxScale } from './ioext.js';
 import { SKILLS } from './skilltext.js';
-import { OLED_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest } from './libs.js';
+import { OLED_MANIFEST, PULSE_MANIFEST, AIN_MANIFEST, AOUT_MANIFEST, BUILTIN, getManifest, resolveLib, newLibInstance, newLibElement, manifestHash, manName, checkManifest, aboutLib } from './libs.js';
 import { generateGlue } from './libgen.js';
 import { libFilesSummary } from './libfiles.js';
 import { updateInfo, updateCheck, updateApply, setAutoCheck, setUpdateSource, updateMenuLabel, MANUAL as UPD_MANUAL } from './update.js';
@@ -3379,7 +3379,7 @@ async function offerRequires(b, { deliberate = true } = {}) {
     const ready = [];
     for (const p of plan.add) {
       if (p.source === 'builtin') { ready.push({ ...p, man: BUILTIN[p.req.id], name: manName(BUILTIN[p.req.id]) }); continue; }
-      try { const r = await registryEntry('library', p.req.id); ready.push({ ...p, man: r.data, name: r.data.name, code: r.tier === 'source' || (r.review && r.review.length), review: r.review || [] }); }
+      try { const r = await registryEntry('library', p.req.id); ready.push({ ...p, man: r.entry && r.entry.version ? { ...r.data, version: r.entry.version } : r.data, name: r.data.name, code: r.tier === 'source' || (r.review && r.review.length), review: r.review || [] }); }
       catch { plan.missing.push({ req: p.req, why: 'it could not be fetched from the shared library' }); }
     }
     const lines = [];
@@ -3428,9 +3428,9 @@ function installSharedBoard(board) {
   offerRequires(r.board);   // not board(): this function's own parameter is called board
   return true;
 }
-async function installSharedLibrary(man) {
+async function installSharedLibrary(man, entry) {
   let added;
-  try { added = addManifest(man); } catch (err) { toast('Library: ' + err.message); return false; }
+  try { added = addManifest(entry && entry.version ? { ...man, version: entry.version } : man); } catch (err) { toast('Library: ' + err.message); return false; }
   await installLibFiles(added);
   return true;
 }
@@ -3443,7 +3443,7 @@ function browseShared(kind, back) {
       board: new Set([...savedBoards(), ...(project.customBoards || [])].map((b) => b && b.id)),
       library: new Set(Object.keys(project.manifests || {})),
     }),
-    install: (k, data) => (k === 'board' ? installSharedBoard(data) : installSharedLibrary(data)),
+    install: (k, data, entry) => (k === 'board' ? installSharedBoard(data) : installSharedLibrary(data, entry)),
   });
 }
 
@@ -3640,7 +3640,7 @@ function openAddLibrary() {
     const list = rows.filter((r) => !k || `${r.man.name} ${r.man.id} ${r.desc} ${(r.man.functions || []).map((f) => f.name).join(' ')}`.toLowerCase().includes(k));
     $('#alRows').innerHTML = list.map((r) => {
       const added = r.once && has(r.man.id);
-      return `<tr><td><b>${esc(manName(r.man))}</b></td><td class="small">${esc(r.desc)}</td><td class="r">${added ? '<span class="muted small">Added</span>' : `<button class="primary" data-al="${esc(r.man.id)}">Add</button>`}</td></tr>`;
+      return `<tr><td><b>${esc(manName(r.man))}</b></td><td class="small">${esc(r.desc)}</td><td class="r">${added ? '<span class="muted small">Added</span>' : `<button class="primary" data-al="${esc(r.man.id)}">Add</button>`} <button class="mini rowmenu" data-alm="${esc(r.man.id)}" title="More about this library" aria-label="More about ${esc(manName(r.man))}">⋯</button></td></tr>`;
     }).join('') + `<tr><td><b>Your own library</b><div class="muted small">Arduino or PlatformIO</div></td><td class="small">Ask your AI to write a manifest with the espladder-library-manifest skill, then paste it here.</td><td class="r"><button data-al="__paste">Paste a manifest...</button><button data-al="__skill" title="Get the instructions your AI needs to write a manifest">Need the skill?</button></td></tr>`;
   };
   m.innerHTML = `<div class="dlbox" style="max-width:720px;width:92vw"><h3>Add a library</h3>
@@ -3658,6 +3658,8 @@ function openAddLibrary() {
   $('#alSearch').addEventListener('input', (e) => draw(e.target.value));
   $('#alSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#alRows button.primary[data-al]')?.click(); } });  // Enter adds the first match
   m.onclick = (e) => {
+    const more = e.target.closest('[data-alm]');
+    if (more) { const r = rows.find((x) => x.man.id === more.dataset.alm); if (r) menuUnder(more, [{ label: 'About', fn: () => libAbout(r.man) }]); return; }
     const b = e.target.closest('[data-al]'); if (!b) return;
     const id = b.dataset.al;
     if (id === '__paste') { close(); $('#manbox')?.classList.remove('hidden'); if ($('#manText')) { $('#manText').value = ''; $('#manText').focus(); } return; }
@@ -3669,6 +3671,12 @@ function openAddLibrary() {
   $('#alSearch').focus();
 }
 
+// About box for a library, from the Add library list and from a library's menu.
+function libAbout(man) {
+  if (!man) return;
+  const a = aboutLib(man);
+  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nThe ID is what a board's definition uses to ask for this library.`, ok: 'OK', cancel: '' });
+}
 function libOpenPage(i) { tab = 'libview'; libViewIx = i; renderAll(); }
 function libShowManifest(i) {
   const man = getManifest(project, project.libs[i].id);
@@ -3692,6 +3700,7 @@ async function onLibsClick(e) {
     return menuUnder(t, [
       { label: 'Open the library page', fn: () => libOpenPage(i) },
       { label: `Settings (${nset})...`, fn: () => libOpenPage(i), disabled: !nset },
+      { label: 'About', fn: () => libAbout(man), disabled: !man },
       { sep: true },
       { label: 'Show the manifest', fn: () => libShowManifest(i) },
       { sep: true },

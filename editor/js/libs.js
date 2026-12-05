@@ -152,6 +152,13 @@ export function checkManifest(m) {
 
 // The name to show. Built-in manifests used to carry a "built in" tag in their name; a project saved
 // then still holds the old text, so it is stripped here instead of in each place that shows a name.
+// What the About box shows for a library: its name, the id a board uses to ask for it, and its version.
+// Only a library that came from the shared registry has a version (it is stored when it is added); a pasted manifest has none unless its author wrote one.
+export function aboutLib(man) {
+  const builtin = !!BUILTIN[man.id];
+  const version = builtin ? 'Built in, comes with espLadder' : (typeof man.version === 'string' && man.version) ? man.version : 'Not stated';
+  return { name: manName(man), id: man.id, version, builtin };
+}
 export const manName = (man) => String((man && man.name) || '').replace(/ \(built in\)$/, '').replace(/, built in\)$/, ')');
 
 export function manifestHash(man) {

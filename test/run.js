@@ -2156,5 +2156,15 @@ function crossCheck(name, proj, vectors, hooks) {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// ---- About box for a library ----
+{
+  const { aboutLib, BUILTIN: B } = await import('../editor/js/libs.js');
+  const pa = aboutLib(B.pulse);
+  ok(pa.id === 'pulse' && pa.builtin && /Built in/.test(pa.version) && !/built in/i.test(pa.name), 'about: a built in library says so and shows its id');
+  const reg1 = aboutLib({ id: 'ioexp', name: 'IO expander', version: '1.2.0' });
+  ok(reg1.id === 'ioexp' && reg1.version === '1.2.0' && !reg1.builtin, 'about: a registry library shows its version');
+  ok(aboutLib({ id: 'mine', name: 'Mine' }).version === 'Not stated', 'about: a pasted manifest without a version says not stated');
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
