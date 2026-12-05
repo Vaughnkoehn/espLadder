@@ -1,7 +1,8 @@
 name: registry
 on:
+  # No path filter on pull requests: main requires this check, and a required check that is skipped
+  # leaves any pull request that touches other files stuck as "not mergeable".
   pull_request:
-    paths: ['registry/**', 'editor/js/reglint.js', 'editor/js/libfiles.js', 'editor/js/libs.js', 'editor/js/boardcheck.js', 'helper/registry.mjs', 'tools/registry.mjs']
   push:
     branches: [main]
     paths: ['registry/**']
