@@ -3677,7 +3677,7 @@ function openAddLibrary() {
 function libAbout(man) {
   if (!man) return;
   const a = aboutLib(man);
-  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}\n\nA board's definition uses the ID to ask for this library, and the version as the oldest one it accepts. Copy ID and version gives you both, ready to paste.`, ok: 'OK', cancel: '',
+  askDialog({ title: `About ${a.name}`, text: `Name:  ${a.name}\nID:  ${a.id}\nVersion:  ${a.version}`, ok: 'OK', cancel: '',
     extra: { label: 'Copy ID and version', done: 'Copied', run: async () => { try { await navigator.clipboard.writeText(requiresSnippet(man)); return true; } catch { return false; } } } });
 }
 function libOpenPage(i) { tab = 'libview'; libViewIx = i; renderAll(); }
